@@ -6,6 +6,7 @@ members = [
     "crates/ipab-trust",
     "crates/ipab-session",
     "crates/ipab-kernel",
+    "conformance",
 ]
 
 [workspace.package]

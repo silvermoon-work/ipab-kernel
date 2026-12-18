@@ -593,6 +593,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ipab-conformance"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "cid",
+ "ed25519-dalek",
+ "hex",
+ "ipab-protocol",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "ipab-kernel"
 version = "0.1.0"
 dependencies = [
