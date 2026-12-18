@@ -1874,14 +1874,10 @@ async fn handle_events(
                 frame = subscription.next_frame() => frame,
             };
             let Some(frame) = frame else { return };
-            let chunk = if frame.event == ipab_protocol::EventName::EventsCheckpoint {
-                Bytes::from_static(b"event: events.checkpoint\ndata: {}\n\n")
-            } else {
-                let Ok(formatted) = frame.format() else {
-                    return;
-                };
-                Bytes::from(formatted)
+            let Ok(formatted) = frame.format() else {
+                return;
             };
+            let chunk = Bytes::from(formatted);
             if chunk.len() > max_pending_bytes {
                 slot.send(Err(io::Error::other("SSE pending byte limit exceeded")));
                 return;

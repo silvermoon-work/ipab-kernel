@@ -175,3 +175,13 @@ QA signs off on the independently reproduced local build/test evidence,
 not full conformance. Native Linux/Windows stable CI, Linux MSRV and the
 remaining matrix/stress obligations above are pending. Recording and
 committing this implementation does not waive EVT-06 or those obligations.
+
+### Post-QA Fix Note (`EVT-06`)
+
+- **Fixed (2026-12-19):** Removed the `events.checkpoint` ID-stripping special
+  case in `crates/ipab-kernel/src/http.rs` so initial, caught-up (including
+  fully filtered replay) and periodic `events.checkpoint` frames format via
+  `SseFrame::format()` with the exact ABI §6 safe-watermark `id: <boot>:<seq>`
+  cursor without allocating or advancing sequence numbers. Updated
+  `crates/ipab-kernel/tests/events_sse.rs` to assert both `id:` watermark
+  presence and non-advancing sequence numbers across checkpoint frames.

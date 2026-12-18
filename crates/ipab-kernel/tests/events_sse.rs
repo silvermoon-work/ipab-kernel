@@ -67,7 +67,8 @@ async fn evt_01_03_06_sse_initial_checkpoint_and_live_content_delivery() {
         .expect("initial checkpoint");
     assert_eq!(first.event, "events.checkpoint");
     assert_eq!(first.data, "{}");
-    assert_eq!(first.id, None);
+    let expected_initial = format!("{}:0", running.boot_id());
+    assert_eq!(first.id.as_deref(), Some(expected_initial.as_str()));
 
     // Trigger a durable HEAD change and confirm live content.headChanged delivery.
     let receipt: Receipt = common::post_raw(
@@ -98,6 +99,11 @@ async fn evt_01_03_06_sse_initial_checkpoint_and_live_content_delivery() {
         .expect("headChanged event");
     assert_eq!(ev.event, "content.headChanged");
     assert_eq!(ev.id.as_deref(), Some(commit.cursor.to_string().as_str()));
+    assert_eq!(
+        commit.cursor.sequence().get(),
+        1,
+        "initial checkpoint must not allocate a sequence number"
+    );
     let payload: HeadChangedEvent = serde_json::from_str(&ev.data).expect("HeadChangedEvent");
     assert_eq!(payload.previous_head, commit.previous_head);
     assert_eq!(payload.head_cid, commit.head_cid);
@@ -261,16 +267,74 @@ async fn evt_03_06_last_event_id_replay_catchup_and_periodic_checkpoint() {
         .expect("catch-up checkpoint");
     assert_eq!(catchup.event, "events.checkpoint");
     assert_eq!(catchup.data, "{}");
-    // Catch-up checkpoint must not allocate a new sequence number.
-    assert_eq!(catchup.id, None);
+    // Catch-up checkpoint must emit the safe watermark ID without allocating a new sequence.
+    assert_eq!(catchup.id.as_deref(), Some(c2.as_str()));
 
-    // Wait for periodic idle checkpoint (~150ms) and verify it also allocates no new sequence.
+    // Wait for periodic idle checkpoint (~150ms) and verify it repeats the safe watermark ID.
     let periodic = sse
         .next_event(Duration::from_secs(2))
         .await
         .expect("periodic checkpoint");
     assert_eq!(periodic.event, "events.checkpoint");
-    assert_eq!(periodic.id, None);
+    assert_eq!(periodic.data, "{}");
+    assert_eq!(periodic.id.as_deref(), Some(c2.as_str()));
+
+    // Publish a 4th commit after checkpoints and assert sequence numbers did not advance on checkpoints.
+    let receipt4: Receipt = common::post_raw(
+        running.endpoint(),
+        "/v1/content/file",
+        "application/octet-stream",
+        b"item-3",
+    )
+    .await
+    .json();
+    let commit4: ContentCommitResponse = common::post_control(
+        running.endpoint(),
+        "/v1/content/commit",
+        &ContentCommitRequest {
+            expected_head: None,
+            changes: vec![Change::Bind {
+                path: IpabPath::parse("/f3.txt").unwrap(),
+                cid: receipt4.cid,
+                expect: Condition::Absent,
+            }],
+        },
+    )
+    .await;
+    assert_eq!(
+        commit4.cursor.sequence().get(),
+        4,
+        "catch-up and periodic checkpoints must not consume sequence numbers"
+    );
+    let c3 = commit4.cursor.to_string();
+    let e4 = sse
+        .next_event(Duration::from_secs(3))
+        .await
+        .expect("live event 4");
+    assert_eq!(e4.event, "content.headChanged");
+    assert_eq!(e4.id.as_deref(), Some(c3.as_str()));
+
+    // Fully filtered replay must still emit a catch-up checkpoint at the advanced safe watermark.
+    let mut filtered_sse = common::SseClient::connect(
+        running.endpoint(),
+        "topics=session.*&sessions=*",
+        Some(c0.as_str()),
+    )
+    .await
+    .expect("filtered SSE 200");
+    let filtered_catchup = filtered_sse
+        .next_event(Duration::from_secs(3))
+        .await
+        .expect("filtered catch-up checkpoint");
+    assert_eq!(filtered_catchup.event, "events.checkpoint");
+    assert_eq!(filtered_catchup.data, "{}");
+    assert_eq!(filtered_catchup.id.as_deref(), Some(c3.as_str()));
+    let info: KernelInfo =
+        common::post_control(running.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    assert_eq!(
+        info.cursor, commit4.cursor,
+        "filtered catch-up checkpoint must not advance authoritative sequence"
+    );
 
     running.shutdown().await.expect("shutdown");
 }
