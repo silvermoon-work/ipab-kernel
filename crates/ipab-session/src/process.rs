@@ -1,0 +1,366 @@
+//! Cross-platform process-tree supervision (§5.1).
+//!
+//! - Unix: independent process group (`setpgid`) + exec-error pipe + `killpg(..., SIGKILL)`.
+//! - Windows: non-breakaway `KILL_ON_JOB_CLOSE` Job Object + `TerminateJobObject`.
+
+use std::path::PathBuf;
+use std::process::{ExitStatus, Stdio};
+use std::time::Duration;
+
+use ipab_protocol::{Exit, UInt};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+
+use crate::error::SessionError;
+
+/// Controlled environment variable carrying the local kernel instance endpoint.
+pub const ENV_IPAB_ENDPOINT: &str = "IPAB_KERNEL_ENDPOINT";
+
+/// Specification for spawning a supervised Node `.mjs` process.
+#[derive(Debug, Clone)]
+pub struct SpawnSpec {
+    /// Installation-fixed absolute path to the Node runtime binary.
+    pub node_path: PathBuf,
+    /// Controlled absolute path to the materialized `.mjs` entry file.
+    pub entry_path: PathBuf,
+    /// Private read-only materialized workspace directory (used as cwd).
+    pub workspace_dir: PathBuf,
+    /// Caller-supplied literal application arguments (passed after `-- <entry>`).
+    pub argv: Vec<String>,
+    /// Local kernel instance endpoint injected into the child environment.
+    pub instance_endpoint: String,
+}
+
+/// Cloneable handle capable of force-killing the supervised process tree
+/// while another task is awaiting child exit.
+#[derive(Debug, Clone)]
+pub(crate) struct ProcessTreeKiller {
+    #[cfg(unix)]
+    pgid: Option<libc::pid_t>,
+    #[cfg(windows)]
+    job: Option<std::sync::Arc<WindowsJobObject>>,
+}
+
+impl ProcessTreeKiller {
+    pub(crate) fn kill_tree(&self) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            if let Some(pgid) = self.pgid {
+                // SAFETY: `pgid` is the child's own process group leader ID created via `setpgid(0, 0)`.
+                #[allow(unsafe_code)]
+                let rc = unsafe { libc::killpg(pgid, libc::SIGKILL) };
+                if rc != 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ESRCH) {
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            if let Some(job) = &self.job {
+                job.terminate()?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn wait_group_reaped(&self) {
+        let Some(pgid) = self.pgid else {
+            return;
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        loop {
+            // SAFETY: `killpg(pgid, 0)` only probes whether any member of the process group remains alive.
+            #[allow(unsafe_code)]
+            let rc = unsafe { libc::killpg(pgid, 0) };
+            if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) async fn wait_group_reaped(&self) {}
+}
+
+#[cfg(windows)]
+#[derive(Debug)]
+struct WindowsJobObject {
+    handle: windows_sys::Win32::Foundation::HANDLE,
+}
+
+// SAFETY: A Windows Job Object HANDLE is kernel-managed and safe to share/send across threads.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe impl Send for WindowsJobObject {}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+unsafe impl Sync for WindowsJobObject {}
+
+#[cfg(windows)]
+impl WindowsJobObject {
+    fn create() -> std::io::Result<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        };
+
+        // SAFETY: Null security attributes and name create an anonymous Job Object.
+        #[allow(unsafe_code)]
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+
+        // SAFETY: Zero-initializing the Win32 POD struct is valid; we set only KILL_ON_JOB_CLOSE
+        // (explicitly disallowing breakaway).
+        #[allow(unsafe_code)]
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+
+        // SAFETY: `handle` is valid and `info` has the exact size for JobObjectExtendedLimitInformation.
+        #[allow(unsafe_code)]
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )
+        };
+        if ok == 0 {
+            let err = std::io::Error::last_os_error();
+            #[allow(unsafe_code)]
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(err);
+        }
+
+        Ok(Self { handle })
+    }
+
+    fn assign_process(
+        &self,
+        process_handle: windows_sys::Win32::Foundation::HANDLE,
+    ) -> std::io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+        // SAFETY: Both `self.handle` and `process_handle` are valid OS handles.
+        #[allow(unsafe_code)]
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    fn terminate(&self) -> std::io::Result<()> {
+        use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+        // SAFETY: `self.handle` is a valid Job Object handle owned by `Self`.
+        #[allow(unsafe_code)]
+        let ok = unsafe { TerminateJobObject(self.handle, 1) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsJobObject {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        // SAFETY: `self.handle` is owned exclusively by this `WindowsJobObject` and closed once on drop.
+        #[allow(unsafe_code)]
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Handle to a running supervised OS process tree.
+#[derive(Debug)]
+pub struct SupervisedProcess {
+    child: Child,
+    killer: ProcessTreeKiller,
+}
+
+impl SupervisedProcess {
+    /// Spawn a supervised Node process tree using `spec`.
+    ///
+    /// Clears inherited environment/secrets, invokes `node -- <entry> ...argv`
+    /// without a shell, and establishes process-group (Unix) or Job Object (Windows)
+    /// containment before returning.
+    pub fn spawn(spec: SpawnSpec) -> Result<Self, SessionError> {
+        let mut cmd = Command::new(&spec.node_path);
+        cmd.arg("--")
+            .arg(&spec.entry_path)
+            .args(&spec.argv)
+            .current_dir(&spec.workspace_dir)
+            .env_clear()
+            .env(ENV_IPAB_ENDPOINT, &spec.instance_endpoint)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        #[cfg(windows)]
+        {
+            // Minimal OS variable needed by Win32 DLLs / Node on Windows.
+            if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
+                cmd.env("SYSTEMROOT", sysroot);
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe and places the child in its own
+            // process group before `execve` runs. Rust's internal CLOEXEC exec-error pipe
+            // propagates any `pre_exec` or `execve` failure back to `spawn()`.
+            #[allow(unsafe_code)]
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+
+        #[cfg(windows)]
+        let job = std::sync::Arc::new(WindowsJobObject::create().map_err(|_| {
+            SessionError::StartFailed("failed to create Windows Job Object for supervision".into())
+        })?);
+
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut child = cmd.spawn().map_err(|err| {
+            // Never include host paths (`node_path` or `workspace_dir`) in diagnostics (CR-09).
+            SessionError::StartFailed(format!(
+                "failed to spawn supervised node runtime ({:?})",
+                err.kind()
+            ))
+        })?;
+
+        #[cfg(unix)]
+        let killer = ProcessTreeKiller {
+            pgid: child.id().map(|id| id as libc::pid_t),
+        };
+
+        #[cfg(windows)]
+        let killer = {
+            let Some(raw) = child.raw_handle() else {
+                let _ = child.start_kill();
+                return Err(SessionError::StartFailed(
+                    "missing process handle after spawn".into(),
+                ));
+            };
+            if job
+                .assign_process(raw as windows_sys::Win32::Foundation::HANDLE)
+                .is_err()
+            {
+                let _ = child.start_kill();
+                let _ = job.terminate();
+                return Err(SessionError::StartFailed(
+                    "failed to assign child process to Job Object".into(),
+                ));
+            }
+            ProcessTreeKiller { job: Some(job) }
+        };
+
+        #[cfg(not(any(unix, windows)))]
+        let killer = ProcessTreeKiller {};
+
+        Ok(Self { child, killer })
+    }
+
+    /// Cloneable handle for force-killing the process tree while `wait_exit` is pending.
+    pub(crate) fn tree_killer(&self) -> ProcessTreeKiller {
+        self.killer.clone()
+    }
+
+    /// OS process ID of the main supervised child process.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.id()
+    }
+
+    /// Take the child `stdin` pipe.
+    pub fn take_stdin(&mut self) -> Option<ChildStdin> {
+        self.child.stdin.take()
+    }
+
+    /// Take the child `stdout` pipe.
+    pub fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    /// Take the child `stderr` pipe.
+    pub fn take_stderr(&mut self) -> Option<ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    /// Force-terminate the entire supervised process tree (SIGKILL group / TerminateJobObject).
+    pub fn kill_tree(&self) -> std::io::Result<()> {
+        self.killer.kill_tree()
+    }
+
+    /// Wait for the main child process to exit (without yet interpreting `forced_kill`).
+    pub(crate) async fn wait_status(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.wait().await
+    }
+
+    /// Reap any surviving descendants in the supervised process tree and convert `status` to `Exit`.
+    pub(crate) async fn finalize_exit(
+        &self,
+        status: std::io::Result<ExitStatus>,
+        forced_kill: bool,
+    ) -> Exit {
+        let _ = self.killer.kill_tree();
+        self.killer.wait_group_reaped().await;
+        map_exit_status(status, forced_kill)
+    }
+
+    /// Await OS-confirmed termination of the main process and clean up any remaining tree members.
+    pub async fn wait_exit(&mut self, forced_kill: bool) -> Exit {
+        let status = self.child.wait().await;
+        self.finalize_exit(status, forced_kill).await
+    }
+}
+
+fn map_exit_status(status: std::io::Result<ExitStatus>, forced_kill: bool) -> Exit {
+    if forced_kill {
+        return Exit::Killed;
+    }
+    let Ok(status) = status else {
+        return Exit::Unknown;
+    };
+    if let Some(code) = status.code() {
+        if let Ok(u) = u32::try_from(code) {
+            return Exit::Code { code: UInt::new(u) };
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            if let Ok(u) = u32::try_from(sig) {
+                return Exit::Signal {
+                    signal: UInt::new(u),
+                };
+            }
+        }
+    }
+    Exit::Unknown
+}
