@@ -8,3 +8,13 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+base64.workspace = true
+cid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_with.workspace = true
+thiserror.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
