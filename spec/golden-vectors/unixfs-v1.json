@@ -1,0 +1,258 @@
+{
+  "schemaVersion": 1,
+  "specVersion": "1.0.0",
+  "suite": "unixfs-v1",
+  "generatedBy": "phase-0-vectors/1 (Node v26.15.0)",
+  "vectors": [
+    {
+      "id": "file-0",
+      "description": "0 bytes; 0 raw leaves, one File level.",
+      "input": {
+        "kind": "file",
+        "pattern": "i % 251",
+        "byteLength": 0
+      },
+      "expected": {
+        "rootCid": "bafybeif7ztnhq65lumvvtr4ekcwd2ifwgm3awq4zfr3srh462rwyinlb4y",
+        "blockCount": 1,
+        "tsize": 6,
+        "rootBlockBytes": 6,
+        "rootSha256Hex": "bfccda787baba32b59c78450ac3d20b633360b43992c77289f9ed46d843561e6",
+        "rootLinks": 0,
+        "rootBlockHex": "0a0408021800"
+      }
+    },
+    {
+      "id": "file-1",
+      "description": "1 bytes; 1 raw leaves, one File level.",
+      "input": {
+        "kind": "file",
+        "pattern": "i % 251",
+        "byteLength": 1
+      },
+      "expected": {
+        "rootCid": "bafybeiatqrf5qpcdvxj4bh574zy2fjx6u373pnxb3jhnus4mtodpg4w4f4",
+        "blockCount": 2,
+        "tsize": 53,
+        "rootBlockBytes": 52,
+        "rootSha256Hex": "13844bd83c43add3c09fbfe671a2a6fea6ffb7b6e1da4eda4b8c9b86f372dc2f",
+        "rootLinks": 1,
+        "rootBlockHex": "122a0a24015512206e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d120018010a06080218012001"
+      }
+    },
+    {
+      "id": "file-11",
+      "description": "11 bytes; 1 raw leaves, one File level.",
+      "input": {
+        "kind": "file",
+        "pattern": "i % 251",
+        "byteLength": 11
+      },
+      "expected": {
+        "rootCid": "bafybeifrviu4e2q6bib56h4d7klyvnvdleabzxcsbqb3ef2n4u5hm7i2dy",
+        "blockCount": 2,
+        "tsize": 63,
+        "rootBlockBytes": 52,
+        "rootSha256Hex": "b1aa29c26a1e0a03df1f83fa978ab6a359001cdc520c03b2174de53a767d1a1e",
+        "rootLinks": 1,
+        "rootBlockHex": "122a0a240155122078a6273103d17c39a0b6126e226cec70e33337f4bc6a38067401b54a33e78ead1200180b0a060802180b200b"
+      }
+    },
+    {
+      "id": "file-262144",
+      "description": "262144 bytes; 1 raw leaves, one File level.",
+      "input": {
+        "kind": "file",
+        "pattern": "i % 251",
+        "byteLength": 262144
+      },
+      "expected": {
+        "rootCid": "bafybeiflwxkubu2bkxufxwdc3sjquhi6krcctd456qo45f6aars5eyzffi",
+        "blockCount": 2,
+        "tsize": 262202,
+        "rootBlockBytes": 58,
+        "rootSha256Hex": "abb5d540d34155e85bd862dc930a1d1e5444298f9df41dce97c00465d263252a",
+        "rootLinks": 1,
+        "rootBlockHex": "122c0a240155122031a1f9dea0169551092d05e8bf4a446228c8c3eb4c9b713c66adcb7fd53c89be1200188080100a0a08021880801020808010"
+      }
+    },
+    {
+      "id": "file-262145",
+      "description": "262145 bytes; 2 raw leaves, one File level.",
+      "input": {
+        "kind": "file",
+        "pattern": "i % 251",
+        "byteLength": 262145,
+        "range": "bytes=262140-262147"
+      },
+      "expected": {
+        "rootCid": "bafybeiexg2oqkfnj56l7fcmawswqbijt5shq4b5rg6a546uwpkqqzwjioi",
+        "blockCount": 3,
+        "tsize": 262249,
+        "rootBlockBytes": 104,
+        "rootSha256Hex": "97369d0515a9ef97f28980b4ad00a133ec8f0e07b13781de7a967aa10cd92872",
+        "rootLinks": 2,
+        "rootBlockHex": "122c0a240155122031a1f9dea0169551092d05e8bf4a446228c8c3eb4c9b713c66adcb7fd53c89be120018808010122a0a240155122018ac3e7343f016890c510e93f935261169d9e3f565436429830faf0934f4f8e4120018010a0c080218818010208080102001",
+        "range": {
+          "contentRange": "bytes 262140-262144/262145",
+          "bytesHex": "6061626364"
+        }
+      }
+    },
+    {
+      "id": "file-45613056",
+      "description": "45613056 bytes; 174 raw leaves, one File level.",
+      "input": {
+        "kind": "file",
+        "pattern": "i % 251",
+        "byteLength": 45613056,
+        "range": "bytes=262140-262147"
+      },
+      "expected": {
+        "rootCid": "bafybeihpe5snhzneq7xs53nivmsopto5lrogo3wjynauqylqeym5a3irbm",
+        "blockCount": 175,
+        "tsize": 45621766,
+        "rootBlockBytes": 8710,
+        "rootSha256Hex": "ef2764d3e5a487ef2eeda8ab24e7cddd5c5c676ec9c3414861702619d06d110b",
+        "rootLinks": 174,
+        "range": {
+          "contentRange": "bytes 262140-262147/45613056",
+          "bytesHex": "6061626364656667"
+        }
+      }
+    },
+    {
+      "id": "file-45875200",
+      "description": "45875200 bytes; 175 raw leaves, two File levels with a wrapped singleton tail.",
+      "input": {
+        "kind": "file",
+        "pattern": "i % 251",
+        "byteLength": 45875200,
+        "range": "bytes=45613052-45613059"
+      },
+      "expected": {
+        "rootCid": "bafybeie73j3heycdgkdsehpoe6cxh2y3iywtf6djpi3dzqrywevvjmazny",
+        "blockCount": 178,
+        "tsize": 45884079,
+        "rootBlockBytes": 111,
+        "rootSha256Hex": "9fda767260433287221dee278573eb1b462d32f8697a363cc238b12b54b0196e",
+        "rootLinks": 2,
+        "rootBlockHex": "122d0a2401701220ef2764d3e5a487ef2eeda8ab24e7cddd5c5c676ec9c3414861702619d06d110b12001886c4e015122c0a2401701220134b28ae40eb5dde26edcbee9f44ec1f43490a06284f3bde2d206f65e9a5668b120018ba80100a100802188080f015208080e01520808010",
+        "tailGroup": {
+          "cid": "bafybeiatjmuk4qhllxpcn3ol52puj3a7inequbrij4554ljan5s6tjlgrm",
+          "tsize": 262202,
+          "blockHex": "122c0a24015512204ae02eee07b454a4882aa994237a5df8b688ad8bf5249db756c705122229bdfc1200188080100a0a08021880801020808010"
+        },
+        "range": {
+          "contentRange": "bytes 45613052-45613059/45875200",
+          "bytesHex": "4d4e4f5051525354"
+        }
+      }
+    },
+    {
+      "id": "directory-utf8",
+      "description": "Sort by UTF-8, not UTF-16.",
+      "input": {
+        "kind": "directory",
+        "entries": {
+          "names": [
+            "😀",
+            "é",
+            "z",
+            "",
+            "a"
+          ]
+        },
+        "fileId": "file-1"
+      },
+      "expected": {
+        "rootCid": "bafybeid24s36f4da6pfcadpyzmnqgg5fscrbygy7x46hjenre73uttiykm",
+        "blockCount": 3,
+        "tsize": 500,
+        "rootBlockBytes": 235,
+        "rootSha256Hex": "7ae4b7e2f060f3ca200df8cb1b031ba590a21c1b1fbf3c7491b127f749cd1853",
+        "rootLinks": 5,
+        "rootBlockHex": "122b0a240170122013844bd83c43add3c09fbfe671a2a6fea6ffb7b6e1da4eda4b8c9b86f372dc2f1201611835122b0a240170122013844bd83c43add3c09fbfe671a2a6fea6ffb7b6e1da4eda4b8c9b86f372dc2f12017a1835122c0a240170122013844bd83c43add3c09fbfe671a2a6fea6ffb7b6e1da4eda4b8c9b86f372dc2f1202c3a91835122d0a240170122013844bd83c43add3c09fbfe671a2a6fea6ffb7b6e1da4eda4b8c9b86f372dc2f1203ee80801835122e0a240170122013844bd83c43add3c09fbfe671a2a6fea6ffb7b6e1da4eda4b8c9b86f372dc2f1204f09f988018350a020801",
+        "flatBlockBytes": 235,
+        "layout": "Directory",
+        "sortedNames": [
+          "a",
+          "z",
+          "é",
+          "",
+          "😀"
+        ]
+      }
+    },
+    {
+      "id": "directory-262143",
+      "description": "262143 flat DAG-PB bytes → Directory.",
+      "input": {
+        "kind": "directory",
+        "entries": {
+          "count": 5461,
+          "decimalWidth": 4,
+          "lastSuffix": "xxxxxxxxxxx"
+        },
+        "fileId": "file-1"
+      },
+      "expected": {
+        "rootCid": "bafybeifzaltzxakv3vlx5lnyk6uemamuxb7mof6zzsnisyguj3lksc7b6i",
+        "blockCount": 3,
+        "tsize": 551576,
+        "rootBlockBytes": 262143,
+        "rootSha256Hex": "b902e79b8155dd577eadb857a8460194b87ec717d9cc9a8960d44ed6a90be1f2",
+        "rootLinks": 5461,
+        "flatBlockBytes": 262143,
+        "layout": "Directory"
+      }
+    },
+    {
+      "id": "directory-262144",
+      "description": "262144 flat DAG-PB bytes → Directory.",
+      "input": {
+        "kind": "directory",
+        "entries": {
+          "count": 5461,
+          "decimalWidth": 4,
+          "lastSuffix": "xxxxxxxxxxxx"
+        },
+        "fileId": "file-1"
+      },
+      "expected": {
+        "rootCid": "bafybeibupoubigv3zirxfjh73elrti5oxvqimb7wh2ipq7f7lu76oppxpq",
+        "blockCount": 3,
+        "tsize": 551577,
+        "rootBlockBytes": 262144,
+        "rootSha256Hex": "347ba8141abbca2372a4ffd91719a3aebd608607f63e90f87cbf5d3fe73df77c",
+        "rootLinks": 5461,
+        "flatBlockBytes": 262144,
+        "layout": "Directory"
+      }
+    },
+    {
+      "id": "directory-262145",
+      "description": "262145 flat DAG-PB bytes → HAMTShard.",
+      "input": {
+        "kind": "directory",
+        "entries": {
+          "count": 5461,
+          "decimalWidth": 4,
+          "lastSuffix": "xxxxxxxxxxxxx"
+        },
+        "fileId": "file-1"
+      },
+      "expected": {
+        "rootCid": "bafybeia7dq442pmotw7tq4fpw3yhyhkpu6keydrcsnhlsduwmcgzvuhkx4",
+        "blockCount": 497,
+        "tsize": 604406,
+        "rootBlockBytes": 12075,
+        "rootSha256Hex": "1f1c39cd3d8e9dbf3870afb6f07c1d4fa7944c0e22934eb90e96608d9ad0eabf",
+        "rootLinks": 256,
+        "flatBlockBytes": 262145,
+        "layout": "HAMTShard",
+        "rootDataHex": "08051220ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff2822308002"
+      }
+    }
+  ]
+}

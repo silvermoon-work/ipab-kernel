@@ -1,0 +1,405 @@
+{
+  "schemaVersion": 1,
+  "specVersion": "1.0.0",
+  "suite": "bundle-tid",
+  "generatedBy": "phase-0-vectors/1 (Node v26.15.0)",
+  "vectors": [
+    {
+      "id": "type-json",
+      "description": "Normalize json and hash the complete type.",
+      "input": {
+        "kind": "type",
+        "yaml": "contentType: application/json\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "contentType": "application/json"
+        },
+        "dagCborHex": "a16b636f6e74656e7454797065706170706c69636174696f6e2f6a736f6e",
+        "tid": "bafyreih6dqouekbhhaxm6vzlueav7k3dw37mxjmhsybbn5qzgv37mq57am"
+      }
+    },
+    {
+      "id": "type-mime-parameters",
+      "description": "Normalize mime-parameters and hash the complete type.",
+      "input": {
+        "kind": "type",
+        "yaml": "contentType: Text/Plain; charset=UTF-8\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "contentType": "Text/Plain; charset=UTF-8"
+        },
+        "dagCborHex": "a16b636f6e74656e74547970657819546578742f506c61696e3b20636861727365743d5554462d38",
+        "tid": "bafyreigdwtxclew7mqpvkzypeg4cjayp25rcagjp4qnwllopsavckoxwqu"
+      }
+    },
+    {
+      "id": "type-schema-false",
+      "description": "Normalize schema-false and hash the complete type.",
+      "input": {
+        "kind": "type",
+        "yaml": "contentType: application/json\nschema: false\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "schema": false,
+          "contentType": "application/json"
+        },
+        "dagCborHex": "a266736368656d61f46b636f6e74656e7454797065706170706c69636174696f6e2f6a736f6e",
+        "tid": "bafyreiacv6fupyzphkwfy4qioefscqjeedgwo6ixkqj6zfia3jjtjo6tzm"
+      }
+    },
+    {
+      "id": "type-schema-true",
+      "description": "Normalize schema-true and hash the complete type.",
+      "input": {
+        "kind": "type",
+        "yaml": "contentType: application/json\nschema: true\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "schema": true,
+          "contentType": "application/json"
+        },
+        "dagCborHex": "a266736368656d61f56b636f6e74656e7454797065706170706c69636174696f6e2f6a736f6e",
+        "tid": "bafyreicoahgtz7tqfow7gfmz2yxepbtt264o2dhsrrv2utbym6237oz5ia"
+      }
+    },
+    {
+      "id": "type-nested",
+      "description": "Normalize nested and hash the complete type.",
+      "input": {
+        "kind": "type",
+        "yaml": "contentType: application/json\nschema:\n  type: object\n  properties:\n    aa: {type: string}\n    z: {type: boolean}\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "schema": {
+            "type": "object",
+            "properties": {
+              "aa": {
+                "type": "string"
+              },
+              "z": {
+                "type": "boolean"
+              }
+            }
+          },
+          "contentType": "application/json"
+        },
+        "dagCborHex": "a266736368656d61a26474797065666f626a6563746a70726f70657274696573a2617aa1647479706567626f6f6c65616e626161a1647479706566737472696e676b636f6e74656e7454797065706170706c69636174696f6e2f6a736f6e",
+        "tid": "bafyreidnpsencphxchdlfvl6ujq5fd5x2ykw4r6a5atmwpdzk3m6f72f3m"
+      }
+    },
+    {
+      "id": "type-reordered",
+      "description": "Normalize reordered and hash the complete type.",
+      "input": {
+        "kind": "type",
+        "yaml": "# comment\nschema: {properties: {z: {type: boolean}, aa: {type: string}}, type: object}\ncontentType: application/json\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "schema": {
+            "properties": {
+              "z": {
+                "type": "boolean"
+              },
+              "aa": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          },
+          "contentType": "application/json"
+        },
+        "dagCborHex": "a266736368656d61a26474797065666f626a6563746a70726f70657274696573a2617aa1647479706567626f6f6c65616e626161a1647479706566737472696e676b636f6e74656e7454797065706170706c69636174696f6e2f6a736f6e",
+        "tid": "bafyreidnpsencphxchdlfvl6ujq5fd5x2ykw4r6a5atmwpdzk3m6f72f3m"
+      }
+    },
+    {
+      "id": "type-version-zero",
+      "description": "Normalize version-zero and hash the complete type.",
+      "input": {
+        "kind": "type",
+        "yaml": "version: 0\ncontentType: application/json\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "contentType": "application/json"
+        },
+        "dagCborHex": "a16b636f6e74656e7454797065706170706c69636174696f6e2f6a736f6e",
+        "tid": "bafyreih6dqouekbhhaxm6vzlueav7k3dw37mxjmhsybbn5qzgv37mq57am"
+      }
+    },
+    {
+      "id": "manifest-defaults",
+      "description": "Five-field ABI view: defaults.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: index.json\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "title": " Demo ",
+          "description": "",
+          "entry": "index.json",
+          "type": "type.yaml",
+          "preview": null
+        },
+        "manifestCid": "bafybeibn4kqw2xqxpzbsy64oqjrjel2i4u77lpd5ykeaq3k3ntdgzhsbwq"
+      }
+    },
+    {
+      "id": "manifest-full",
+      "description": "Five-field ABI view: full.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "version: 0\ntitle: ' Demo '\nentry: index.json\ntype: type.yaml\ndescription: 示例\npreview: images/view.yaml\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "title": " Demo ",
+          "description": "示例",
+          "entry": "index.json",
+          "type": "type.yaml",
+          "preview": "images/view.yaml"
+        },
+        "manifestCid": "bafybeiadprrpcv7tn2e6a7ho3zsvpzptdwweq2coty3qadcnkcrvdxegkq"
+      }
+    },
+    {
+      "id": "manifest-reordered",
+      "description": "Five-field ABI view: reordered.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "# same view\ntype: type.yaml\nentry: index.json\ntitle: \" Demo \"\nversion: 0\n"
+      },
+      "expected": {
+        "valid": true,
+        "normalized": {
+          "title": " Demo ",
+          "description": "",
+          "entry": "index.json",
+          "type": "type.yaml",
+          "preview": null
+        },
+        "manifestCid": "bafybeifzxvr4fgsf7v7fzgdjhnmyf5uqpghjkrdqehl6dg4qrx3rxh3prq"
+      }
+    },
+    {
+      "id": "reject-duplicate",
+      "description": "Reject manifest: duplicate.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: index.json\ntype: type.yaml\ntitle: duplicate\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-undeclared",
+      "description": "Reject manifest: undeclared.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: index.json\ntype: type.yaml\nextra: 1\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-preview-null",
+      "description": "Reject manifest: preview-null.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: index.json\ntype: type.yaml\npreview: null\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-colon",
+      "description": "Reject manifest: colon.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a:b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-percent",
+      "description": "Reject manifest: percent.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a%b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-asterisk",
+      "description": "Reject manifest: asterisk.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a*b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-question",
+      "description": "Reject manifest: question.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a?b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-quote",
+      "description": "Reject manifest: quote.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a\"b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-less",
+      "description": "Reject manifest: less.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a<b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-greater",
+      "description": "Reject manifest: greater.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a>b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-pipe",
+      "description": "Reject manifest: pipe.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a|b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-hash",
+      "description": "Reject manifest: hash.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a#b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-trailing-dot",
+      "description": "Reject manifest: trailing-dot.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a./b'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-trailing-space",
+      "description": "Reject manifest: trailing-space.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'a '\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-manifest-collision",
+      "description": "Reject manifest: manifest-collision.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: '.BuNdLe.YaMl'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-ignore-collision",
+      "description": "Reject manifest: ignore-collision.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: '.Bundle-Ignore'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    },
+    {
+      "id": "reject-ancestor",
+      "description": "Reject manifest: ancestor.",
+      "input": {
+        "kind": "manifest",
+        "yaml": "title: ' Demo '\nentry: 'TYPE.yaml/child'\ntype: type.yaml\n"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "session.invalidProgram"
+      }
+    }
+  ]
+}

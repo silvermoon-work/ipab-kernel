@@ -1,0 +1,521 @@
+{
+  "schemaVersion": 1,
+  "specVersion": "1.0.0",
+  "suite": "trust-jws",
+  "generatedBy": "phase-0-vectors/1 (Node v26.15.0)",
+  "vectors": [
+    {
+      "id": "key-root",
+      "description": "Public fixture only: cold root.",
+      "input": {
+        "kind": "key",
+        "seedHex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+      },
+      "expected": {
+        "jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+        },
+        "keyId": "1IG2tMH7J2wbJZnOf8LJzQitKf7LMvoAElsuDMVM54Y"
+      }
+    },
+    {
+      "id": "key-a",
+      "description": "Public fixture only: hot device 1.",
+      "input": {
+        "kind": "key",
+        "seedHex": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+      },
+      "expected": {
+        "jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+        },
+        "keyId": "AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc"
+      }
+    },
+    {
+      "id": "key-b",
+      "description": "Public fixture only: hot device 2.",
+      "input": {
+        "kind": "key",
+        "seedHex": "404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f"
+      },
+      "expected": {
+        "jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"
+        },
+        "keyId": "WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s"
+      }
+    },
+    {
+      "id": "key-c",
+      "description": "Public fixture only: hot device 3.",
+      "input": {
+        "kind": "key",
+        "seedHex": "606162636465666768696a6b6c6d6e6f707172737475767778797a7b7c7d7e7f"
+      },
+      "expected": {
+        "jwk": {
+          "kty": "OKP",
+          "crv": "Ed25519",
+          "x": "F0VTtFbd38aQjsqxwQH-arIeK6oGF3lbfUOmNIKZP9U"
+        },
+        "keyId": "HlHgCcjrhbeyw80VMef51yPwhyRqjiwLdwSLRqo7hSI"
+      }
+    },
+    {
+      "id": "roster-initial",
+      "description": "Initial (1,1).",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": null,
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiIxIiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19XX0.npjrHLMXo-Ps9LHJqugMteeP2Xs9uHANw_Jg_-VoUt9UtbaFm_a1aEpeDNBNArYy5sybUMS13GQmrg-6oo5eBQ"
+      },
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "id": "roster-expansion",
+      "description": "Retain all pairs and epoch; increment generation.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": "roster-initial",
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiIyIiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19LHsiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJKVU81TF9FSlZSRkhhdHlEYWR0dDNKTTJaYUVaZU4yaFFFN2hCbXlwVlowIn19XX0.CUL0qqLlB1S3lnwvbYR4MJ7iG7lnAUWLi2zRFHEAL3alM1ifVbYRJBaEB146U5G7AqsxnWGXXqcgfHMZ9wpgAA"
+      },
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "id": "roster-jump",
+      "description": "Jump from (1,1) to (3,1).",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": "roster-initial",
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiIzIiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19LHsiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJKVU81TF9FSlZSRkhhdHlEYWR0dDNKTTJaYUVaZU4yaFFFN2hCbXlwVlowIn19LHsiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJGMFZUdEZiZDM4YVFqc3F4d1FILWFySWVLNm9HRjNsYmZVT21OSUtaUDlVIn19XX0.rp-9RCruXSITU6mGo6DkSfZ7a4lGxHIraF3Ja8eCcmENGkDzrs24UfsA8aQWtmN5cBkEUks88CtFAJUj0iGwBg"
+      },
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "id": "roster-contraction",
+      "description": "Remove B and reset epoch.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": "roster-jump",
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiI0IiwiZXBvY2giOiI0IiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19LHsiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJGMFZUdEZiZDM4YVFqc3F4d1FILWFySWVLNm9HRjNsYmZVT21OSUtaUDlVIn19XX0.qptAI9SpYAGDCG5LeAA9P44Xorma2EBsGRP_Qw9IkRzBloEJN3OzQYjsiKE9IKJdqLiOTIP-WRl9vZ6K0mnwCg"
+      },
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "id": "roster-rekey",
+      "description": "Replace A’s key and reset epoch.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": "roster-expansion",
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiIzIiwiZXBvY2giOiIzIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJGMFZUdEZiZDM4YVFqc3F4d1FILWFySWVLNm9HRjNsYmZVT21OSUtaUDlVIn19LHsiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJKVU81TF9FSlZSRkhhdHlEYWR0dDNKTTJaYUVaZU4yaFFFN2hCbXlwVlowIn19XX0.AiE0CpRr8fnOdDP7zdlrekr3_0pwxUw2SJC1-aagd4ehcWuNzkImaAdJddzsDTqgUcjTw372zst8D8HiPLBkBw"
+      },
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "id": "roster-same-generation",
+      "description": "Different payload at installed generation.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": "roster-initial",
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiIxIiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19LHsiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJKVU81TF9FSlZSRkhhdHlEYWR0dDNKTTJaYUVaZU4yaFFFN2hCbXlwVlowIn19XX0.wvIoo9nCYeJcCgd83pgcDNOnwM9bcY0FW7DC5gVgzdo2-Wi37ZEHxRFc0b_nPWebb7_ZRisvH-zPx0wPvk2SAw"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.generationConflict"
+      }
+    },
+    {
+      "id": "roster-lost-member",
+      "description": "Removal without epoch change.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": "roster-jump",
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiI0IiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19LHsiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJGMFZUdEZiZDM4YVFqc3F4d1FILWFySWVLNm9HRjNsYmZVT21OSUtaUDlVIn19XX0.jXC0QnEdgYe0t_LSOVKfl4hJRyz1w6_jr_oBr4H5AxOfZDwWD7X9dwEUhG4EXvg0xpPXfZbf6NkZbSMLibCyDg"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.epochConflict"
+      }
+    },
+    {
+      "id": "roster-extra-header",
+      "description": "Valid signature but additional protected header.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": null,
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MiLCJjdHkiOiJqc29uIn0.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiIxIiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19XX0.XsHlQCK1YjxnCtDfYvs561okF_54U-NJnIV2jXN2GslOmeAhFkThxmNOZYQMuv7uamHNi0s9ih86_e30xjgqBg"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.invalidCredential"
+      }
+    },
+    {
+      "id": "roster-wrong-alg",
+      "description": "Ed25519 signature with disallowed alg.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": null,
+        "jws": "eyJhbGciOiJFUzI1NiIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiIxIiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19XX0.0wm-kiwVMAak1pUz_1hYA99NpRPJdnpLFdjZ_f74YbG0DC3sMtw837yttwGOjOCeZ43caLcDPmhk-F_2AIPnCA"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.invalidCredential"
+      }
+    },
+    {
+      "id": "roster-noncanonical",
+      "description": "Nonzero discarded bits in signature segment.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": null,
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiIxIiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19XX0.npjrHLMXo-Ps9LHJqugMteeP2Xs9uHANw_Jg_-VoUt9UtbaFm_a1aEpeDNBNArYy5sybUMS13GQmrg-6oo5eBR"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.invalidCredential"
+      }
+    },
+    {
+      "id": "roster-tampered",
+      "description": "Generation changed after signing.",
+      "input": {
+        "kind": "roster",
+        "rootKeyIdRef": "key-root",
+        "previousRosterId": null,
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IjFJRzJ0TUg3SjJ3Ykpabk9mOExKelFpdEtmN0xNdm9BRWxzdURNVk01NFkiLCJ0eXAiOiJpcGFiLXJvc3Rlci12MStqd3MifQ.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImdlbmVyYXRpb24iOiI5IiwiZXBvY2giOiIxIiwibWVtYmVycyI6W3siZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJrZXkiOnsia3R5IjoiT0tQIiwiY3J2IjoiRWQyNTUxOSIsIngiOiJLYXk2NFVHOHl2Q3lMaHFVMDAwTHh6WWVVbTBMX2hMSWw1UzhreUtXYmRjIn19XX0.npjrHLMXo-Ps9LHJqugMteeP2Xs9uHANw_Jg_-VoUt9UtbaFm_a1aEpeDNBNArYy5sybUMS13GQmrg-6oo5eBQ"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.invalidSignature"
+      }
+    },
+    {
+      "id": "barrier-empty",
+      "description": "No revocations.",
+      "input": {
+        "kind": "barrier",
+        "G": [],
+        "L": []
+      },
+      "expected": {
+        "jcs": "[[],[]]",
+        "digestBase64Url": "ZD1UNxBCluIdkG7LFbLJatJ48gz8SvU7Ertgab2FNyY"
+      }
+    },
+    {
+      "id": "barrier-global",
+      "description": "Only a global revocation.",
+      "input": {
+        "kind": "barrier",
+        "G": [
+          [
+            "WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s",
+            "1"
+          ]
+        ],
+        "L": []
+      },
+      "expected": {
+        "jcs": "[[[\"WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s\",\"1\"]],[]]",
+        "digestBase64Url": "vduSYqKmxkP_y8vKVe59Hm8YEHRWEiVAShGFsoVJ2ew"
+      }
+    },
+    {
+      "id": "barrier-target",
+      "description": "Only a targeted revocation.",
+      "input": {
+        "kind": "barrier",
+        "G": [],
+        "L": [
+          [
+            "AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc",
+            "2"
+          ]
+        ]
+      },
+      "expected": {
+        "jcs": "[[],[[\"AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc\",\"2\"]]]",
+        "digestBase64Url": "HxcQYPn_WWYV44iOX1McmEmFqfAOYOpsEaHyW8iMy5U"
+      }
+    },
+    {
+      "id": "barrier-both",
+      "description": "Global and targeted revocations.",
+      "input": {
+        "kind": "barrier",
+        "G": [
+          [
+            "WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s",
+            "1"
+          ]
+        ],
+        "L": [
+          [
+            "AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc",
+            "2"
+          ]
+        ]
+      },
+      "expected": {
+        "jcs": "[[[\"WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s\",\"1\"]],[[\"AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc\",\"2\"]]]",
+        "digestBase64Url": "HrO6b_Wl8fbVqXTXMyxIzGvxLKTLI2xFexNh1D2P7zU"
+      }
+    },
+    {
+      "id": "barrier-multiple",
+      "description": "Sort each list by ASCII issuer, keeping counters as strings.",
+      "input": {
+        "kind": "barrier",
+        "G": [
+          [
+            "AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc",
+            "9"
+          ],
+          [
+            "HlHgCcjrhbeyw80VMef51yPwhyRqjiwLdwSLRqo7hSI",
+            "18446744073709551615"
+          ],
+          [
+            "WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s",
+            "10"
+          ]
+        ],
+        "L": [
+          [
+            "AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc",
+            "12"
+          ],
+          [
+            "WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s",
+            "11"
+          ]
+        ]
+      },
+      "expected": {
+        "jcs": "[[[\"AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc\",\"9\"],[\"HlHgCcjrhbeyw80VMef51yPwhyRqjiwLdwSLRqo7hSI\",\"18446744073709551615\"],[\"WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s\",\"10\"]],[[\"AkXIZFzonb59ZmGwyKgi3H3BwMi6amevqdKQiLZhdtc\",\"12\"],[\"WeVHjIQTOLKu-P74oC-WL-MNn_sLM5CvrzuMjDFC3-s\",\"11\"]]]",
+        "digestBase64Url": "JMWo1ZaLNwiVH2kBA_F6HOUyQAymKKLfqCVa40zEZsM"
+      }
+    },
+    {
+      "id": "jcs-utf16",
+      "description": "JCS primitive only: UTF-16 key order, escaping and no NFC.",
+      "input": {
+        "kind": "jcs",
+        "value": {
+          "": "é",
+          "😀": "é",
+          "\r": "\t\n\"\\",
+          "z": {
+            "é": true,
+            "a": false
+          }
+        }
+      },
+      "expected": {
+        "jcs": "{\"\\r\":\"\\t\\n\\\"\\\\\",\"z\":{\"a\":false,\"é\":true},\"😀\":\"é\",\"\":\"é\"}",
+        "digestBase64Url": "A-ARHwPvTI69jT6d3pViAcZx1BmUfrYWfpy8nYi5xJY"
+      }
+    },
+    {
+      "id": "decision-approve",
+      "description": "Global approval at empty barrier.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOm51bGwsImFjdGlvbiI6ImFwcHJvdmUiLCJjb3VudGVyIjoiMSIsImJhcnJpZXIiOiJaRDFVTnhCQ2x1SWRrRzdMRmJMSmF0SjQ4Z3o4U3ZVN0VydGdhYjJGTnlZIn0.bFDtK6rFPfDYgF_bijXhXgq8eFyNL6XKmh7KfHwXddWXVxe7ZyNF5LKp1U5nzncnJPRQzwBm-s19TkrOCbhZCA"
+      },
+      "expected": {
+        "valid": true,
+        "changed": true
+      }
+    },
+    {
+      "id": "decision-revoke",
+      "description": "B globally revokes after A approves.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [
+          "decision-approve"
+        ],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IldlVkhqSVFUT0xLdS1QNzRvQy1XTC1NTm5fc0xNNUN2cnp1TWpERkMzLXMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOm51bGwsImFjdGlvbiI6InJldm9rZSIsImNvdW50ZXIiOiIxIn0.GsVmmNsDgkUx2iOzUqBo6HJpWFbnPmjlD8ebmYpAqbTjWl4maDY0v-1S6AFLgbRXwIbhr7UVTWgKt9VDwmK6Bg"
+      },
+      "expected": {
+        "valid": true,
+        "changed": true
+      }
+    },
+    {
+      "id": "decision-target-revoke",
+      "description": "A revokes only for B.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [
+          "decision-approve",
+          "decision-revoke"
+        ],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhY3Rpb24iOiJyZXZva2UiLCJjb3VudGVyIjoiMiJ9.cKIsDKnwhxMBP3--1_Mw9yp31o0FGIRNyAn2srfdtHriKL6KNW7VwE5IXTBOFIxS8iosJOtmesWk_74d20WDAQ"
+      },
+      "expected": {
+        "valid": true,
+        "changed": true
+      }
+    },
+    {
+      "id": "decision-target-approve",
+      "description": "Approve B with both revocations observed.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [
+          "decision-approve",
+          "decision-revoke",
+          "decision-target-revoke"
+        ],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhY3Rpb24iOiJhcHByb3ZlIiwiY291bnRlciI6IjMiLCJiYXJyaWVyIjoiSHJPNmJfV2w4ZmJWcVhUWE15eEl6R3Z4TEtUTEkyeEZleE5oMUQyUDd6VSJ9.JyOMFL5AKyUy-y4U-U-3dpox7Kydex3udqSipaqoRuvvzajHC8Ikzr9k_rWwjyh4jKhyOtWPs7NlQFcBNVM5Bw"
+      },
+      "expected": {
+        "valid": true,
+        "changed": true
+      }
+    },
+    {
+      "id": "decision-fresh",
+      "description": "Global reapproval signs only the global list.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [
+          "decision-approve",
+          "decision-revoke",
+          "decision-target-revoke"
+        ],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOm51bGwsImFjdGlvbiI6ImFwcHJvdmUiLCJjb3VudGVyIjoiNCIsImJhcnJpZXIiOiJ2ZHVTWXFLbXhrUF95OHZLVmU1OUhtOFlFSFJXRWlWQVNoR0Zzb1ZKMmV3In0.3hdoZ4RKbWMsJnlEzFRPrjVpTX_yXDshzfAMTXa49_gwR5W0WCnSEeOaCmgEt5rB6aDdfl1qebdhlFetXuxlBQ"
+      },
+      "expected": {
+        "valid": true,
+        "changed": true
+      }
+    },
+    {
+      "id": "decision-stale",
+      "description": "Lower counter is a successful no-op.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [
+          "decision-fresh"
+        ],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOm51bGwsImFjdGlvbiI6ImFwcHJvdmUiLCJjb3VudGVyIjoiMSIsImJhcnJpZXIiOiJaRDFVTnhCQ2x1SWRrRzdMRmJMSmF0SjQ4Z3o4U3ZVN0VydGdhYjJGTnlZIn0.bFDtK6rFPfDYgF_bijXhXgq8eFyNL6XKmh7KfHwXddWXVxe7ZyNF5LKp1U5nzncnJPRQzwBm-s19TkrOCbhZCA"
+      },
+      "expected": {
+        "valid": true,
+        "changed": false
+      }
+    },
+    {
+      "id": "decision-replay",
+      "description": "Identical payload is idempotent.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [
+          "decision-target-approve"
+        ],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhY3Rpb24iOiJhcHByb3ZlIiwiY291bnRlciI6IjMiLCJiYXJyaWVyIjoiSHJPNmJfV2w4ZmJWcVhUWE15eEl6R3Z4TEtUTEkyeEZleE5oMUQyUDd6VSJ9.JyOMFL5AKyUy-y4U-U-3dpox7Kydex3udqSipaqoRuvvzajHC8Ikzr9k_rWwjyh4jKhyOtWPs7NlQFcBNVM5Bw"
+      },
+      "expected": {
+        "valid": true,
+        "changed": false
+      }
+    },
+    {
+      "id": "decision-conflict",
+      "description": "Same slot and counter, different barrier.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [
+          "decision-target-approve"
+        ],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDIiLCJhY3Rpb24iOiJhcHByb3ZlIiwiY291bnRlciI6IjMiLCJiYXJyaWVyIjoiSHhjUVlQbl9XV1lWNDRpT1gxTWNtRW1GcWZBT1lPcHNFYUh5VzhpTXk1VSJ9.LFBRh8p9xmnTzB4DJbtl54f-tdPMHox4Ml3Ta5IwHQKZiLoluAlprISJ7aTUyAb8NS0f1Ji4rrceJ14K_stlDw"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.counterConflict"
+      }
+    },
+    {
+      "id": "decision-zero",
+      "description": "Revoke counter must be positive.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOm51bGwsImFjdGlvbiI6InJldm9rZSIsImNvdW50ZXIiOiIwIn0.iJGTU4B9P2Lz7NvepFi2BaAGGOt-EOhCndVOfQeJwh6dab_vk6o7c1PjeSXUey08GIa2_o8XpSw9yyBDGoZlCg"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.invalidCredential"
+      }
+    },
+    {
+      "id": "decision-epoch",
+      "description": "Previous epoch no longer applies.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-contraction",
+        "priorDecisionIds": [],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkFrWElaRnpvbmI1OVptR3d5S2dpM0gzQndNaTZhbWV2cWRLUWlMWmhkdGMiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOm51bGwsImFjdGlvbiI6ImFwcHJvdmUiLCJjb3VudGVyIjoiMSIsImJhcnJpZXIiOiJaRDFVTnhCQ2x1SWRrRzdMRmJMSmF0SjQ4Z3o4U3ZVN0VydGdhYjJGTnlZIn0.bFDtK6rFPfDYgF_bijXhXgq8eFyNL6XKmh7KfHwXddWXVxe7ZyNF5LKp1U5nzncnJPRQzwBm-s19TkrOCbhZCA"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.epochConflict"
+      }
+    },
+    {
+      "id": "decision-unknown",
+      "description": "C is absent from the installed roster.",
+      "input": {
+        "kind": "decision",
+        "rosterId": "roster-expansion",
+        "priorDecisionIds": [],
+        "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6IkhsSGdDY2pyaGJleXc4MFZNZWY1MXlQd2h5UnFqaXdMZHdTTFJxbzdoU0kiLCJ0eXAiOiJpcGFiLWRlY2lzaW9uLXYxK2p3cyJ9.eyJyb290IjoiMUlHMnRNSDdKMndiSlpuT2Y4TEp6UWl0S2Y3TE12b0FFbHN1RE1WTTU0WSIsImVwb2NoIjoiMSIsImFwcENpZCI6ImJhZnliZWlkMjRzMzZmNGRhNnBmY2FkcHl6bW5xZ2c1ZnNjcmJ5Z3k3eDQ2aGplbnJlNzN1dHRpeWttIiwiZGV2aWNlSWQiOm51bGwsImFjdGlvbiI6InJldm9rZSIsImNvdW50ZXIiOiIxIn0.6-I2vx0x8TLFPk3mewYXrP3FuZ24Jv2_pt4YC9lg-bvrPaHPpz_IushcQXq5I1Eve3Yn1XkFPd0kytDLvjF3BA"
+      },
+      "expected": {
+        "valid": false,
+        "errorCode": "trust.invalidSignature"
+      }
+    }
+  ]
+}
