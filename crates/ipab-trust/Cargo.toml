@@ -7,7 +7,21 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
 ipab-protocol = { path = "../ipab-protocol" }
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+cid.workspace = true
+hex.workspace = true
+multihash.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true
