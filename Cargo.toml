@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ipab-protocol",
+    "crates/ipab-store",
+    "crates/ipab-trust",
+    "crates/ipab-session",
+    "crates/ipab-kernel",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/silvermoon-work/ipab-kernel"
+rust-version = "1.75"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

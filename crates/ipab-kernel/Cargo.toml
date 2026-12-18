@@ -1,0 +1,16 @@
+[package]
+name = "ipab-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ipab-protocol = { path = "../ipab-protocol" }
+ipab-store = { path = "../ipab-store" }
+ipab-trust = { path = "../ipab-trust" }
+ipab-session = { path = "../ipab-session" }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "ipab-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ipab-protocol = { path = "../ipab-protocol" }
+
+[lints]
+workspace = true
