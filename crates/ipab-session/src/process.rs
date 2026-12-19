@@ -229,6 +229,57 @@ impl Drop for WindowsJobObject {
     }
 }
 
+/// Elevated Windows runners can give Node backup/restore privileges. Remove
+/// them from the suspended child's token so libuv cannot enable them and
+/// bypass the workspace DACL when opening files with backup semantics.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn restrict_child_file_privileges(
+    process: windows_sys::Win32::Foundation::HANDLE,
+) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, ERROR_SUCCESS};
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, SE_BACKUP_NAME, SE_PRIVILEGE_REMOVED,
+        SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+
+    // SAFETY: The child owns the live process handle. We own and close only
+    // its newly opened token. TOKEN_PRIVILEGES has room for one entry.
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_ADJUST_PRIVILEGES, &mut token) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let token = OwnedHandle::from_raw_handle(token);
+        for name in [SE_BACKUP_NAME, SE_RESTORE_NAME] {
+            let mut privileges: TOKEN_PRIVILEGES = std::mem::zeroed();
+            privileges.PrivilegeCount = 1;
+            privileges.Privileges[0].Attributes = SE_PRIVILEGE_REMOVED;
+            if LookupPrivilegeValueW(std::ptr::null(), name, &mut privileges.Privileges[0].Luid)
+                == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let ok = AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &privileges,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            // A normal non-admin token has neither privilege to begin with.
+            let status = windows_sys::Win32::Foundation::GetLastError();
+            if ok == 0 || !matches!(status, ERROR_SUCCESS | ERROR_NOT_ALL_ASSIGNED) {
+                return Err(std::io::Error::from_raw_os_error(status as i32));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resume the primary thread of a newly created `CREATE_SUSPENDED` Windows child process.
 ///
 /// Tokio retains the process handle but not the primary thread handle. Refuse
@@ -396,6 +447,12 @@ impl SupervisedProcess {
                 ));
             };
             let proc_handle = raw as windows_sys::Win32::Foundation::HANDLE;
+            if restrict_child_file_privileges(proc_handle).is_err() {
+                terminate_and_reap_windows_process(proc_handle)?;
+                return Err(SessionError::StartFailed(
+                    "failed to restrict suspended child file privileges".into(),
+                ));
+            }
             if job.assign_process(proc_handle).is_err() {
                 terminate_and_reap_windows_process(proc_handle)?;
                 let _ = job.terminate();
