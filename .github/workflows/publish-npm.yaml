@@ -4,12 +4,19 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      resume_meta_and_client_only:
+        description: "Skip Rust build/GitHub Release/platform publish and only run publish-npm-meta-and-client"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   preflight:
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.resume_meta_and_client_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,6 +33,7 @@ jobs:
 
   build-and-smoke:
     needs: [preflight]
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.resume_meta_and_client_only }}
     strategy:
       fail-fast: true
       matrix:
@@ -110,6 +118,7 @@ jobs:
 
   github-release:
     needs: [build-and-smoke]
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.resume_meta_and_client_only }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -143,6 +152,7 @@ jobs:
 
   publish-npm-platforms:
     needs: [build-and-smoke, github-release]
+    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.resume_meta_and_client_only }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -160,18 +170,24 @@ jobs:
           path: npm-bins
       - name: Publish all 6 platform binary packages with OIDC provenance
         run: |
-          packages=()
+          ver="${GITHUB_REF_NAME#v}"
           for suffix in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc win32-arm64-msvc; do
-            pkg="./npm-bins/npm-bin-${suffix}/ipab-kernel-${suffix}-${GITHUB_REF_NAME#v}.tgz"
-            test -s "$pkg"
-            packages+=("$pkg")
+            tgz="./npm-bins/npm-bin-${suffix}/ipab-kernel-${suffix}-${ver}.tgz"
+            test -s "$tgz"
           done
-          for pkg in "${packages[@]}"; do
-            npm publish "$pkg" --provenance --access public
+          for suffix in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc win32-arm64-msvc; do
+            pkg_name="@ipab/kernel-${suffix}"
+            tgz="./npm-bins/npm-bin-${suffix}/ipab-kernel-${suffix}-${ver}.tgz"
+            if npm view "${pkg_name}@${ver}" version >/dev/null 2>&1; then
+              echo "Skipping ${pkg_name}@${ver}: already published"
+            else
+              npm publish "$tgz" --provenance --access public
+            fi
           done
 
   publish-npm-meta-and-client:
     needs: [publish-npm-platforms]
+    if: ${{ always() && !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.resume_meta_and_client_only == true) || needs.publish-npm-platforms.result == 'success') }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -183,10 +199,17 @@ jobs:
         with:
           node-version: "24"
       - run: npm install -g npm@11 && npm --version
-      - run: npm ci
+      - run: npm ci --omit=optional
       - run: npm run build
       - run: npm run typecheck
       - name: Publish @ipab/kernel and @ipab/kernel-client with OIDC provenance
         run: |
-          (cd packages/kernel && npm publish --provenance --access public)
-          (cd packages/kernel-client && npm publish --provenance --access public)
+          for dir in packages/kernel packages/kernel-client; do
+            pkg_name="$(node -p "require('./${dir}/package.json').name")"
+            pkg_ver="$(node -p "require('./${dir}/package.json').version")"
+            if npm view "${pkg_name}@${pkg_ver}" version >/dev/null 2>&1; then
+              echo "Skipping ${pkg_name}@${pkg_ver}: already published"
+            else
+              (cd "$dir" && npm publish --provenance --access public)
+            fi
+          done
