@@ -285,8 +285,8 @@ impl StateDirLock {
                 .share_mode(0)
                 .open(&lock_path)
                 .map_err(|e| {
-                    if e.raw_os_error() == Some(32)
-                        || e.kind() == std::io::ErrorKind::PermissionDenied
+                    if e.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION as i32)
                     {
                         KernelError::AlreadyLocked(format!(
                             "state directory is already owned by another daemon instance ({})",
@@ -308,6 +308,39 @@ impl StateDirLock {
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
     }
+}
+
+#[cfg(unix)]
+impl Drop for StateDirLock {
+    fn drop(&mut self) {
+        use std::os::fd::AsRawFd;
+
+        // A concurrent fork can retain the open file description until exec,
+        // so closing our descriptor alone need not release the flock in time.
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+        if rc != 0 {
+            tracing::warn!(
+                "failed to unlock state directory: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn lock_releases_even_while_a_duplicate_descriptor_survives() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = StateDirLock::acquire(dir.path()).unwrap();
+    let inherited = lock._file.try_clone().unwrap();
+    assert!(matches!(
+        StateDirLock::acquire(dir.path()),
+        Err(KernelError::AlreadyLocked(_))
+    ));
+    drop(lock);
+    let _next = StateDirLock::acquire(dir.path()).unwrap();
+    drop(inherited);
 }
 
 /// Bound local IPC listener (UDS on Unix, Named Pipe on Windows).

@@ -13,7 +13,7 @@ pub mod probe;
 pub mod unixfs;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -164,8 +164,41 @@ fn map_sqlite_err(err: rusqlite::Error) -> StoreError {
     }
 }
 
+#[cfg(not(windows))]
 fn sync_dir(path: &FsPath) -> Result<(), StoreError> {
-    File::open(path)?.sync_all()?;
+    fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+// Windows has no portable directory fsync. Publish the already flushed,
+// closed block with a write-through rename before committing SQLite metadata.
+#[cfg(windows)]
+fn publish_block(tmp: &FsPath, target: &FsPath) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let wide = |path: &FsPath| {
+        path.as_os_str()
+            .encode_wide()
+            .chain([0])
+            .collect::<Vec<_>>()
+    };
+    let source = wide(tmp);
+    let destination = wide(target);
+    // SAFETY: both NUL-terminated UTF-16 buffers live through the call.
+    #[allow(unsafe_code)]
+    let moved = unsafe {
+        MoveFileExW(
+            source.as_ptr(),
+            destination.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if moved == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
     Ok(())
 }
 
@@ -332,14 +365,20 @@ impl StoreInner {
         let final_path = block_file_path(&self.blocks_dir, cid, storage_version);
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)?;
+            #[cfg(windows)]
+            publish_block(&tmp_path, &final_path)?;
+            #[cfg(not(windows))]
             fs::rename(&tmp_path, &final_path)?;
             if self.fault() == FaultPoint::DirectorySync {
                 return Err(StoreError::storage_failure(
                     "simulated directory sync failure",
                 ));
             }
-            sync_dir(parent)?;
-            sync_dir(&self.blocks_dir)?;
+            #[cfg(not(windows))]
+            {
+                sync_dir(parent)?;
+                sync_dir(&self.blocks_dir)?;
+            }
         }
         Ok(())
     }
@@ -1065,7 +1104,11 @@ impl StoreInner {
             Cid::parse(cid).map_err(|_| StoreError::storage_failure("invalid pending CID"))?;
         let path = block_file_path(&self.blocks_dir, &cid, ver as u64);
         match fs::remove_file(&path) {
-            Ok(()) => sync_dir(path.parent().unwrap()),
+            Ok(()) => {
+                #[cfg(not(windows))]
+                sync_dir(path.parent().unwrap())?;
+                Ok(())
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -1121,6 +1164,7 @@ impl ContentStore {
         let tmp_dir = config.state_dir.join("tmp");
         fs::create_dir_all(&blocks_dir)?;
         fs::create_dir_all(&tmp_dir)?;
+        #[cfg(not(windows))]
         sync_dir(&config.state_dir)?;
 
         let db_path = config.state_dir.join("metadata.db");
