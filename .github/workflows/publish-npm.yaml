@@ -199,7 +199,7 @@ jobs:
         with:
           node-version: "24"
       - run: npm install -g npm@11 && npm --version
-      - run: npm ci --omit=optional
+      - run: npm install --omit=optional --no-package-lock --no-audit --no-fund
       - run: npm run build
       - run: npm run typecheck
       - name: Publish @ipab/kernel and @ipab/kernel-client with OIDC provenance
