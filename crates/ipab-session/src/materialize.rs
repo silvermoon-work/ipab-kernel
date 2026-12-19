@@ -313,8 +313,12 @@ fn populate_and_lock(root_dir: &Path, entries: &[ProgramEntry]) -> Result<(), Se
             SessionError::StorageFailure("failed to mark program directory read-only".into())
         })?;
     }
-    set_readonly_dir(root_dir).map_err(|_| {
-        SessionError::StorageFailure("failed to mark session workspace read-only".into())
+    set_readonly_dir(root_dir).map_err(|e| {
+        SessionError::StorageFailure(format!(
+            "failed to mark session workspace read-only ({:?}, OS code {:?})",
+            e.kind(),
+            e.raw_os_error()
+        ))
     })?;
 
     Ok(())
@@ -418,15 +422,16 @@ fn restrict_directory_creation(path: &Path) -> std::io::Result<()> {
         GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
-        WRITE_DAC,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, WRITE_DAC,
     };
 
     let dir = fs::OpenOptions::new()
         .access_mode(FILE_GENERIC_READ | WRITE_DAC)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    let sddl: Vec<_> = "D:P(A;;FRFXSDWD;;;OW)(A;;0x100;;;OW)(A;OIIO;FA;;;OW)\0"
+    // Deny FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY to everyone. Owner gets
+    // read, execute, delete, WRITE_DAC, and FILE_WRITE_ATTRIBUTES.
+    let sddl: Vec<_> = "D:P(D;;0x00000006;;;WD)(A;;0x001701a9;;;OW)(A;OIIO;FA;;;OW)\0"
         .encode_utf16()
         .collect();
     let mut descriptor = std::ptr::null_mut();
@@ -464,18 +469,14 @@ fn restrict_directory_creation(path: &Path) -> std::io::Result<()> {
             return Err(std::io::Error::from_raw_os_error(status as i32));
         }
     }
-    for right in [FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY] {
-        match fs::OpenOptions::new()
-            .access_mode(right)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)
-        {
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
-            Err(e) => return Err(e),
-            Ok(_) => return Err(std::io::Error::other("workspace still writable")),
-        }
+    // Test actual creation, not a directory handle with backup semantics.
+    // A successful probe fails materialization and is removed by workspace Drop.
+    let probe = path.join(uuid::Uuid::new_v4().to_string());
+    match fs::File::create_new(&probe) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(std::io::Error::other("workspace still writable")),
     }
-    Ok(())
 }
 
 /// Restore write permissions top-down and remove `root` and all its contents.
