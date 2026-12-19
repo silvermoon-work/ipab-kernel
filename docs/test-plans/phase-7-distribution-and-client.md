@@ -246,7 +246,7 @@ Real-binary coverage is required alongside SDK fixture/type tests. The [Phase 6 
 | CI04 | Native conformance and job result accounting | All seven groups execute on all three OSes; reject zero-test Windows green, blanket skips and hidden ignored normative tests |
 | CI05 | Fresh checkout, isolated state, concurrent jobs and failure reporting | No shared instance collisions or stale local artifacts; daemon/session cleanup occurs on failure/cancel; failed/skipped scenarios and platform gaps are visible |
 
-### `.github/workflows/release.yml` — static / dry-run validation
+### `.github/workflows/publish-npm.yaml` — static / dry-run validation
 
 | Platform package suffix | Required Rust target |
 |---|---|

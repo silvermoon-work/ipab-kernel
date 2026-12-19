@@ -33,7 +33,7 @@ ipab-kernel/
 ├── .github/
 │   └── workflows/
 │       ├── ci.yml                     # Native Rust, conformance & TypeScript gates
-│       └── release.yml                # Tagged native builds, GitHub Releases & npm
+│       └── publish-npm.yaml           # Tagged native builds, GitHub Releases & npm
 ├── package.json                       # Private npm workspace root
 ├── package-lock.json                  # Single committed JS lockfile
 ├── packages/                          # Each directory maps to @ipab/<directory>
@@ -292,4 +292,4 @@ The [owner sign-offs](../decisions-for-owner-review.md) confirm the Phase 1–2 
 - **Launcher:** `@ipab/kernel` pins all six `@ipab/kernel-*` packages in §2 as exact, same-version `optionalDependencies`. Each ships one native binary and a minimal manifest with `os`, `cpu` and, on GNU Linux, `libc: ["glibc"]`. The thin JS CLI resolves only the matching installed binary, forwards arguments, stdio and exit status, and reports unsupported hosts or missing optional packages without downloading or compiling.
 - **SDK:** `@ipab/kernel-client` is a pure TypeScript client for the frozen `spec/kernel-abi-1.0.md`. Use `node:http` with `socketPath` over UDS or Named Pipes, optionally starting the daemon via the launcher. Match `crates/ipab-kernel/src/ipc.rs` byte-for-byte for canonical paths, §1 `stateHash`, platform directory selection and UID/SID-derived names. Verify parity against Rust on each OS. Expose all 19 typed control methods, backpressured file and CARv1 uploads/downloads, file `Range` (`206`/`416`), and typed ABI §8 error envelopes. Resume SSE with `Last-Event-ID` including safe `events.checkpoint` watermarks; surface replay gaps (`409`) for resynchronization.
 - **CI:** `.github/workflows/ci.yml` sets up Node.js 22 on `ubuntu-latest`, `macos-latest` and `windows-latest`, runs §6 including `cargo build -p ipab-kernel` before `cargo test --workspace`, and requires `@ipab/kernel-client` build and test jobs against native daemons. Retain the pinned Rust 1.85.0 gate.
-- **Release:** On version tags, `.github/workflows/release.yml` builds and smoke-tests all six §2 targets in a native OS/architecture matrix. Publish the binaries and `SHA256SUMS` to GitHub Releases. Publish the six binary packages first, then `@ipab/kernel` and `@ipab/kernel-client` at the same version, using npm OIDC trusted publishing with provenance attestations for every package. macOS notarization and Windows Authenticode are deferred beyond v1.0.
+- **Release:** On version tags, `.github/workflows/publish-npm.yaml` builds and smoke-tests all six §2 targets in a native OS/architecture matrix. Publish the binaries and `SHA256SUMS` to GitHub Releases. Publish the six binary packages first, then `@ipab/kernel` and `@ipab/kernel-client` at the same version, using npm OIDC trusted publishing with provenance attestations for every package. macOS notarization and Windows Authenticode are deferred beyond v1.0.

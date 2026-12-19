@@ -228,3 +228,36 @@ describe("@ipab/kernel platform resolution (P03, P04, P05)", () => {
     );
   });
 });
+
+describe("release workflow npm OIDC Trusted Publishing alignment", () => {
+  it("uses publish-npm.yaml with environment: npm, id-token: write, npm@11, and no NODE_AUTH_TOKEN", () => {
+    const workflowPath = path.join(REPO_ROOT, ".github/workflows/publish-npm.yaml");
+    assert.ok(fs.existsSync(workflowPath), ".github/workflows/publish-npm.yaml must exist");
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, ".github/workflows/release.yml")),
+      false,
+      "legacy .github/workflows/release.yml must not exist"
+    );
+
+    const yaml = fs.readFileSync(workflowPath, "utf8").replace(/\r\n/g, "\n");
+    assert.equal(
+      yaml.includes("NODE_AUTH_TOKEN"),
+      false,
+      "publish-npm.yaml must not set NODE_AUTH_TOKEN when using OIDC Trusted Publishing"
+    );
+
+    const jobBlocks = yaml.split(/\n(?=  [a-z0-9-]+:\n)/);
+    for (const jobName of ["publish-npm-platforms", "publish-npm-meta-and-client"]) {
+      const jobBlock = jobBlocks.find((block) => block.startsWith(`  ${jobName}:\n`));
+      assert.ok(jobBlock, `workflow must define job ${jobName}`);
+      assert.match(jobBlock, /^    environment: npm$/m, `${jobName} must declare environment: npm`);
+      assert.match(jobBlock, /^      id-token: write$/m, `${jobName} must grant id-token: write`);
+      assert.match(jobBlock, /npm install -g npm@11/, `${jobName} must upgrade to npm@11 for OIDC`);
+      assert.match(
+        jobBlock,
+        /npm publish .*--provenance --access public/,
+        `${jobName} must publish with --provenance --access public`
+      );
+    }
+  });
+});

@@ -144,6 +144,7 @@ jobs:
   publish-npm-platforms:
     needs: [build-and-smoke, github-release]
     runs-on: ubuntu-latest
+    environment: npm
     permissions:
       id-token: write
       contents: read
@@ -152,7 +153,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npm install -g npm@11
+      - run: npm install -g npm@11 && npm --version
       - uses: actions/download-artifact@v4
         with:
           pattern: npm-bin-*
@@ -172,6 +173,7 @@ jobs:
   publish-npm-meta-and-client:
     needs: [publish-npm-platforms]
     runs-on: ubuntu-latest
+    environment: npm
     permissions:
       id-token: write
       contents: read
@@ -180,7 +182,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - run: npm install -g npm@11
+      - run: npm install -g npm@11 && npm --version
       - run: npm ci
       - run: npm run build
       - run: npm run typecheck

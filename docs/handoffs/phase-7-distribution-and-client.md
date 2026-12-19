@@ -3,7 +3,7 @@
 **Review snapshot:** uncommitted changes over `ab694c6`, 2026-12-19. Not v1.0 release acceptance.
 
 - Root npm workspace/lockfile, strict TS configuration and `packages/`: launcher, six exact `0.1.0` optional native packages and zero-runtime-dependency SDK. Reviewed 19 control routes and 35 status mappings. Fixed Windows directory access/UTF-8 and read-only trust fixture, CLI signal exit, JSON and response validation, range metadata, SSE watermarks and body cancellation.
-- `.github/workflows/{ci,release}.yml`: require seven non-empty native suites; preflight versions, smoke-test six packed native targets, verify archive inventory and SHA256SUMS, then publish platform tarballs → launcher → SDK with OIDC provenance. No OS signing.
+- `.github/workflows/ci.yml` and `.github/workflows/publish-npm.yaml`: require seven non-empty native suites; preflight versions, smoke-test six packed native targets, verify archive inventory and SHA256SUMS, then publish platform tarballs → launcher → SDK with OIDC provenance. No OS signing.
 
 ## Local evidence — macOS arm64, Node 26.15.0, npm 10.9.7, Rust 1.100.1
 
