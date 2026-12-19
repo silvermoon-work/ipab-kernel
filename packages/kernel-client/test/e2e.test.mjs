@@ -55,18 +55,24 @@ async function readStreamToBuffer(stream) {
   return Buffer.concat(chunks);
 }
 
-async function waitForDaemonReady(client, child, stderrRef, timeoutMs = 15_000) {
+async function waitForDaemonReady(stateDir, child, stderrRef, timeoutMs = 15_000) {
   const deadline = Date.now() + timeoutMs;
   let lastError = null;
+  let client;
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) {
+    if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(
-        `ipab-kernel exited early with code ${child.exitCode}: ${stderrRef.text}`
+        `ipab-kernel exited early (${child.exitCode ?? child.signalCode}): ${stderrRef.text}`
       );
     }
+    if (!fs.existsSync(stateDir)) {
+      await new Promise((r) => setTimeout(r, 50));
+      continue;
+    }
+    client ??= new KernelClient({ endpoint: deriveEndpoint(stateDir) });
     try {
       await client.kernel.ping();
-      return;
+      return client;
     } catch (err) {
       lastError = err;
       await new Promise((r) => setTimeout(r, 50));
@@ -122,7 +128,8 @@ describe("@ipab/kernel-client real-binary E2E", () => {
       fs.existsSync(KERNEL_BIN),
       `Compiled kernel binary not found at ${KERNEL_BIN}. Run: cargo build -p ipab-kernel`
     );
-    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    // Let the daemon create its own state directory with the required Windows owner.
+    fs.mkdirSync(runDir, { recursive: true, mode: 0o700 });
     fs.writeFileSync(trustRootPath, JSON.stringify(ownerRoot.publicJwk), "utf8");
     // Windows trust provisioning also requires the read-only attribute.
     fs.chmodSync(trustRootPath, 0o400);
@@ -148,9 +155,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
       stderrRef.text += chunk.toString("utf8");
     });
 
-    const endpoint = deriveEndpoint(stateDir);
-    client = new KernelClient({ endpoint });
-    await waitForDaemonReady(client, daemon, stderrRef);
+    client = await waitForDaemonReady(stateDir, daemon, stderrRef);
   });
 
   after(async () => {
