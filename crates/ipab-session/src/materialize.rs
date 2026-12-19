@@ -403,29 +403,35 @@ fn set_readonly_dir(path: &Path) -> std::io::Result<()> {
 }
 
 // FILE_ATTRIBUTE_READONLY does not prevent adding files to a Windows directory.
-// Deny FILE_ADD_FILE and FILE_ADD_SUBDIRECTORY, retaining owner access for
-// traversal and removal. Each directory is locked separately, without inheritance.
+// Grant the owner read/traverse and cleanup rights, but no creation rights.
+// Only files inherit full access, so their read-only attributes can be cleared.
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn restrict_directory_creation(path: &Path) -> std::io::Result<()> {
     use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SDDL_REVISION_1,
+        SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
-        SetKernelObjectSecurity, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
     };
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, WRITE_DAC};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
+        WRITE_DAC,
+    };
 
     let dir = fs::OpenOptions::new()
-        .access_mode(WRITE_DAC)
+        .access_mode(FILE_GENERIC_READ | WRITE_DAC)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    let sddl: Vec<_> = "D:P(D;;0x6;;;WD)(A;;FA;;;OW)\0".encode_utf16().collect();
+    let sddl: Vec<_> = "D:P(A;;FRFXSDWD;;;OW)(A;;0x100;;;OW)(A;OIIO;FA;;;OW)\0"
+        .encode_utf16()
+        .collect();
     let mut descriptor = std::ptr::null_mut();
     // SAFETY: The SDDL is NUL-terminated. The descriptor is allocated by
-    // Windows and remains live through SetKernelObjectSecurity on the open dir.
+    // Windows and owns the DACL until SetSecurityInfo returns on the open dir.
     unsafe {
         if ConvertStringSecurityDescriptorToSecurityDescriptorW(
             sddl.as_ptr(),
@@ -436,15 +442,40 @@ fn restrict_directory_creation(path: &Path) -> std::io::Result<()> {
         {
             return Err(std::io::Error::last_os_error());
         }
-        let ok = SetKernelObjectSecurity(
+        let mut dacl = std::ptr::null_mut();
+        let mut present = 0;
+        let mut defaulted = 0;
+        let ok = GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted);
+        if ok == 0 || present == 0 || dacl.is_null() {
+            LocalFree(descriptor);
+            return Err(std::io::Error::other("invalid workspace DACL"));
+        }
+        let status = SetSecurityInfo(
             dir.as_raw_handle(),
+            SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            descriptor,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
         );
-        let error = (ok == 0).then(std::io::Error::last_os_error);
         LocalFree(descriptor);
-        error.map_or(Ok(()), Err)
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(status as i32));
+        }
     }
+    for right in [FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY] {
+        match fs::OpenOptions::new()
+            .access_mode(right)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(std::io::Error::other("workspace still writable")),
+        }
+    }
+    Ok(())
 }
 
 /// Restore write permissions top-down and remove `root` and all its contents.
