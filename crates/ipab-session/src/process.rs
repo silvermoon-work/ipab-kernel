@@ -334,12 +334,11 @@ impl SupervisedProcess {
     /// without a shell, and establishes process-group (Unix) or Job Object (Windows)
     /// containment before returning.
     pub fn spawn(spec: SpawnSpec) -> Result<Self, SessionError> {
-        let mut cmd = Command::new(&spec.node_path);
+        let mut cmd = Command::from(crate::runtime::node_command(&spec.node_path));
         cmd.arg("--")
             .arg(&spec.entry_path)
             .args(&spec.argv)
             .current_dir(&spec.workspace_dir)
-            .env_clear()
             .env(ENV_IPAB_ENDPOINT, &spec.instance_endpoint)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -348,10 +347,6 @@ impl SupervisedProcess {
         #[cfg(windows)]
         {
             use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
-            // Minimal OS variable needed by Win32 DLLs / Node on Windows.
-            if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
-                cmd.env("SYSTEMROOT", sysroot);
-            }
             // Start suspended so zero application instructions or descendant spawns
             // can execute before Job Object containment is established (W01/W02).
             cmd.creation_flags(CREATE_SUSPENDED).kill_on_drop(true);

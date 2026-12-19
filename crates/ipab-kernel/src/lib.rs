@@ -246,6 +246,16 @@ impl KernelDaemon {
 
         let workspace_root = canonical_state_dir.join("runtime");
         harden_state_dir(&workspace_root)?;
+        // Keep the volume GUID for IPC identity, but Node's ESM file URLs
+        // require a drive path for both cwd and the materialized entry.
+        #[cfg(windows)]
+        let workspace_root = {
+            let dos = fs::canonicalize(&workspace_root)?;
+            match dos.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+                Some(path) if std::path::Path::new(path).is_absolute() => PathBuf::from(path),
+                _ => dos,
+            }
+        };
         let discovery = ipab_session::NodeDiscoveryConfig::from_env(
             config.node_path.clone(),
             Some(workspace_root.clone()),

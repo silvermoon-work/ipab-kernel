@@ -18,6 +18,47 @@ use ipab_protocol::{
     TrustApplyResponse, TrustEvaluateRequest, TrustInstallRequest, UInt, Verdict,
 };
 
+async fn request(sock: &std::path::Path, params: &SessionRequestParams) -> Payload {
+    let body = to_string_canonical(params).unwrap();
+    let response = post_raw(
+        sock,
+        "/v1/session/request",
+        "application/json",
+        body.as_bytes(),
+    )
+    .await;
+    if response.status != 200 {
+        let session_id = params.session_id.clone();
+        let snapshot: Snapshot = post_control(
+            sock,
+            "/v1/session/inspect",
+            &SessionIdRequest {
+                session_id: session_id.clone(),
+            },
+        )
+        .await;
+        let logs: LogWindow = post_control(
+            sock,
+            "/v1/session/readLogs",
+            &SessionReadLogsRequest {
+                session_id,
+                offset: None,
+                limit: UInt::new(4096),
+            },
+        )
+        .await;
+        panic!(
+            "session request returned {}: {}; child state: {:?}; stderr: {:?}",
+            response.status,
+            String::from_utf8_lossy(&response.body),
+            snapshot.process.state,
+            String::from_utf8_lossy(logs.data.as_slice())
+        );
+    }
+    assert_eq!(response.header("cache-control"), Some("no-store"));
+    response.json()
+}
+
 async fn authorize_bundle(
     sock: &std::path::Path,
     fixture: &TestTrustFixture,
@@ -179,9 +220,8 @@ rl.on("line", (line) => {
     let sid_b = sid.clone();
     let (res_slow, res_fast): (Payload, Payload) = tokio::join!(
         async move {
-            post_control(
+            request(
                 &sock_a,
-                "/v1/session/request",
                 &SessionRequestParams {
                     session_id: sid_a,
                     payload: Payload {
@@ -193,9 +233,8 @@ rl.on("line", (line) => {
             .await
         },
         async move {
-            post_control(
+            request(
                 &sock_b,
-                "/v1/session/request",
                 &SessionRequestParams {
                     session_id: sid_b,
                     payload: Payload {
@@ -339,9 +378,8 @@ rl.on("line", (line) => {
     let sid = started.process.session_id;
 
     // Fetch descendant PID via request.
-    let reply: Payload = post_control(
+    let reply: Payload = request(
         sock,
-        "/v1/session/request",
         &SessionRequestParams {
             session_id: sid.clone(),
             payload: Payload {

@@ -513,6 +513,7 @@ async fn pv06_materialized_workspace_is_readonly() {
     }
 
     h.manager.shutdown_all().await;
+    assert_eq!(h.workspace_entry_count(), 0);
 }
 
 /// PV-07: Caller-supplied env/cwd/runtime fields rejected (400); inherited secrets stripped; endpoint injected.
@@ -562,8 +563,11 @@ async fn pv07_closed_request_and_clean_child_environment() {
         .iter()
         .map(|v| v.as_str().unwrap().to_string())
         .collect();
-    assert!(!keys.contains(&"NODE_OPTIONS".to_string()));
-    assert!(!keys.contains(&"AWS_SECRET_ACCESS_KEY".to_string()));
+    for key in ["PATH", "NODE_OPTIONS", "AWS_SECRET_ACCESS_KEY"] {
+        assert!(!keys.iter().any(|k| k.eq_ignore_ascii_case(key)));
+    }
+    #[cfg(windows)]
+    assert!(keys.iter().any(|k| k.eq_ignore_ascii_case("SystemRoot")));
 
     h.manager.shutdown_all().await;
 }

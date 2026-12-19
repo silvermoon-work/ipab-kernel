@@ -201,6 +201,17 @@ fn check_executable_file(path: &Path, origin: NodeDiscoverySource) -> Result<(),
     Ok(())
 }
 
+/// Keep the version probe and launched runtime on the same minimal OS environment.
+pub(crate) fn node_command(path: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    cmd.env_clear();
+    #[cfg(windows)]
+    if let Some(root) = std::env::var_os("SystemRoot") {
+        cmd.env("SystemRoot", root);
+    }
+    cmd
+}
+
 /// Validate that `path` is an executable Node.js binary reporting version >= 22.
 pub fn validate_node_binary(
     path: &Path,
@@ -232,15 +243,8 @@ pub fn validate_node_binary(
         });
     }
 
-    let mut cmd = Command::new(&path);
-    cmd.arg("--version").env_clear();
-    #[cfg(windows)]
-    {
-        if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
-            cmd.env("SYSTEMROOT", sysroot);
-        }
-    }
-    let output = cmd
+    let output = node_command(&path)
+        .arg("--version")
         .output()
         .map_err(|err| NodeRuntimeError::InvalidExecutable {
             origin,
