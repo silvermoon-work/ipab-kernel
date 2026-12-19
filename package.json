@@ -1,0 +1,24 @@
+{
+  "name": "ipab-kernel-workspace",
+  "private": true,
+  "version": "0.1.0",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/kernel",
+    "packages/kernel-client"
+  ],
+  "scripts": {
+    "build": "npm run build --workspaces",
+    "typecheck": "npm run typecheck --workspaces",
+    "test:unit": "node --test packages/kernel/test/launcher.test.mjs packages/kernel-client/test/unit.test.mjs",
+    "test:e2e": "node --test packages/kernel-client/test/e2e.test.mjs",
+    "test": "npm run test:unit && npm run test:e2e"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

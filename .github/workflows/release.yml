@@ -1,0 +1,190 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Verify tag and all eight manifests before publishing any assets
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(node -p 'require("./packages/kernel/package.json").version')"
+          npm ci
+          npm run build
+          npm run typecheck
+          npm run test:unit
+
+  build-and-smoke:
+    needs: [preflight]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - suffix: darwin-arm64
+            os: macos-15
+            rust_target: aarch64-apple-darwin
+            bin_name: ipab-kernel
+            archive_ext: tar.gz
+          - suffix: darwin-x64
+            os: macos-15-intel
+            rust_target: x86_64-apple-darwin
+            bin_name: ipab-kernel
+            archive_ext: tar.gz
+          - suffix: linux-x64-gnu
+            os: ubuntu-24.04
+            rust_target: x86_64-unknown-linux-gnu
+            bin_name: ipab-kernel
+            archive_ext: tar.gz
+          - suffix: linux-arm64-gnu
+            os: ubuntu-24.04-arm
+            rust_target: aarch64-unknown-linux-gnu
+            bin_name: ipab-kernel
+            archive_ext: tar.gz
+          - suffix: win32-x64-msvc
+            os: windows-2022
+            rust_target: x86_64-pc-windows-msvc
+            bin_name: ipab-kernel.exe
+            archive_ext: zip
+          - suffix: win32-arm64-msvc
+            os: windows-11-arm
+            rust_target: aarch64-pc-windows-msvc
+            bin_name: ipab-kernel.exe
+            archive_ext: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.rust_target }} -p ipab-kernel
+      - name: Native smoke test
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.rust_target }}/release/${{ matrix.bin_name }}"
+          test "$(rustc -vV | tr -d '\r' | awk '/^host:/ {print $2}')" = "${{ matrix.rust_target }}"
+          test "$("$BIN" --version | tr -d '\r')" = "ipab-kernel ${GITHUB_REF_NAME#v}"
+      - name: Stage release archive and npm binary
+        shell: bash
+        run: |
+          mkdir -p dist-release dist-npm
+          BIN="target/${{ matrix.rust_target }}/release/${{ matrix.bin_name }}"
+          PKG="packages/kernel-${{ matrix.suffix }}"
+          mkdir -p "$PKG/bin"
+          cp "$BIN" "$PKG/bin/${{ matrix.bin_name }}"
+          ASSET="ipab-kernel-${GITHUB_REF_NAME}-${{ matrix.suffix }}.${{ matrix.archive_ext }}"
+          if [ "${{ matrix.archive_ext }}" = "tar.gz" ]; then
+            chmod +x "$PKG/bin/${{ matrix.bin_name }}"
+            tar -C "target/${{ matrix.rust_target }}/release" -czf "dist-release/${ASSET}" "${{ matrix.bin_name }}"
+          else
+            powershell -NoProfile -Command "Compress-Archive -Path 'target/${{ matrix.rust_target }}/release/${{ matrix.bin_name }}' -DestinationPath 'dist-release/${ASSET}'"
+          fi
+          npm pack "./$PKG" --pack-destination dist-npm
+          tar -xzf dist-npm/*.tgz -C dist-npm
+          PACKED="dist-npm/package/bin/${{ matrix.bin_name }}"
+          cmp "$BIN" "$PACKED"
+          "$PACKED" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-archive-${{ matrix.suffix }}
+          path: dist-release/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-bin-${{ matrix.suffix }}
+          path: dist-npm/*.tgz
+          if-no-files-found: error
+
+  github-release:
+    needs: [build-and-smoke]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-archive-*
+          merge-multiple: true
+          path: release-assets
+      - name: Generate and verify SHA256SUMS
+        run: |
+          cd release-assets
+          assets=(ipab-kernel-*)
+          test "${#assets[@]}" -eq 6
+          for suffix in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc win32-arm64-msvc; do
+            ext=tar.gz
+            if [[ "$suffix" == win32-* ]]; then ext=zip; fi
+            test -s "ipab-kernel-${GITHUB_REF_NAME}-${suffix}.${ext}"
+          done
+          sha256sum "${assets[@]}" > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          cat SHA256SUMS
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-assets/* \
+            --title "ipab-kernel ${GITHUB_REF_NAME}" \
+            --generate-notes
+
+  publish-npm-platforms:
+    needs: [build-and-smoke, github-release]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install -g npm@11
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: npm-bin-*
+          path: npm-bins
+      - name: Publish all 6 platform binary packages with OIDC provenance
+        run: |
+          packages=()
+          for suffix in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc win32-arm64-msvc; do
+            pkg="./npm-bins/npm-bin-${suffix}/ipab-kernel-${suffix}-${GITHUB_REF_NAME#v}.tgz"
+            test -s "$pkg"
+            packages+=("$pkg")
+          done
+          for pkg in "${packages[@]}"; do
+            npm publish "$pkg" --provenance --access public
+          done
+
+  publish-npm-meta-and-client:
+    needs: [publish-npm-platforms]
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: npm install -g npm@11
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - name: Publish @ipab/kernel and @ipab/kernel-client with OIDC provenance
+        run: |
+          (cd packages/kernel && npm publish --provenance --access public)
+          (cd packages/kernel-client && npm publish --provenance --access public)

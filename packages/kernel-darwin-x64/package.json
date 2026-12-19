@@ -1,0 +1,23 @@
+{
+  "name": "@ipab/kernel-darwin-x64",
+  "version": "0.1.0",
+  "description": "IPAB 1.0.0 microkernel native binary for macOS x64",
+  "license": "MIT",
+  "os": [
+    "darwin"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "files": [
+    "bin/"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/silvermoon-work/ipab-kernel.git",
+    "directory": "packages/kernel-darwin-x64"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

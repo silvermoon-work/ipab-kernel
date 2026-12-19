@@ -1,0 +1,45 @@
+{
+  "name": "@ipab/kernel",
+  "version": "0.1.0",
+  "description": "IPAB 1.0.0 local microkernel launcher and platform binary resolver",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "ipab-kernel": "./bin/ipab-kernel.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "bin/",
+    "dist/"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "optionalDependencies": {
+    "@ipab/kernel-darwin-arm64": "0.1.0",
+    "@ipab/kernel-darwin-x64": "0.1.0",
+    "@ipab/kernel-linux-x64-gnu": "0.1.0",
+    "@ipab/kernel-linux-arm64-gnu": "0.1.0",
+    "@ipab/kernel-win32-x64-msvc": "0.1.0",
+    "@ipab/kernel-win32-arm64-msvc": "0.1.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/silvermoon-work/ipab-kernel.git",
+    "directory": "packages/kernel"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

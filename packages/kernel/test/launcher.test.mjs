@@ -1,0 +1,230 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  PLATFORM_PACKAGES,
+  resolveKernelBinaryPath,
+  resolvePlatformPackageName,
+} from "../dist/index.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, "../../..");
+
+const EXPECTED_PLATFORMS = [
+  {
+    dir: "kernel-darwin-arm64",
+    name: "@ipab/kernel-darwin-arm64",
+    os: ["darwin"],
+    cpu: ["arm64"],
+    libc: undefined,
+    bin: "ipab-kernel",
+  },
+  {
+    dir: "kernel-darwin-x64",
+    name: "@ipab/kernel-darwin-x64",
+    os: ["darwin"],
+    cpu: ["x64"],
+    libc: undefined,
+    bin: "ipab-kernel",
+  },
+  {
+    dir: "kernel-linux-x64-gnu",
+    name: "@ipab/kernel-linux-x64-gnu",
+    os: ["linux"],
+    cpu: ["x64"],
+    libc: ["glibc"],
+    bin: "ipab-kernel",
+  },
+  {
+    dir: "kernel-linux-arm64-gnu",
+    name: "@ipab/kernel-linux-arm64-gnu",
+    os: ["linux"],
+    cpu: ["arm64"],
+    libc: ["glibc"],
+    bin: "ipab-kernel",
+  },
+  {
+    dir: "kernel-win32-x64-msvc",
+    name: "@ipab/kernel-win32-x64-msvc",
+    os: ["win32"],
+    cpu: ["x64"],
+    libc: undefined,
+    bin: "ipab-kernel.exe",
+  },
+  {
+    dir: "kernel-win32-arm64-msvc",
+    name: "@ipab/kernel-win32-arm64-msvc",
+    os: ["win32"],
+    cpu: ["arm64"],
+    libc: undefined,
+    bin: "ipab-kernel.exe",
+  },
+];
+
+function readJson(relPath) {
+  return JSON.parse(fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8"));
+}
+
+function readCargoWorkspaceVersion() {
+  const toml = fs.readFileSync(path.join(REPO_ROOT, "Cargo.toml"), "utf8");
+  const match = toml.match(/\[workspace\.package\][\s\S]*?version\s*=\s*"([^"]+)"/);
+  assert.ok(match, "Cargo.toml must declare [workspace.package] version");
+  return match[1];
+}
+
+describe("@ipab/kernel distribution manifests (P01, P02)", () => {
+  const expectedVersion = readCargoWorkspaceVersion();
+
+  it("all 6 platform packages match exact metadata contract and have zero lifecycle scripts", () => {
+    for (const spec of EXPECTED_PLATFORMS) {
+      const manifest = readJson(`packages/${spec.dir}/package.json`);
+      assert.equal(manifest.name, spec.name);
+      assert.equal(manifest.version, expectedVersion);
+      assert.equal(manifest.license, "MIT");
+      assert.deepEqual(manifest.os, spec.os);
+      assert.deepEqual(manifest.cpu, spec.cpu);
+      if (spec.libc === undefined) {
+        assert.equal("libc" in manifest, false, `${spec.name} must not set libc`);
+      } else {
+        assert.deepEqual(manifest.libc, spec.libc);
+      }
+      assert.deepEqual(manifest.files, ["bin/"]);
+      assert.equal(
+        manifest.scripts,
+        undefined,
+        `${spec.name} must have zero scripts (including no postinstall)`
+      );
+      assert.ok(
+        fs.existsSync(path.join(REPO_ROOT, `packages/${spec.dir}/README.md`)),
+        `${spec.name} must include README.md`
+      );
+    }
+  });
+
+  it("@ipab/kernel pins all 6 platform packages as exact optionalDependencies with zero postinstall", () => {
+    const manifest = readJson("packages/kernel/package.json");
+    assert.equal(manifest.name, "@ipab/kernel");
+    assert.equal(manifest.version, expectedVersion);
+    assert.equal(manifest.license, "MIT");
+    assert.equal(manifest.scripts?.postinstall, undefined);
+    assert.equal(manifest.scripts?.preinstall, undefined);
+    assert.equal(manifest.scripts?.install, undefined);
+    assert.equal(manifest.dependencies, undefined);
+
+    const optDeps = manifest.optionalDependencies;
+    assert.ok(optDeps && typeof optDeps === "object");
+    assert.deepEqual(
+      Object.keys(optDeps).sort(),
+      EXPECTED_PLATFORMS.map((p) => p.name).sort()
+    );
+    for (const p of EXPECTED_PLATFORMS) {
+      assert.equal(
+        optDeps[p.name],
+        expectedVersion,
+        `${p.name} must be pinned to exact version ${expectedVersion} (no range)`
+      );
+    }
+  });
+
+  it("@ipab/kernel-client has lockstep version, zero runtime dependencies, and zero postinstall", () => {
+    const manifest = readJson("packages/kernel-client/package.json");
+    assert.equal(manifest.name, "@ipab/kernel-client");
+    assert.equal(manifest.version, expectedVersion);
+    assert.equal(manifest.license, "MIT");
+    assert.equal(manifest.dependencies, undefined);
+    assert.equal(manifest.scripts?.postinstall, undefined);
+    assert.equal(manifest.scripts?.preinstall, undefined);
+    assert.equal(manifest.scripts?.install, undefined);
+  });
+});
+
+describe("@ipab/kernel platform resolution (P03, P04, P05)", () => {
+  it("resolves all 6 supported platform/arch/libc tuples", () => {
+    assert.equal(Object.keys(PLATFORM_PACKAGES).length, 6);
+    assert.equal(
+      resolvePlatformPackageName("darwin", "arm64"),
+      "@ipab/kernel-darwin-arm64"
+    );
+    assert.equal(
+      resolvePlatformPackageName("darwin", "x64"),
+      "@ipab/kernel-darwin-x64"
+    );
+    assert.equal(
+      resolvePlatformPackageName("linux", "x64", "glibc"),
+      "@ipab/kernel-linux-x64-gnu"
+    );
+    assert.equal(
+      resolvePlatformPackageName("linux", "arm64", "glibc"),
+      "@ipab/kernel-linux-arm64-gnu"
+    );
+    assert.equal(
+      resolvePlatformPackageName("win32", "x64"),
+      "@ipab/kernel-win32-x64-msvc"
+    );
+    assert.equal(
+      resolvePlatformPackageName("win32", "arm64"),
+      "@ipab/kernel-win32-arm64-msvc"
+    );
+  });
+
+  it("rejects unsupported OS, CPU, and musl Linux with actionable error", () => {
+    assert.throws(
+      () => resolvePlatformPackageName("linux", "x64", "musl"),
+      /musl|glibc|unsupported/i
+    );
+    assert.throws(
+      () => resolvePlatformPackageName("linux", "arm64", "musl"),
+      /musl|glibc|unsupported/i
+    );
+    assert.throws(
+      () => resolvePlatformPackageName("freebsd", "x64"),
+      /unsupported/i
+    );
+    assert.throws(
+      () => resolvePlatformPackageName("darwin", "ia32"),
+      /unsupported/i
+    );
+  });
+
+  it("honors IPAB_KERNEL_BIN override when valid and fails explicitly when invalid", () => {
+    const resolved = resolveKernelBinaryPath({
+      env: { IPAB_KERNEL_BIN: process.execPath },
+    });
+    assert.equal(resolved, process.execPath);
+    assert.equal(
+      resolveKernelBinaryPath({ env: { IPAB_KERNEL_BIN: path.relative(process.cwd(), process.execPath) } }),
+      process.execPath
+    );
+
+    assert.throws(
+      () =>
+        resolveKernelBinaryPath({
+          env: { IPAB_KERNEL_BIN: path.join(REPO_ROOT, "does-not-exist-kernel-bin") },
+        }),
+      /IPAB_KERNEL_BIN/
+    );
+
+    assert.throws(
+      () =>
+        resolveKernelBinaryPath({
+          env: { IPAB_KERNEL_BIN: REPO_ROOT },
+        }),
+      /IPAB_KERNEL_BIN/
+    );
+  });
+
+  it("throws actionable error naming expected optional platform package when uninstalled", () => {
+    assert.throws(
+      () =>
+        resolveKernelBinaryPath({
+          env: {},
+          platform: "darwin",
+          arch: "arm64",
+        }),
+      /@ipab\/kernel-darwin-arm64/
+    );
+  });
+});

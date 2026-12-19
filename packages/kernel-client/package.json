@@ -1,0 +1,33 @@
+{
+  "name": "@ipab/kernel-client",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript SDK client for the IPAB 1.0.0 local microkernel ABI",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/silvermoon-work/ipab-kernel.git",
+    "directory": "packages/kernel-client"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

@@ -30,4 +30,28 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build -p ipab-kernel
-      - run: cargo test --workspace
+      - name: Run workspace tests and require seven non-empty native suites
+        shell: bash
+        run: |
+          cargo test --workspace --color never 2>&1 | tee cargo-test.log
+          awk '
+            /Running tests[\/\\]suite[1-7]_/ {
+              match($0, /suite[1-7]_/)
+              suite = substr($0, RSTART + 5, 1)
+            }
+            /^test result:/ && suite {
+              passed[suite] = $4
+              suite = ""
+            }
+            END {
+              for (i = 1; i <= 7; i++) {
+                print "Conformance suite " i ": " (passed[i] + 0) " passed"
+                if (!(passed[i] > 0)) failed = 1
+              }
+              exit failed
+            }
+          ' cargo-test.log
+      - run: npm ci
+      - run: npm run build
+      - run: npm run typecheck
+      - run: npm test
