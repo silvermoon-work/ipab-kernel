@@ -1,6 +1,6 @@
 # IPAB Kernel — Authoritative Engineering Plan
 
-**Status:** Active engineering baseline. Phase 1 approved toolchain; storage recommendation pending owner approval (§8).
+**Status:** Active engineering baseline. Owner-approved storage (§8) and Phase 6.5/7 contracts (§§9–10), 2026-12-19. Approval does not certify native test results.
 **Target Spec:** IPAB 1.0.0 Microkernel Transport & ABI (`spec/kernel-abi-1.0.md`)
 **Audience:** All sub-agents (research, TDD test authors, developers, QA, code reviewers) and human maintainers.
 
@@ -32,7 +32,19 @@ ipab-kernel/
 ├── README.md                          # High-level overview
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                     # Linux / macOS / Windows fmt + clippy + test (+ conformance)
+│       ├── ci.yml                     # Native Rust, conformance & TypeScript gates
+│       └── release.yml                # Tagged native builds, GitHub Releases & npm
+├── package.json                       # Private npm workspace root
+├── package-lock.json                  # Single committed JS lockfile
+├── packages/                          # Each directory maps to @ipab/<directory>
+│   ├── kernel/                         # JS/CLI launcher
+│   ├── kernel-darwin-arm64/
+│   ├── kernel-darwin-x64/
+│   ├── kernel-linux-x64-gnu/
+│   ├── kernel-linux-arm64-gnu/
+│   ├── kernel-win32-x64-msvc/
+│   ├── kernel-win32-arm64-msvc/
+│   └── kernel-client/                  # Pure TypeScript SDK
 ├── docs/
 │   ├── architecture/
 │   │   └── engineering-plan.md        # THIS FILE — authoritative engineering contract
@@ -154,10 +166,7 @@ src/
 ├── lib.rs            # SessionManager facade & boundary traits (ProgramSource, LaunchAuthorizer, EventSink)
 ├── table.rs          # In-memory active table (max 128) & exit tombstones (max 256, 60s TTL)
 ├── materialize.rs    # Safe read-only runtime dir materialization (anti-symlink/collision/reserved names)
-├── process/
-│   ├── mod.rs        # Cross-platform spawn, stop (5s grace), kill, exit observation
-│   ├── unix.rs       # Process group (setpgid), exec-error pipe, SIGKILL group cleanup
-│   └── windows.rs    # Suspended create, KILL_ON_JOB_CLOSE Job Object (no breakaway), TerminateJobObject
+├── process.rs        # Unix process groups; Windows suspended creation & Job Object (§9)
 ├── envelope.rs       # NDJSON stdin/stdout framing (<=128 KiB), waiter limits (32/sess, 256 global), OOO replies
 └── log_ring.rs       # 256 KiB binary stderr ring buffer (absolute U64 offsets, <=16 KiB slices)
 ```
@@ -167,10 +176,7 @@ src/
 src/
 ├── main.rs           # CLI parsing (clap), tracing init, graceful shutdown
 ├── config.rs         # --state-dir canonicalization, stateHash, root JWK & Node runtime resolution
-├── ipc/
-│   ├── mod.rs        # Deterministic endpoint derivation & instance lock
-│   ├── unix.rs       # UDS hardening (symlink/sticky-bit/0700/0600, SO_PEERCRED / getpeereid)
-│   └── windows.rs    # Named Pipe DACL, PIPE_REJECT_REMOTE_CLIENTS, client/server SID checks
+├── ipc.rs            # Endpoint derivation, instance lock, UDS peer UID & Named Pipe DACL/SID checks
 ├── http/
 │   ├── mod.rs        # Direct Hyper 1.x HTTP/1.1 subset server (strict framing/header/size limits)
 │   ├── router.rs     # 19 control routes + /v1/content/file + /v1/content/car + /v1/events
@@ -237,10 +243,11 @@ Every vector file MUST use a uniform top-level envelope:
 | **Black-box conformance** | `conformance/` | Spawns real `ipab-kernel` binary over UDS/Named Pipe; covers all 7 acceptance suites in `spec/kernel-abi-1.0.md §9`. |
 
 ### Required Local & CI Quality Gates
-Every phase and PR MUST pass all three commands cleanly (matching `.github/workflows/ci.yml`):
+Every phase and PR MUST pass these Rust gates in order. Build the daemon explicitly so black-box tests never rely on a stale or absent binary:
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo build -p ipab-kernel
 cargo test --workspace
 ```
 - **MSRV gate:** CI additionally runs `cargo check --workspace --all-targets` on Ubuntu with Rust 1.85.0.
@@ -267,5 +274,22 @@ cargo test --workspace
 | ADR | Status | Outcome |
 |---|---|---|
 | [0001 — MSRV policy](../adr/0001-msrv-policy.md) | Approved | Rust 1.85 minimum, edition 2021. Phase 1 is unblocked. |
-| [0002 — Embedded storage engine](../adr/0002-embedded-storage-engine.md) | Pending owner approval before storage implementation | Recommend bundled `rusqlite` (WAL, `synchronous=FULL`) for Phase 2 metadata and a physically separate Phase 3 trust database. |
+| [0002 — Embedded storage engine](../adr/0002-embedded-storage-engine.md) | Accepted (2026-12-19) | `rusqlite` with bundled SQLite, WAL and `synchronous=FULL`; physically isolated content metadata and trust databases. |
 | [0003 — CI MSRV gate](../adr/0003-ci-msrv-gate.md) | Approved | Pin the Ubuntu workspace check to 1.85.0 alongside the three-platform stable matrix. |
+
+The [owner sign-offs](../decisions-for-owner-review.md) confirm the Phase 1–2 boundary rulings and establish the following v1.0 requirements.
+
+## 9. Phase 6.5 — v1.0 Cross-Platform & Ops Hardening
+
+- **Windows process containment:** In `crates/ipab-session/src/process.rs`, create the child with `CREATE_SUSPENDED`, assign it to a non-breakaway Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, then call `ResumeThread`. Never run child code before assignment. On assignment or resume failure, terminate and reap the child and close handles; never retry unsupervised.
+- **Native conformance:** `conformance/` must run the same seven ABI §9 suites against the real daemon over Unix Domain Sockets or a native Windows Named Pipe HTTP/1.1 adapter supporting streaming SSE. On `windows-latest`, require executed tests in **each** suite; skipped or zero-test suites fail the gate.
+- **Cold root:** `--trust-root <path>` selects a read-only Owner Root Ed25519 **public** JWK outside content state (`0400` or restricted user ACL). Only explicit first-time initialization may create the isolated trust DB with a provisioned root. Normal startup must open existing state without creation. Missing, unreadable or corrupt root or DB blocks launches with recovery guidance; never generate a root or substitute an empty DB. Rotate offline by explicit operator replacement paired with a new signed `Roster` epoch; block launches until the pair is validated.
+- **Node.js ≥22 (22 LTS baseline):** Resolve `--node-bin` → `IPAB_NODE_BIN` → managed install path → `node` on `PATH`. An explicit override is binding. Before launching a JS/TS session, verify the selected executable and its reported major version (≥22). If absent, unusable or unsupported, refuse launch and explain how to install or select a supported runtime. Never silently download or run a replacement.
+
+## 10. Phase 7 — Binary Distribution & TypeScript Client
+
+- **Workspace:** Use npm workspaces for `packages/kernel` and `packages/kernel-client`, `npm ci`, strict `tsc` and Node's native test runner (`node --test`). Package the six platform directories independently so incompatible OS/CPU manifests are not mandatory workspace installs. No `postinstall` scripts.
+- **Launcher:** `@ipab/kernel` pins all six `@ipab/kernel-*` packages in §2 as exact, same-version `optionalDependencies`. Each ships one native binary and a minimal manifest with `os`, `cpu` and, on GNU Linux, `libc: ["glibc"]`. The thin JS CLI resolves only the matching installed binary, forwards arguments, stdio and exit status, and reports unsupported hosts or missing optional packages without downloading or compiling.
+- **SDK:** `@ipab/kernel-client` is a pure TypeScript client for the frozen `spec/kernel-abi-1.0.md`. Use `node:http` with `socketPath` over UDS or Named Pipes, optionally starting the daemon via the launcher. Match `crates/ipab-kernel/src/ipc.rs` byte-for-byte for canonical paths, §1 `stateHash`, platform directory selection and UID/SID-derived names. Verify parity against Rust on each OS. Expose all 19 typed control methods, backpressured file and CARv1 uploads/downloads, file `Range` (`206`/`416`), and typed ABI §8 error envelopes. Resume SSE with `Last-Event-ID` including safe `events.checkpoint` watermarks; surface replay gaps (`409`) for resynchronization.
+- **CI:** `.github/workflows/ci.yml` sets up Node.js 22 on `ubuntu-latest`, `macos-latest` and `windows-latest`, runs §6 including `cargo build -p ipab-kernel` before `cargo test --workspace`, and requires `@ipab/kernel-client` build and test jobs against native daemons. Retain the pinned Rust 1.85.0 gate.
+- **Release:** On version tags, `.github/workflows/release.yml` builds and smoke-tests all six §2 targets in a native OS/architecture matrix. Publish the binaries and `SHA256SUMS` to GitHub Releases. Publish the six binary packages first, then `@ipab/kernel` and `@ipab/kernel-client` at the same version, using npm OIDC trusted publishing with provenance attestations for every package. macOS notarization and Windows Authenticode are deferred beyond v1.0.

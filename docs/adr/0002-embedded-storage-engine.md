@@ -1,8 +1,8 @@
 # ADR-0002: Embedded content metadata and trust storage
 
-**Status:** Architect recommendation; owner approval pending for Phases 2–3.
+**Status:** Accepted (Owner signed off on 2026-12-19).
 
-**Recommend `rusqlite` with bundled SQLite, WAL and `synchronous=FULL`.**
+**Decision: use `rusqlite` with bundled SQLite, WAL and `synchronous=FULL`.**
 Use the same engine twice, never a shared database. The deciding factor is
 how easily reviewers can verify which records change together, not whether
 either engine supports durable transactions.
