@@ -24,3 +24,6 @@ uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys.workspace = true

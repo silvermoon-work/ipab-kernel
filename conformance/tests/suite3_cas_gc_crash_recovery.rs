@@ -3,8 +3,6 @@
 //!
 //! Pure black-box conformance tests spawning and `SIGKILL`-ing the real `ipab-kernel` binary.
 
-#![cfg(unix)]
-
 mod common;
 
 use common::{

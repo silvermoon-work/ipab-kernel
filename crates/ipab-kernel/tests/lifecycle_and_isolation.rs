@@ -14,6 +14,7 @@ async fn life_03_missing_trust_cannot_reinitialize_after_successful_boot() {
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = KernelConfig::new(tmp.path().join("wb"));
     cfg.trust_root_jwk = Some(common::TestTrustKeys::generate(42).root_jwk);
+    cfg.init_trust_if_missing = true;
     let daemon = KernelDaemon::start(cfg.clone()).await.unwrap();
     let _: Authority =
         common::post_control(daemon.endpoint(), "/v1/trust/inspect", &Empty {}).await;
@@ -81,6 +82,7 @@ async fn life_05_06_graceful_shutdown_reaps_node_child_and_removes_socket_and_lo
 
     let mut cfg = KernelConfig::new(&state_dir);
     cfg.trust_root_jwk = Some(keys.root_jwk.clone());
+    cfg.init_trust_if_missing = true;
     cfg.node_path = Some(common::find_node_binary());
     cfg.stop_grace = Duration::from_millis(400);
 
@@ -192,6 +194,7 @@ async fn life_03_04_trust_db_corruption_isolated_as_503_while_content_stays_heal
     // 1. Clean initial boot so trust DB is created on disk.
     let mut cfg1 = KernelConfig::new(&state_dir);
     cfg1.trust_root_jwk = Some(keys.root_jwk.clone());
+    cfg1.init_trust_if_missing = true;
     cfg1.node_path = Some(common::find_node_binary());
     let running1 = KernelDaemon::start(cfg1).await.expect("initial start");
     let app_cid = common::upload_and_commit_node_bundle(
@@ -279,4 +282,63 @@ async fn life_03_04_trust_db_corruption_isolated_as_503_while_content_stays_heal
     .await;
 
     running2.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn trust_root_inside_content_dir_fails_closed_while_external_readonly_root_succeeds() {
+    let keys = common::TestTrustKeys::generate(88);
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("wb-cold-root");
+    let content_dir = state_dir.join("content");
+    std::fs::create_dir_all(&content_dir).unwrap();
+
+    // Place root JWK inside `<state-dir>/content`: MUST fail closed (503 trust.unavailable).
+    let bad_root_path = content_dir.join("root.jwk.json");
+    std::fs::write(&bad_root_path, serde_json::to_vec(&keys.root_jwk).unwrap()).unwrap();
+
+    let mut cfg_bad = KernelConfig::new(&state_dir);
+    cfg_bad.trust_root_path = Some(bad_root_path);
+    cfg_bad.init_trust_if_missing = true;
+    let running_bad = KernelDaemon::start(cfg_bad).await.expect("daemon starts");
+    let resp = common::post_raw(
+        running_bad.endpoint(),
+        "/v1/trust/inspect",
+        "application/json",
+        b"{}",
+    )
+    .await;
+    assert_eq!(resp.status, 503);
+    assert_eq!(resp.failure().error.code, ErrorCode::TrustUnavailable);
+    let _: Empty = common::post_control(running_bad.endpoint(), "/v1/kernel/ping", &Empty {}).await;
+    running_bad.shutdown().await.expect("shutdown");
+
+    // Place root JWK outside content dir (read-only 0400 on Unix): MUST succeed!
+    let good_root_path = tmp.path().join("external-root.jwk.json");
+    std::fs::write(&good_root_path, serde_json::to_vec(&keys.root_jwk).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&good_root_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    let mut cfg_good = KernelConfig::new(&state_dir);
+    cfg_good.trust_root_path = Some(good_root_path);
+    let uninitialized = KernelDaemon::start(cfg_good.clone()).await.unwrap();
+    let response = common::post_raw(
+        uninitialized.endpoint(),
+        "/v1/trust/inspect",
+        "application/json",
+        b"{}",
+    )
+    .await;
+    assert_eq!(response.status, 503);
+    assert!(!state_dir.join("trust.initialized").exists());
+    uninitialized.shutdown().await.unwrap();
+
+    cfg_good.init_trust_if_missing = true;
+    let running_good = KernelDaemon::start(cfg_good).await.expect("daemon starts");
+    let auth: ipab_protocol::Authority =
+        common::post_control(running_good.endpoint(), "/v1/trust/inspect", &Empty {}).await;
+    assert_eq!(auth.root, keys.root_kid);
+    running_good.shutdown().await.expect("shutdown");
 }

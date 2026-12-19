@@ -11,9 +11,10 @@ use ipab_protocol::{
     from_slice_strict, Detail, ErrorCode, SessionRequestParams, SessionStartRequest,
     SessionStopRequest, State, UInt,
 };
+#[cfg(unix)]
+use ipab_session::materialize_readonly;
 use ipab_session::{
-    materialize_readonly, validate_entry_path, validate_program_entries, ProgramEntry,
-    ProgramEntryKind, SessionError,
+    validate_entry_path, validate_program_entries, ProgramEntry, ProgramEntryKind, SessionError,
 };
 use tokio::sync::Notify;
 
@@ -362,6 +363,7 @@ async fn pv04_closure_pinned_for_entire_process_tree_lifetime() {
 /// PV-05: Reject traversal, absolute paths, symlinks, reserved names, case & Unicode-folding collisions.
 #[test]
 fn pv05_unsafe_materialization_paths_and_collisions_rejected() {
+    #[cfg(unix)]
     let tmp = tempfile::tempdir().unwrap();
 
     // Entry path rejections

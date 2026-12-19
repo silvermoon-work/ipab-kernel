@@ -359,6 +359,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
     let keys = common::TestTrustKeys::generate(1);
     let mut cfg = KernelConfig::new(tmp.path().join("wb-trust"));
     cfg.trust_root_jwk = Some(keys.root_jwk.clone());
+    cfg.init_trust_if_missing = true;
 
     let running = KernelDaemon::start(cfg).await.expect("start daemon");
     let dev_id = running.device_id().clone();
@@ -468,6 +469,7 @@ async fn ctrl_07_to_14_session_e2e_real_node_bundle() {
     let keys = common::TestTrustKeys::generate(2);
     let mut cfg = KernelConfig::new(tmp.path().join("wb-session"));
     cfg.trust_root_jwk = Some(keys.root_jwk.clone());
+    cfg.init_trust_if_missing = true;
     cfg.node_path = Some(common::find_node_binary());
 
     let running = KernelDaemon::start(cfg).await.expect("start daemon");

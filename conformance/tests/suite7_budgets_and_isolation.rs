@@ -3,8 +3,6 @@
 //!
 //! Pure black-box conformance tests over real `ipab-kernel` OS processes.
 
-#![cfg(unix)]
-
 mod common;
 
 use std::time::Duration;
@@ -190,34 +188,41 @@ rl.on("line", (line) => {
     )
     .await;
     let pids: serde_json::Value = serde_json::from_slice(pids_payload.data.as_slice()).unwrap();
-    let leader_pid = pids["leaderPid"].as_i64().unwrap() as libc::pid_t;
-    let child_pid = pids["childPid"].as_i64().unwrap() as libc::pid_t;
+    let leader_pid = pids["leaderPid"].as_u64().unwrap() as u32;
+    let child_pid = pids["childPid"].as_u64().unwrap() as u32;
 
-    // Send SIGTERM to the real ipab-kernel OS daemon!
+    // Shut down the real ipab-kernel OS daemon (SIGTERM on Unix, Job-close termination on Windows)!
     let status = daemon.graceful_shutdown().await;
-    assert!(
-        status.success(),
-        "ipab-kernel must exit cleanly (status 0) on SIGTERM, got {status}"
-    );
+    #[cfg(unix)]
+    {
+        assert!(
+            status.success(),
+            "ipab-kernel must exit cleanly (status 0) on SIGTERM, got {status}"
+        );
 
-    // Socket must be removed after graceful shutdown.
-    assert!(
-        !sock.exists(),
-        "UDS socket {} must be removed on graceful SIGTERM shutdown",
-        sock.display()
-    );
+        // Socket must be removed after graceful shutdown.
+        assert!(
+            !sock.exists(),
+            "UDS socket {} must be removed on graceful SIGTERM shutdown",
+            sock.display()
+        );
+    }
+    #[cfg(windows)]
+    let _ = status;
 
     // Both the Node leader and its descendant child must be completely reaped!
     for (label, pid) in [("leader", leader_pid), ("descendant", child_pid)] {
-        let alive = {
-            #[allow(unsafe_code)]
-            unsafe {
-                libc::kill(pid, 0) == 0
+        #[cfg(windows)]
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while common::is_pid_alive(pid) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        };
+        })
+        .await
+        .expect("Job-close termination must complete");
         assert!(
-            !alive,
-            "{label} process pid {pid} must be reaped during graceful daemon shutdown"
+            !common::is_pid_alive(pid),
+            "{label} process pid {pid} must be reaped during daemon shutdown"
         );
     }
 

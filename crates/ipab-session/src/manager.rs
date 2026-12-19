@@ -21,6 +21,9 @@ use crate::error::SessionError;
 use crate::logs::LogRing;
 use crate::materialize::{materialize_readonly, MaterializedWorkspace};
 use crate::process::{SpawnSpec, SupervisedProcess};
+use crate::runtime::{
+    discover_and_validate_node, validate_node_binary, NodeDiscoveryConfig, NodeDiscoverySource,
+};
 use crate::traits::{
     ClosureGuard, LaunchTrustAuthorizer, ProgramMaterializer, SessionEvent, SessionEventSink,
 };
@@ -33,6 +36,9 @@ use crate::traits::{
 pub struct SessionConfig {
     /// Installation-fixed absolute path to the Node runtime binary.
     pub node_path: PathBuf,
+    /// Optional deterministic Node.js >= 22 LTS discovery configuration (`--node-bin` -> `IPAB_NODE_BIN` -> managed -> `PATH`).
+    /// When `Some`, supersedes `node_path` and validates executability & major version >= 22 before launch.
+    pub node_discovery: Option<NodeDiscoveryConfig>,
     /// Private parent directory for materialized read-only session workspaces.
     pub workspace_root: PathBuf,
     /// Local kernel instance endpoint provided to supervised child processes.
@@ -70,6 +76,7 @@ impl SessionConfig {
     ) -> Self {
         Self {
             node_path,
+            node_discovery: None,
             workspace_root,
             instance_endpoint: instance_endpoint.into(),
             max_active_sessions: DEFAULT_MAX_ACTIVE_SESSIONS,
@@ -277,6 +284,17 @@ impl SessionManager {
         .await
         .map_err(|_| SessionError::Internal("materialization worker panicked".into()))??;
 
+        // 6.5 Resolve & validate local Node.js >= 22 LTS runtime before acquiring final launch lock (N01-N08).
+        let discovery_cfg = self.config.node_discovery.clone();
+        let fallback_node_path = self.config.node_path.clone();
+        let resolved_node = tokio::task::spawn_blocking(move || match discovery_cfg {
+            Some(ref dcfg) => discover_and_validate_node(dcfg),
+            None => validate_node_binary(&fallback_node_path, NodeDiscoverySource::CliOverride),
+        })
+        .await
+        .map_err(|_| SessionError::Internal("node runtime discovery worker panicked".into()))?
+        .map_err(|err| SessionError::StartFailed(err.wire_message()))?;
+
         // 7. Final serialized trust authorization held across OS process creation (PV-09, PV-10).
         let trust_guard = reservation
             .until_shutdown(self.authorizer.authorize_launch(&req.app_cid))
@@ -292,7 +310,7 @@ impl SessionManager {
         }
 
         let spec = SpawnSpec {
-            node_path: self.config.node_path.clone(),
+            node_path: resolved_node.path,
             entry_path: workspace.entry_file().to_path_buf(),
             workspace_dir: workspace.root_dir().to_path_buf(),
             argv: req.argv.clone(),

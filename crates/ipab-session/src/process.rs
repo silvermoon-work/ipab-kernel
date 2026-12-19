@@ -90,7 +90,20 @@ impl ProcessTreeKiller {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub(crate) async fn wait_group_reaped(&self) {
+        let Some(job) = &self.job else {
+            return;
+        };
+        let mut delay = Duration::from_millis(5);
+        while !matches!(job.active_processes(), Ok(0)) {
+            tokio::time::sleep(delay).await;
+            let _ = job.terminate();
+            delay = (delay * 2).min(Duration::from_millis(250));
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub(crate) async fn wait_group_reaped(&self) {}
 }
 
@@ -125,8 +138,9 @@ impl WindowsJobObject {
             return Err(std::io::Error::last_os_error());
         }
 
-        // SAFETY: Zero-initializing the Win32 POD struct is valid; we set only KILL_ON_JOB_CLOSE
-        // (explicitly disallowing breakaway).
+        // SAFETY: Zero-initializing the Win32 POD struct is valid; we set ONLY
+        // `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (explicitly omitting `BREAKAWAY_OK`
+        // and `SILENT_BREAKAWAY_OK` so descendants cannot escape containment).
         #[allow(unsafe_code)]
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
         info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -177,6 +191,30 @@ impl WindowsJobObject {
         }
         Ok(())
     }
+
+    fn active_processes(&self) -> std::io::Result<u32> {
+        use windows_sys::Win32::System::JobObjects::{
+            JobObjectBasicAccountingInformation, QueryInformationJobObject,
+            JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+        };
+        // SAFETY: Zero-initialized POD struct populated by Win32 `QueryInformationJobObject`.
+        #[allow(unsafe_code)]
+        let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+        #[allow(unsafe_code)]
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JobObjectBasicAccountingInformation,
+                (&mut info as *mut JOBOBJECT_BASIC_ACCOUNTING_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(info.ActiveProcesses)
+    }
 }
 
 #[cfg(windows)]
@@ -189,6 +227,97 @@ impl Drop for WindowsJobObject {
             CloseHandle(self.handle);
         }
     }
+}
+
+/// Resume the primary thread of a newly created `CREATE_SUSPENDED` Windows child process.
+///
+/// Tokio retains the process handle but not the primary thread handle. Refuse
+/// ambiguous snapshots and verify ownership of the opened thread before resume.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn resume_suspended_process(pid: u32) -> std::io::Result<()> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessIdOfThread, OpenThread, ResumeThread, THREAD_QUERY_LIMITED_INFORMATION,
+        THREAD_SUSPEND_RESUME,
+    };
+
+    // SAFETY: `TH32CS_SNAPTHREAD` snapshots system thread IDs; handle is closed before return.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: `dwSize` is initialized to the exact struct size as required by Win32.
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry: THREADENTRY32 = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+
+    let mut primary = None;
+
+    // SAFETY: `snapshot` is valid and `entry.dwSize` is set.
+    if unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    loop {
+        if entry.th32OwnerProcessID == pid && primary.replace(entry.th32ThreadID).is_some() {
+            return Err(std::io::Error::other("ambiguous primary thread"));
+        }
+        entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        if unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } == 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
+                return Err(err);
+            }
+            break;
+        }
+    }
+    let tid = primary.ok_or_else(|| std::io::Error::other("missing primary thread"))?;
+    let thread = unsafe {
+        OpenThread(
+            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME,
+            0,
+            tid,
+        )
+    };
+    if thread.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+    if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid {
+        return Err(std::io::Error::other("thread owner changed"));
+    }
+    match unsafe { ResumeThread(thread.as_raw_handle()) } {
+        1 => Ok(()),
+        u32::MAX => Err(std::io::Error::last_os_error()),
+        _ => Err(std::io::Error::other(
+            "unexpected primary thread suspend count",
+        )),
+    }
+}
+
+/// Synchronously terminate and reap a failed suspended Windows child process so no orphan remains.
+#[cfg(windows)]
+fn terminate_and_reap_windows_process(
+    process_handle: windows_sys::Win32::Foundation::HANDLE,
+) -> Result<(), SessionError> {
+    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
+    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+    // SAFETY: `process_handle` is owned by `child` and valid for termination + bounded wait.
+    #[allow(unsafe_code)]
+    unsafe {
+        TerminateProcess(process_handle, 1);
+        if WaitForSingleObject(process_handle, 5_000) != WAIT_OBJECT_0 {
+            return Err(SessionError::StartFailed(
+                "could not confirm suspended child termination".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Handle to a running supervised OS process tree.
@@ -218,10 +347,14 @@ impl SupervisedProcess {
 
         #[cfg(windows)]
         {
+            use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
             // Minimal OS variable needed by Win32 DLLs / Node on Windows.
             if let Ok(sysroot) = std::env::var("SYSTEMROOT") {
                 cmd.env("SYSTEMROOT", sysroot);
             }
+            // Start suspended so zero application instructions or descendant spawns
+            // can execute before Job Object containment is established (W01/W02).
+            cmd.creation_flags(CREATE_SUSPENDED).kill_on_drop(true);
         }
 
         #[cfg(unix)]
@@ -264,17 +397,29 @@ impl SupervisedProcess {
             let Some(raw) = child.raw_handle() else {
                 let _ = child.start_kill();
                 return Err(SessionError::StartFailed(
-                    "missing process handle after spawn".into(),
+                    "missing process handle after suspended spawn".into(),
                 ));
             };
-            if job
-                .assign_process(raw as windows_sys::Win32::Foundation::HANDLE)
-                .is_err()
-            {
-                let _ = child.start_kill();
+            let proc_handle = raw as windows_sys::Win32::Foundation::HANDLE;
+            if job.assign_process(proc_handle).is_err() {
+                terminate_and_reap_windows_process(proc_handle)?;
                 let _ = job.terminate();
                 return Err(SessionError::StartFailed(
-                    "failed to assign child process to Job Object".into(),
+                    "failed to assign suspended child process to Job Object".into(),
+                ));
+            }
+            let Some(pid) = child.id() else {
+                terminate_and_reap_windows_process(proc_handle)?;
+                let _ = job.terminate();
+                return Err(SessionError::StartFailed(
+                    "missing process id after Job Object assignment".into(),
+                ));
+            };
+            if resume_suspended_process(pid).is_err() {
+                let _ = job.terminate();
+                terminate_and_reap_windows_process(proc_handle)?;
+                return Err(SessionError::StartFailed(
+                    "failed to resume suspended child process after Job Object assignment".into(),
                 ));
             }
             ProcessTreeKiller { job: Some(job) }

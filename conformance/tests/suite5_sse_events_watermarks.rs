@@ -3,15 +3,13 @@
 //!
 //! Pure black-box conformance tests over real `ipab-kernel` HTTP/1.1 + SSE UDS IPC.
 
-#![cfg(unix)]
-
 mod common;
 
 use std::time::Duration;
 
 use common::{
-    find_node_binary, post_control, post_raw, upload_and_commit_node_bundle, DaemonProcess,
-    SpawnOptions, SseClient, TestTrustFixture, WorkspaceTempDir,
+    connect_ipc, find_node_binary, post_control, post_raw, upload_and_commit_node_bundle,
+    DaemonProcess, SpawnOptions, SseClient, TestTrustFixture, WorkspaceTempDir,
 };
 use ipab_protocol::{
     Authority, Change, Condition, ContentCommitRequest, ContentCommitResponse, Detail, Empty,
@@ -20,7 +18,6 @@ use ipab_protocol::{
     TrustInstallRequest, Verdict,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::UnixStream;
 
 #[tokio::test]
 async fn events_01_02_06_live_delivery_replay_checkpoint_and_snapshot_watermark() {
@@ -293,7 +290,7 @@ async fn events_05_slow_subscriber_disconnect_without_blocking_healthy_clients()
     let sock = daemon.socket_path();
 
     // Open a slow subscriber that connects to SSE, reads the 200 headers, and then NEVER reads again.
-    let mut slow_stream = UnixStream::connect(sock).await.expect("connect slow SSE");
+    let mut slow_stream = connect_ipc(sock).await.expect("connect slow SSE");
     slow_stream
         .write_all(b"GET /v1/events?topics=*&sessions=* HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await

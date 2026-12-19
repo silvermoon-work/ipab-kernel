@@ -106,7 +106,7 @@ impl KernelConfig {
             state_dir: state_dir.into(),
             trust_root_path: None,
             trust_root_jwk: None,
-            init_trust_if_missing: true,
+            init_trust_if_missing: false,
             node_path: None,
             checkpoint_interval: Duration::from_secs(15),
             event_ring_max_bytes: 32 * 1024 * 1024,
@@ -167,6 +167,7 @@ fn open_isolated_trust_store(
     config: &KernelConfig,
 ) -> Result<TrustStore, TrustError> {
     let trust_dir = canonical_state_dir.join("trust");
+    let content_dir = canonical_state_dir.join("content");
     let marker = canonical_state_dir.join("trust.initialized");
     let unavailable = |_| TrustError::unavailable("trust initialization state is unavailable");
     let initialized = marker.try_exists().map_err(unavailable)?;
@@ -181,11 +182,12 @@ fn open_isolated_trust_store(
         tcfg.init_if_missing = init;
         TrustStore::open(tcfg)
     } else if let Some(path) = &config.trust_root_path {
-        let tcfg = TrustConfig::from_root_jwk_file(trust_dir, path, init)?;
+        let tcfg = TrustConfig::from_external_root_jwk_file(trust_dir, path, &content_dir, init)?;
         TrustStore::open(tcfg)
     } else {
         Err(TrustError::unavailable(
-            "trust root public key is not configured",
+            "trust root public key is not configured; provision a read-only external Ed25519 \
+             public JWK via --trust-root <PATH>",
         ))
     }?;
     // The first successful open must survive loss of the separate trust directory.
@@ -205,13 +207,6 @@ impl KernelDaemon {
     /// Harden state directory, acquire exclusive lock, initialize subsystems,
     /// bind deterministic local IPC endpoint, and begin serving HTTP/1.1 requests.
     pub async fn start(config: KernelConfig) -> Result<RunningKernel, KernelError> {
-        if config
-            .node_path
-            .as_ref()
-            .is_some_and(|path| !path.is_absolute())
-        {
-            return Err(KernelError::Config("Node path must be absolute".into()));
-        }
         let canonical_state_dir = harden_state_dir(&config.state_dir)?;
         let lock = StateDirLock::acquire(&canonical_state_dir)?;
         for name in ["device_id", "content", "runtime"] {
@@ -251,12 +246,20 @@ impl KernelDaemon {
 
         let workspace_root = canonical_state_dir.join("runtime");
         harden_state_dir(&workspace_root)?;
-        let node_path = config
+        let discovery = ipab_session::NodeDiscoveryConfig::from_env(
+            config.node_path.clone(),
+            Some(workspace_root.clone()),
+        );
+        let fallback_node_path = config
             .node_path
             .clone()
             .unwrap_or_else(|| PathBuf::from("/nonexistent-ipab-node"));
-        let mut sess_cfg =
-            SessionConfig::new(node_path, workspace_root, endpoint.as_endpoint_string());
+        let mut sess_cfg = SessionConfig::new(
+            fallback_node_path,
+            workspace_root,
+            endpoint.as_endpoint_string(),
+        );
+        sess_cfg.node_discovery = Some(discovery);
         sess_cfg.stop_grace = config.stop_grace;
 
         let materializer = Arc::new(StoreProgramMaterializer::new(Arc::clone(&store)));

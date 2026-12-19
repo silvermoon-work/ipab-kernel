@@ -335,7 +335,6 @@ async fn cr05_shutdown_all_reaps_trees_and_rejects_new_launches() {
 
     h.manager.shutdown_all().await;
 
-    #[cfg(unix)]
     assert!(
         !is_pid_alive(child_pid),
         "shutdown_all must reap descendant pid {child_pid}"

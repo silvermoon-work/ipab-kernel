@@ -2,24 +2,23 @@
 //!
 //! Pure black-box conformance tests spawning the real compiled `ipab-kernel` binary.
 
-#![cfg(unix)]
-
 mod common;
 
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
 use common::{
-    derive_unix_socket_path, get_file_stream_digest, get_raw, post_chunked_deterministic_file,
-    post_control, post_raw, send_raw_http, try_send_raw_http, DaemonProcess, SpawnOptions,
-    WorkspaceTempDir,
+    connect_ipc, derive_endpoint_path, get_file_stream_digest, get_raw,
+    post_chunked_deterministic_file, post_control, post_raw, send_raw_http, try_send_raw_http,
+    DaemonProcess, SpawnOptions, WorkspaceTempDir,
 };
 use ipab_protocol::{
     Change, Condition, ContentCommitRequest, ContentCommitResponse, Empty, ErrorCode, KernelInfo,
     Path as IpabPath, Receipt,
 };
 use tokio::io::AsyncWriteExt;
-use tokio::net::UnixStream;
 
 #[tokio::test]
 async fn ipc_01_02_03_deterministic_endpoint_hardening_and_exclusive_lock() {
@@ -28,25 +27,29 @@ async fn ipc_01_02_03_deterministic_endpoint_hardening_and_exclusive_lock() {
 
     let daemon = DaemonProcess::spawn(SpawnOptions::new(&state_dir)).await;
 
-    // Independent ABI §2.1 endpoint derivation must match the live socket.
-    let expected_sock = derive_unix_socket_path(&state_dir);
-    assert_eq!(daemon.socket_path(), expected_sock.as_path());
-    assert!(expected_sock.exists(), "derived UDS must exist");
+    // Independent ABI §2.1 endpoint derivation must match the live endpoint.
+    let expected_endpoint = derive_endpoint_path(&state_dir);
+    assert_eq!(daemon.socket_path(), expected_endpoint.as_path());
 
-    // Verify 0700 state directory hardening and 0600 socket permissions.
-    let dir_mode = fs::metadata(&state_dir)
-        .expect("stat state_dir")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(dir_mode, 0o700, "state directory must be hardened to 0700");
+    #[cfg(unix)]
+    {
+        assert!(expected_endpoint.exists(), "derived UDS must exist");
 
-    let sock_mode = fs::metadata(&expected_sock)
-        .expect("stat socket")
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(sock_mode, 0o600, "UDS socket must be hardened to 0600");
+        // Verify 0700 state directory hardening and 0600 socket permissions.
+        let dir_mode = fs::metadata(&state_dir)
+            .expect("stat state_dir")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700, "state directory must be hardened to 0700");
+
+        let sock_mode = fs::metadata(&expected_endpoint)
+            .expect("stat socket")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(sock_mode, 0o600, "UDS socket must be hardened to 0600");
+    }
 
     // Second daemon on exact same state directory must fail without disturbing winner.
     let (status1, _stderr1) = DaemonProcess::spawn_expect_failure(&SpawnOptions::new(&state_dir));
@@ -55,14 +58,25 @@ async fn ipc_01_02_03_deterministic_endpoint_hardening_and_exclusive_lock() {
         "second ipab-kernel on same state_dir must fail"
     );
 
-    // Second daemon via symlink alias to the same state directory must also fail.
-    let alias = tmp.path().join("wb-alpha-alias");
-    std::os::unix::fs::symlink(&state_dir, &alias).expect("create symlink alias");
-    let (status2, _stderr2) = DaemonProcess::spawn_expect_failure(&SpawnOptions::new(&alias));
-    assert!(
-        !status2.success(),
-        "second ipab-kernel via symlink alias must fail"
-    );
+    // Second daemon via symlink alias to the same state directory must also fail (Unix).
+    #[cfg(unix)]
+    {
+        let alias = tmp.path().join("wb-alpha-alias");
+        std::os::unix::fs::symlink(&state_dir, &alias).expect("create symlink alias");
+        let (status2, _stderr2) = DaemonProcess::spawn_expect_failure(&SpawnOptions::new(&alias));
+        assert!(
+            !status2.success(),
+            "second ipab-kernel via symlink alias must fail"
+        );
+    }
+
+    #[cfg(windows)]
+    {
+        let alias = state_dir.join("..").join("wb-alpha");
+        assert_eq!(derive_endpoint_path(&alias), expected_endpoint);
+        let (status, _) = DaemonProcess::spawn_expect_failure(&SpawnOptions::new(alias));
+        assert!(!status.success(), "alias must not create a second writer");
+    }
 
     // Winner must still be healthy and responsive.
     let _: Empty = post_control(daemon.socket_path(), "/v1/kernel/ping", &Empty {}).await;
@@ -113,9 +127,12 @@ async fn ipc_05_multi_instance_isolation() {
     assert_eq!(info_b_after.head_cid, info_b.head_cid);
     assert_ne!(info_b_after.head_cid, commit_a.head_cid);
 
-    // Gracefully stop A; B must stay completely operational.
+    // Stop A; B must stay completely operational.
     let exit_a = daemon_a.graceful_shutdown().await;
+    #[cfg(unix)]
     assert!(exit_a.success(), "daemon A should exit cleanly on SIGTERM");
+    #[cfg(windows)]
+    let _ = exit_a;
     let _: Empty = post_control(daemon_b.socket_path(), "/v1/kernel/ping", &Empty {}).await;
 }
 
@@ -127,7 +144,7 @@ async fn ipc_06_07_08_strict_http11_errors_fragmentation_and_truncated_upload() 
 
     // Fragmented writes across arbitrary byte boundaries must still succeed.
     {
-        let mut stream = UnixStream::connect(sock).await.expect("connect UDS");
+        let mut stream = connect_ipc(sock).await.expect("connect IPC");
         let req = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
         for chunk in req.chunks(3) {
             stream.write_all(chunk).await.expect("write fragment");
@@ -208,18 +225,29 @@ async fn ipc_06_07_08_strict_http11_errors_fragmentation_and_truncated_upload() 
     // Truncated upload must never return a 200 receipt or mutate HEAD.
     let head_before: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
     {
-        let mut stream = UnixStream::connect(sock).await.expect("connect UDS");
+        let mut stream = connect_ipc(sock).await.expect("connect IPC");
         let partial = b"POST /v1/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nonly-partial-bytes";
         stream.write_all(partial).await.expect("write partial");
-        stream.shutdown().await.expect("close before completion");
-        let response = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            common::try_read_http_response(&mut stream),
-        )
-        .await
-        .expect("truncated upload must be rejected or closed promptly");
-        if let Ok(response) = response {
-            assert_ne!(response.status, 200, "truncated upload must not succeed");
+        let _ = stream.flush().await;
+        #[cfg(unix)]
+        {
+            stream.shutdown().await.expect("close before completion");
+            let response = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                common::try_read_http_response(&mut stream),
+            )
+            .await
+            .expect("truncated upload must be rejected or closed promptly");
+            if let Ok(response) = response {
+                assert_ne!(response.status, 200, "truncated upload must not succeed");
+            }
+        }
+        #[cfg(windows)]
+        {
+            // Named Pipes do not support TCP-style half-close; dropping the handle
+            // immediately closes the pipe before Content-Length is satisfied.
+            drop(stream);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
     let head_after: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;

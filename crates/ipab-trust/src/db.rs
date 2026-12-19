@@ -268,7 +268,10 @@ impl TrustDb {
             .map_err(|_| TrustError::unavailable("unable to inspect trust database"))?;
 
         if !existed && !init_if_missing {
-            return Err(TrustError::unavailable("trust database does not exist"));
+            return Err(TrustError::unavailable(
+                "trust database does not exist; run explicit first-time initialization with a valid \
+                 --init-trust --trust-root <PATH> or restore the existing isolated trust database",
+            ));
         }
 
         if existed {
@@ -525,6 +528,58 @@ impl TrustDb {
     ) -> TrustResult<Authority> {
         self.transaction(TransactionBehavior::Immediate, |tx| {
             Self::install_in(tx, parsed, configured_root)
+        })
+    }
+
+    /// Perform an explicit offline cold-root rotation paired with a new signed `Roster` epoch (T07).
+    ///
+    /// Requires both `generation` and `epoch` to strictly advance beyond the persisted authority,
+    /// atomically purges all prior-epoch decisions, and updates the persisted `root_id`.
+    pub(crate) fn rotate_root(
+        &self,
+        parsed: &ParsedJws<Roster>,
+        new_root_id: &KeyId,
+    ) -> TrustResult<Authority> {
+        self.transaction(TransactionBehavior::Immediate, |tx| {
+            let row = read_authority_row(&tx)?;
+            if parsed.payload.root != *new_root_id {
+                return Err(TrustError::invalid_credential(
+                    "rotation roster root does not match new cold root key",
+                ));
+            }
+            if row.root_id == *new_root_id {
+                return Err(TrustError::invalid_credential(
+                    "root rotation requires a different cold root key",
+                ));
+            }
+            if parsed.payload.epoch <= row.generation
+                || parsed.payload.epoch > parsed.payload.generation
+            {
+                return Err(TrustError::new(
+                    ErrorCode::TrustEpochConflict,
+                    "root rotation requires current generation < new epoch <= new generation",
+                ));
+            }
+            let next_rev = next_revision(row.revision)?;
+            tx.execute("DELETE FROM decisions", [])
+                .map_err(map_sqlite_err)?;
+            tx.execute(
+                "UPDATE authority_state
+                 SET root_id = ?1, generation = ?2, epoch = ?3, roster_jws = ?4,
+                     revision = ?5, evidence_count = 0
+                 WHERE id = 1",
+                params![
+                    new_root_id.as_str(),
+                    u64_to_be(parsed.payload.generation).as_slice(),
+                    u64_to_be(parsed.payload.epoch).as_slice(),
+                    parsed.compact.as_str(),
+                    u64_to_be(next_rev).as_slice(),
+                ],
+            )
+            .map_err(map_sqlite_err)?;
+            let updated = read_authority_row(&tx)?;
+            tx.commit().map_err(map_sqlite_err)?;
+            Ok(updated.into_authority())
         })
     }
 

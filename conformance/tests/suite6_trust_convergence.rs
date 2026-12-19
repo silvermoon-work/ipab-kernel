@@ -4,8 +4,6 @@
 //!
 //! Pure black-box conformance tests over real `ipab-kernel` HTTP/1.1 UDS IPC.
 
-#![cfg(unix)]
-
 mod common;
 
 use std::fs;

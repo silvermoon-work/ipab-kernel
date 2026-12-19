@@ -78,11 +78,44 @@ impl TrustConfig {
         root_jwk_path: impl AsRef<Path>,
         init_if_missing: bool,
     ) -> TrustResult<Self> {
-        let bytes = std::fs::read(root_jwk_path).map_err(|_| {
-            TrustError::unavailable("unable to read configured root public JWK file")
+        let root_path = root_jwk_path.as_ref();
+        let meta = std::fs::metadata(root_path).map_err(|_| {
+            TrustError::unavailable(
+                "configured trust root public JWK file is missing or unreadable; \
+                 provision a read-only external Ed25519 public JWK via --trust-root <PATH>",
+            )
         })?;
-        let root_jwk = parse_public_jwk_strict(&bytes)
-            .map_err(|_| TrustError::unavailable("configured root public JWK file is invalid"))?;
+        if !meta.is_file() {
+            return Err(TrustError::unavailable(
+                "configured trust root path must be a regular read-only public JWK file",
+            ));
+        }
+        #[cfg(windows)]
+        if !meta.permissions().readonly() {
+            return Err(TrustError::unavailable(
+                "trust root must be a read-only public JWK file with restricted user permissions",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.mode() & 0o777 != 0o400 || meta.nlink() != 1 {
+                return Err(TrustError::unavailable(
+                    "trust root must be a private read-only file (chmod 0400) without hard links",
+                ));
+            }
+        }
+        let bytes = std::fs::read(root_path).map_err(|_| {
+            TrustError::unavailable(
+                "unable to read configured trust root public JWK file; verify file permissions",
+            )
+        })?;
+        let root_jwk = parse_public_jwk_strict(&bytes).map_err(|_| {
+            TrustError::unavailable(
+                "configured trust root public JWK file is invalid or corrupt; \
+                 provide a valid Ed25519 public JWK (kty=OKP, crv=Ed25519, 32-byte x, no private key)",
+            )
+        })?;
         Ok(Self {
             trust_dir: trust_dir.into(),
             root_jwk,
@@ -90,6 +123,33 @@ impl TrustConfig {
             max_general_bytes: None,
             revocation_reserve_bytes: DEFAULT_REVOCATION_RESERVE_BYTES,
         })
+    }
+
+    /// Load the read-only cold owner root public JWK from an external file path,
+    /// enforcing physical isolation outside `forbidden_content_dir`.
+    pub fn from_external_root_jwk_file(
+        trust_dir: impl Into<PathBuf>,
+        root_jwk_path: impl AsRef<Path>,
+        forbidden_content_dir: impl AsRef<Path>,
+        init_if_missing: bool,
+    ) -> TrustResult<Self> {
+        let root_path = root_jwk_path.as_ref();
+        let canon_root = std::fs::canonicalize(root_path).map_err(|_| {
+            TrustError::unavailable(
+                "configured trust root public JWK file is missing or unreadable; \
+                 provision a read-only external Ed25519 public JWK via --trust-root <PATH>",
+            )
+        })?;
+        let forbidden = forbidden_content_dir.as_ref();
+        let canon_forbidden = std::fs::canonicalize(forbidden)
+            .map_err(|_| TrustError::unavailable("cannot verify content state isolation"))?;
+        if canon_root.starts_with(canon_forbidden) {
+            return Err(TrustError::unavailable(
+                "trust root public JWK file must reside outside the content state directory \
+                 for physical isolation",
+            ));
+        }
+        Self::from_root_jwk_file(trust_dir, &canon_root, init_if_missing)
     }
 }
 
@@ -143,6 +203,19 @@ impl TrustStore {
             root_id,
             db,
         })
+    }
+
+    /// Perform an explicit offline cold-root rotation on an existing isolated trust database,
+    /// pairing the replacement Ed25519 public root JWK with a new signed `Roster` epoch (T07).
+    pub fn rotate_root(
+        trust_dir: impl AsRef<Path>,
+        new_root_jwk: &PublicJwk,
+        new_roster_jws: &str,
+    ) -> TrustResult<Authority> {
+        let new_root_id = jwk_thumbprint(new_root_jwk)?;
+        let parsed = parse_and_verify_roster_jws(new_roster_jws, new_root_jwk, &new_root_id)?;
+        let db = TrustDb::open(trust_dir.as_ref(), false)?;
+        db.rotate_root(&parsed, &new_root_id)
     }
 
     /// Path to the physically isolated trust directory.

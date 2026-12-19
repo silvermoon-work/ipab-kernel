@@ -3,8 +3,6 @@
 //!
 //! Pure black-box conformance tests spawning the real `ipab-kernel` binary + real Node `.mjs` Bundles.
 
-#![cfg(unix)]
-
 mod common;
 
 use std::time::{Duration, Instant};
@@ -354,7 +352,7 @@ rl.on("line", (line) => {
     )
     .await;
     let reply_val: serde_json::Value = serde_json::from_slice(reply.data.as_slice()).unwrap();
-    let child_pid = reply_val["childPid"].as_i64().expect("childPid") as libc::pid_t;
+    let child_pid = reply_val["childPid"].as_u64().expect("childPid") as u32;
     assert!(child_pid > 0);
 
     // Wait for stderr ring to absorb all 320 KiB and wrap past 256 KiB (first > 0).
@@ -423,15 +421,9 @@ rl.on("line", (line) => {
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
-    // Confirm descendant PID is gone via OS kill(pid, 0) == -1 (ESRCH).
-    let alive = {
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::kill(child_pid, 0) == 0
-        }
-    };
+    // Confirm descendant PID is gone via OS liveness check (Unix kill(pid, 0) / Windows OpenProcess).
     assert!(
-        !alive,
+        !common::is_pid_alive(child_pid),
         "descendant process pid {child_pid} must be reaped before session reaches Exited"
     );
 }

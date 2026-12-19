@@ -3,8 +3,6 @@
 //! Pure black-box conformance tests cross-checked against `spec/golden-vectors/unixfs-v1.json`
 //! and `spec/golden-vectors/bundle-tid.json` over real HTTP/1.1 UDS IPC.
 
-#![cfg(unix)]
-
 mod common;
 
 use std::fs;

@@ -249,6 +249,7 @@ pub fn materialize_readonly(
 
     let root_name = format!("session-{}", uuid::Uuid::new_v4());
     let root_dir = base_dir.join(root_name);
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -422,11 +423,7 @@ fn restore_writable_recursive(dir: &Path) -> std::io::Result<()> {
     }
     #[cfg(not(unix))]
     {
-        if let Ok(meta) = fs::metadata(dir) {
-            let mut perms = meta.permissions();
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(dir, perms);
-        }
+        let _ = restore_writable_file(dir);
     }
 
     for entry in fs::read_dir(dir)? {
@@ -451,6 +448,8 @@ fn restore_writable_file(path: &Path) -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         let mut perms = fs::metadata(path)?.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        // Non-Unix only; clear Windows read-only attribute.
         perms.set_readonly(false);
         fs::set_permissions(path, perms)
     }

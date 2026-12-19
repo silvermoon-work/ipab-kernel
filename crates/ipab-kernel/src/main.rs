@@ -17,13 +17,17 @@ struct Cli {
     #[arg(long)]
     state_dir: PathBuf,
 
-    /// Path to the read-only Ed25519 cold owner root public JWK file.
+    /// Path to the read-only Ed25519 cold owner root public JWK file (must reside outside content state).
     #[arg(long)]
     trust_root: Option<PathBuf>,
 
-    /// Installation-fixed absolute path to the Node runtime binary.
-    #[arg(long)]
-    node_path: Option<PathBuf>,
+    /// Explicitly initialize a fresh isolated trust database on first startup (never resets existing state).
+    #[arg(long, default_value_t = false)]
+    init_trust: bool,
+
+    /// Installation-fixed absolute path to the Node.js >= 22 LTS runtime binary.
+    #[arg(long = "node-bin", alias = "node-path")]
+    node_bin: Option<PathBuf>,
 }
 
 fn main() {
@@ -45,7 +49,8 @@ async fn run() {
     let cli = Cli::parse();
     let mut config = KernelConfig::new(cli.state_dir);
     config.trust_root_path = cli.trust_root;
-    config.node_path = cli.node_path;
+    config.init_trust_if_missing = cli.init_trust;
+    config.node_path = cli.node_bin;
 
     let running = match KernelDaemon::start(config).await {
         Ok(k) => k,

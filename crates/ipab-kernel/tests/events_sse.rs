@@ -118,6 +118,7 @@ async fn evt_01_session_events_state_message_and_log() {
     let keys = common::TestTrustKeys::generate(10);
     let mut cfg = KernelConfig::new(tmp.path().join("wb-sse-sess"));
     cfg.trust_root_jwk = Some(keys.root_jwk.clone());
+    cfg.init_trust_if_missing = true;
     cfg.node_path = Some(common::find_node_binary());
 
     let running = KernelDaemon::start(cfg).await.expect("start daemon");

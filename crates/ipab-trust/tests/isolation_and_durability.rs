@@ -581,3 +581,276 @@ fn f8_f9_clock_independence_and_safe_diagnostics_no_secret_or_path_leak() {
         "revocation must remain effective indefinitely across expansion"
     );
 }
+
+#[test]
+fn t01_t03_external_root_jwk_isolation_rejects_paths_inside_content_dir() {
+    let root = TestKeyPair::from_seed_byte(70);
+    let tmp = TempDir::new().unwrap();
+    let content_dir = tmp.path().join("state").join("content");
+    let trust_dir = tmp.path().join("state").join("trust");
+    fs::create_dir_all(&content_dir).unwrap();
+
+    let jwk_json = serde_json::to_vec(&root.jwk).unwrap();
+
+    // 1. Root JWK inside content state dir MUST be rejected for physical isolation.
+    let inside_content = content_dir.join("root.jwk.json");
+    fs::write(&inside_content, &jwk_json).unwrap();
+    let err_inside =
+        TrustConfig::from_external_root_jwk_file(&trust_dir, &inside_content, &content_dir, true)
+            .unwrap_err();
+    assert_eq!(err_inside.code(), ErrorCode::TrustUnavailable);
+    assert!(err_inside.message.contains("outside the content state"));
+
+    // 2. Symlink outside content dir pointing INTO content dir MUST also be rejected.
+    #[cfg(unix)]
+    {
+        let symlink_path = tmp.path().join("sneaky-link.jwk.json");
+        std::os::unix::fs::symlink(&inside_content, &symlink_path).unwrap();
+        let err_symlink =
+            TrustConfig::from_external_root_jwk_file(&trust_dir, &symlink_path, &content_dir, true)
+                .unwrap_err();
+        assert_eq!(err_symlink.code(), ErrorCode::TrustUnavailable);
+    }
+
+    // 3. External root JWK outside content dir succeeds.
+    let external_root = tmp.path().join("external-root.jwk.json");
+    fs::write(&external_root, &jwk_json).unwrap();
+    #[cfg(windows)]
+    mark_readonly(&external_root);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(TrustConfig::from_external_root_jwk_file(
+            &trust_dir,
+            &external_root,
+            &content_dir,
+            true
+        )
+        .is_err());
+        fs::set_permissions(&external_root, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    let cfg =
+        TrustConfig::from_external_root_jwk_file(&trust_dir, &external_root, &content_dir, true)
+            .expect("external root JWK outside content dir must succeed");
+    let store = TrustStore::open(cfg).unwrap();
+    assert_eq!(store.root_key_id(), &root.key_id);
+}
+
+#[test]
+fn t02_t05_readonly_external_root_jwk_strict_validation_and_immutability() {
+    let root = TestKeyPair::from_seed_byte(71);
+    let tmp = TempDir::new().unwrap();
+    let content_dir = tmp.path().join("content");
+    let trust_dir = tmp.path().join("trust");
+    fs::create_dir_all(&content_dir).unwrap();
+
+    // Reject private key material (`d` field) in root JWK file.
+    let x_b64 = URL_SAFE_NO_PAD.encode(root.jwk.x.as_slice());
+    let private_jwk = format!(r#"{{"kty":"OKP","crv":"Ed25519","x":"{x_b64}","d":"{x_b64}"}}"#);
+    let priv_path = tmp.path().join("priv-root.jwk.json");
+    fs::write(&priv_path, private_jwk).unwrap();
+    #[cfg(windows)]
+    mark_readonly(&priv_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&priv_path, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+    assert_eq!(
+        TrustConfig::from_external_root_jwk_file(&trust_dir, &priv_path, &content_dir, true)
+            .unwrap_err()
+            .code(),
+        ErrorCode::TrustUnavailable
+    );
+
+    // Reject directory in place of root JWK file.
+    assert_eq!(
+        TrustConfig::from_external_root_jwk_file(&trust_dir, tmp.path(), &content_dir, true)
+            .unwrap_err()
+            .code(),
+        ErrorCode::TrustUnavailable
+    );
+
+    // Accept read-only (0400 on Unix) external root JWK file and never mutate it across restarts.
+    let ro_path = tmp.path().join("readonly-root.jwk.json");
+    let original_bytes = serde_json::to_vec(&root.jwk).unwrap();
+    fs::write(&ro_path, &original_bytes).unwrap();
+    #[cfg(windows)]
+    mark_readonly(&ro_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&ro_path, fs::Permissions::from_mode(0o400)).unwrap();
+    }
+
+    {
+        let cfg =
+            TrustConfig::from_external_root_jwk_file(&trust_dir, &ro_path, &content_dir, true)
+                .unwrap();
+        let store = TrustStore::open(cfg).unwrap();
+        assert_eq!(store.inspect().unwrap().root, root.key_id);
+    }
+    {
+        let cfg =
+            TrustConfig::from_external_root_jwk_file(&trust_dir, &ro_path, &content_dir, false)
+                .unwrap();
+        let store = TrustStore::open(cfg).unwrap();
+        assert_eq!(store.inspect().unwrap().root, root.key_id);
+    }
+    assert_eq!(fs::read(&ro_path).unwrap(), original_bytes);
+}
+
+#[cfg(windows)]
+fn mark_readonly(path: &std::path::Path) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(path, permissions).unwrap();
+}
+
+#[test]
+fn t04_explicit_init_vs_missing_and_corrupt_db_fail_closed_remediation() {
+    let root = TestKeyPair::from_seed_byte(72);
+    let tmp = TempDir::new().unwrap();
+    let trust_dir = tmp.path().join("trust");
+
+    // Normal startup (`init_if_missing = false`) on a fresh directory fails closed without creating a DB.
+    let err =
+        TrustStore::open(TrustConfig::open_existing(&trust_dir, root.jwk.clone())).unwrap_err();
+    assert_eq!(err.code(), ErrorCode::TrustUnavailable);
+    assert!(
+        err.message.contains("first-time initialization") || err.message.contains("restore"),
+        "expected actionable remediation in: {}",
+        err.message
+    );
+    assert!(!trust_dir.join(ipab_trust::TRUST_DB_FILENAME).exists());
+
+    // Explicit first-time init succeeds and starts with zero Roster / denies launches.
+    let store = TrustStore::open(TrustConfig::new(&trust_dir, root.jwk.clone())).unwrap();
+    let auth = store.inspect().unwrap();
+    assert_eq!(auth.generation.get(), 0);
+    assert_eq!(auth.epoch.get(), 0);
+    assert_eq!(
+        store
+            .authorize_launch(&app_cid(72), &device_id(1))
+            .unwrap_err()
+            .code(),
+        ErrorCode::TrustUntrusted
+    );
+    let db_path = store.db_path().to_path_buf();
+    drop(store);
+
+    // Corrupting the DB fails closed even if `init_if_missing = true` (reinit cannot reset damaged state).
+    fs::write(&db_path, b"corrupt-bytes").unwrap();
+    let err_corrupt = TrustStore::open(TrustConfig::new(&trust_dir, root.jwk.clone())).unwrap_err();
+    assert_eq!(err_corrupt.code(), ErrorCode::TrustUnavailable);
+}
+
+#[test]
+fn t07_offline_cold_root_rotation_paired_with_new_roster_epoch() {
+    let old_root = TestKeyPair::from_seed_byte(80);
+    let new_root = TestKeyPair::from_seed_byte(81);
+    let old_dev = TestKeyPair::from_seed_byte(82);
+    let new_dev = TestKeyPair::from_seed_byte(83);
+    let id_old = device_id(1);
+    let id_new = device_id(2);
+    let cid = app_cid(80);
+
+    let tmp = TempDir::new().unwrap();
+    let trust_dir = tmp.path().join("trust");
+
+    // 1. Initialize under old_root, install Roster (1, 1), and approve `cid`.
+    {
+        let store = TrustStore::open(TrustConfig::new(&trust_dir, old_root.jwk.clone())).unwrap();
+        store
+            .install_raw(&sign_roster(&old_root, 1, 1, &[(&id_old, &old_dev)]))
+            .unwrap();
+        store
+            .apply_raw(&sign_approve(
+                &old_dev,
+                &old_root.key_id,
+                1,
+                &cid,
+                None,
+                1,
+                EMPTY_BARRIER_B64,
+            ))
+            .unwrap();
+        assert!(store.authorize_launch(&cid, &id_old).is_ok());
+    }
+
+    // 2. Partial rotation (replacing root file alone without rotating DB) MUST fail closed!
+    let partial_err =
+        TrustStore::open(TrustConfig::open_existing(&trust_dir, new_root.jwk.clone())).unwrap_err();
+    assert_eq!(partial_err.code(), ErrorCode::TrustUnavailable);
+
+    // 3. Explicit offline rotation paired with stale epoch (2, 1) MUST be rejected.
+    let bad_epoch_roster = sign_roster(&new_root, 2, 1, &[(&id_new, &new_dev)]);
+    assert_eq!(
+        TrustStore::rotate_root(&trust_dir, &new_root.jwk, &bad_epoch_roster)
+            .unwrap_err()
+            .code(),
+        ErrorCode::TrustEpochConflict
+    );
+
+    // 4. Explicit offline rotation paired with strictly newer generation & epoch (2, 2) succeeds!
+    let rotated_roster = sign_roster(&new_root, 2, 2, &[(&id_new, &new_dev)]);
+    let auth = TrustStore::rotate_root(&trust_dir, &new_root.jwk, &rotated_roster).unwrap();
+    assert_eq!(auth.root, new_root.key_id);
+    assert_eq!(auth.generation.get(), 2);
+    assert_eq!(auth.epoch.get(), 2);
+
+    // 5. Old root can no longer open the rotated DB.
+    assert_eq!(
+        TrustStore::open(TrustConfig::open_existing(&trust_dir, old_root.jwk.clone()))
+            .unwrap_err()
+            .code(),
+        ErrorCode::TrustUnavailable
+    );
+
+    // 6. Restart under new_root: prior approvals are purged, old-epoch decisions rejected,
+    //    and only fresh valid approval under new_root epoch 2 authorizes launch.
+    let reopened =
+        TrustStore::open(TrustConfig::open_existing(&trust_dir, new_root.jwk.clone())).unwrap();
+    assert_eq!(reopened.inspect().unwrap().root, new_root.key_id);
+    assert_eq!(
+        reopened.authorize_launch(&cid, &id_new).unwrap_err().code(),
+        ErrorCode::TrustUntrusted
+    );
+
+    let old_epoch_decision = sign_approve(
+        &old_dev,
+        &old_root.key_id,
+        1,
+        &cid,
+        None,
+        2,
+        EMPTY_BARRIER_B64,
+    );
+    assert!(reopened.apply_raw(&old_epoch_decision).is_err());
+
+    reopened
+        .apply_raw(&sign_approve(
+            &new_dev,
+            &new_root.key_id,
+            2,
+            &cid,
+            None,
+            1,
+            EMPTY_BARRIER_B64,
+        ))
+        .unwrap();
+    assert!(reopened.authorize_launch(&cid, &id_new).is_ok());
+    reopened
+        .install_raw(&sign_roster(&new_root, 4, 2, &[(&id_new, &new_dev)]))
+        .unwrap();
+    drop(reopened);
+    let overlapping = sign_roster(&old_root, 5, 3, &[(&id_old, &old_dev)]);
+    assert_eq!(
+        TrustStore::rotate_root(&trust_dir, &old_root.jwk, &overlapping)
+            .unwrap_err()
+            .code(),
+        ErrorCode::TrustEpochConflict
+    );
+    let unchanged = TrustStore::open(TrustConfig::open_existing(&trust_dir, new_root.jwk)).unwrap();
+    assert!(unchanged.authorize_launch(&cid, &id_new).is_ok());
+}

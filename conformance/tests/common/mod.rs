@@ -1,10 +1,10 @@
 //! Pure black-box conformance harness for spawning the compiled `ipab-kernel` OS binary
-//! and speaking raw HTTP/1.1 + SSE over the ABI §2.1 deterministic Unix Domain Socket.
+//! and speaking raw HTTP/1.1 + SSE over the ABI §2.1 deterministic local IPC transport
+//! (POSIX Unix Domain Socket on Unix; Windows Named Pipe on Windows).
 //!
 //! Zero imports from `ipab-store`, `ipab-trust`, `ipab-session`, or `ipab-kernel`.
 
 #![allow(dead_code)]
-#![cfg(unix)]
 
 use std::collections::HashMap;
 use std::fs;
@@ -27,8 +27,79 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 use uuid::Uuid;
+
+#[cfg(unix)]
+pub type IpcStream = tokio::net::UnixStream;
+
+#[cfg(windows)]
+pub type IpcStream = tokio::net::windows::named_pipe::NamedPipeClient;
+
+/// Connect to the platform-native local IPC endpoint (UDS on Unix, Named Pipe on Windows).
+pub async fn connect_ipc(endpoint: &Path) -> std::io::Result<IpcStream> {
+    #[cfg(unix)]
+    {
+        tokio::net::UnixStream::connect(endpoint).await
+    }
+    #[cfg(windows)]
+    {
+        use tokio::net::windows::named_pipe::ClientOptions;
+        use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+        use windows_sys::Win32::Storage::FileSystem::{
+            SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        };
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let mut opts = ClientOptions::new();
+            opts.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+            match opts.open(endpoint) {
+                Ok(client) => {
+                    windows_ipc::verify_server_user(&client)?;
+                    return Ok(client);
+                }
+                Err(e)
+                    if e.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                        && Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Check whether an OS process with `pid` is currently alive (cross-platform).
+pub fn is_pid_alive(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        #[allow(unsafe_code)]
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        #[allow(unsafe_code)]
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE as u32
+        }
+    }
+}
 
 /// Workspace root derived from `CARGO_MANIFEST_DIR` (`conformance/` -> workspace root).
 pub fn workspace_root() -> PathBuf {
@@ -61,44 +132,214 @@ impl WorkspaceTempDir {
 
 impl Drop for WorkspaceTempDir {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let root = self.path.join("trust-root.jwk.json");
+            if let Ok(metadata) = fs::symlink_metadata(&root) {
+                if metadata.is_file() {
+                    let mut permissions = metadata.permissions();
+                    #[allow(clippy::permissions_set_readonly_false)]
+                    permissions.set_readonly(false);
+                    let _ = fs::set_permissions(root, permissions);
+                }
+            }
+        }
         let _ = fs::remove_dir_all(&self.path);
     }
 }
 
-/// Independent ABI §2.1 endpoint derivation from an existing state directory.
+/// Independent ABI §2.1 endpoint derivation from an existing state directory
+/// (Unix Domain Socket path on Unix; `\\.\pipe\ipab-<sidHash>-<stateHash>` on Windows).
+pub fn derive_endpoint_path(state_dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        let canon = fs::canonicalize(state_dir).expect("canonicalize existing state_dir");
+        let s = canon.to_str().expect("UTF-8 canonical state_dir");
+        let trimmed = if s.len() > 1 {
+            s.trim_end_matches('/')
+        } else {
+            s
+        };
+
+        let mut hasher = Sha256::new();
+        hasher.update(trimmed.as_bytes());
+        let state_hash = &hex::encode(hasher.finalize())[..32];
+
+        #[allow(unsafe_code)]
+        let euid = unsafe { libc::geteuid() };
+
+        #[cfg(target_os = "macos")]
+        {
+            PathBuf::from(format!("/private/tmp/ipab-{euid}/{state_hash}.sock"))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let run_user = PathBuf::from(format!("/run/user/{euid}"));
+            let base = match fs::symlink_metadata(&run_user) {
+                Ok(_) => run_user.join("ipab"),
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    PathBuf::from(format!("/tmp/ipab-{euid}"))
+                }
+                Err(e) => panic!("failed to stat /run/user/{euid}: {e}"),
+            };
+            base.join(format!("{state_hash}.sock"))
+        }
+        #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
+        {
+            PathBuf::from(format!("/tmp/ipab-{euid}/{state_hash}.sock"))
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        windows_ipc::derive_named_pipe_path(state_dir)
+    }
+}
+
+/// Backward-compatible alias for `derive_endpoint_path`.
 pub fn derive_unix_socket_path(state_dir: &Path) -> PathBuf {
-    let canon = fs::canonicalize(state_dir).expect("canonicalize existing state_dir");
-    let s = canon.to_str().expect("UTF-8 canonical state_dir");
-    let trimmed = if s.len() > 1 {
-        s.trim_end_matches('/')
-    } else {
-        s
+    derive_endpoint_path(state_dir)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_ipc {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::{Path, PathBuf};
+    use std::ptr;
+
+    use sha2::{Digest, Sha256};
+    use windows_sys::Win32::Foundation::{LocalFree, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, GetFinalPathNameByHandleW, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
+        FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        VOLUME_NAME_GUID,
+    };
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
     };
 
-    let mut hasher = Sha256::new();
-    hasher.update(trimmed.as_bytes());
-    let state_hash = &hex::encode(hasher.finalize())[..32];
-
-    #[allow(unsafe_code)]
-    let euid = unsafe { libc::geteuid() };
-
-    #[cfg(target_os = "macos")]
-    {
-        PathBuf::from(format!("/private/tmp/ipab-{euid}/{state_hash}.sock"))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let run_user = PathBuf::from(format!("/run/user/{euid}"));
-        let base = match fs::symlink_metadata(&run_user) {
-            Ok(_) => run_user.join("ipab"),
-            Err(e) if e.kind() == ErrorKind::NotFound => PathBuf::from(format!("/tmp/ipab-{euid}")),
-            Err(e) => panic!("failed to stat /run/user/{euid}: {e}"),
+    fn canonicalize_state_dir(state_dir: &Path) -> String {
+        let wide: Vec<u16> = state_dir
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let handle: HANDLE = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                ptr::null_mut(),
+            )
         };
-        base.join(format!("{state_hash}.sock"))
+        assert_ne!(
+            handle, INVALID_HANDLE_VALUE,
+            "failed to open Windows state_dir handle"
+        );
+        let directory = unsafe { OwnedHandle::from_raw_handle(handle) };
+        let handle = directory.as_raw_handle();
+        let flags = FILE_NAME_NORMALIZED | VOLUME_NAME_GUID;
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, ptr::null_mut(), 0, flags) };
+        assert!(needed > 0, "GetFinalPathNameByHandleW size query failed");
+        let mut buf = vec![0u16; needed as usize];
+        let written = unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), needed, flags) };
+        assert!(
+            written > 0 && written < needed,
+            "GetFinalPathNameByHandleW failed"
+        );
+        let s = OsString::from_wide(&buf[..written as usize])
+            .into_string()
+            .expect("Windows canonical path must be valid UTF-8");
+        if s.ends_with('\\') && !s.ends_with("}\\") {
+            s.trim_end_matches('\\').to_string()
+        } else {
+            s
+        }
     }
-    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "linux")))]
-    {
-        PathBuf::from(format!("/tmp/ipab-{euid}/{state_hash}.sock"))
+
+    fn current_user_sid_hash() -> String {
+        process_user_sid_hash(unsafe { GetCurrentProcess() })
+    }
+
+    pub fn verify_server_user(client: &impl AsRawHandle) -> std::io::Result<()> {
+        let mut pid = 0;
+        if unsafe { GetNamedPipeServerProcessId(client.as_raw_handle(), &mut pid) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err(std::io::Error::last_os_error());
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        if process_user_sid_hash(process.as_raw_handle()) != current_user_sid_hash() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "unexpected named pipe server SID",
+            ));
+        }
+        Ok(())
+    }
+
+    fn process_user_sid_hash(process: HANDLE) -> String {
+        let mut token: HANDLE = ptr::null_mut();
+        let ok = unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) };
+        assert_ne!(ok, 0, "OpenProcessToken failed");
+        let owned = unsafe { OwnedHandle::from_raw_handle(token) };
+        let mut needed: u32 = 0;
+        unsafe {
+            GetTokenInformation(
+                owned.as_raw_handle(),
+                TokenUser,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+        }
+        let mut buf = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        let ok = unsafe {
+            GetTokenInformation(
+                owned.as_raw_handle(),
+                TokenUser,
+                buf.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        assert_ne!(ok, 0, "GetTokenInformation(TokenUser) failed");
+        let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
+        let mut sid_ptr: *mut u16 = ptr::null_mut();
+        let ok = unsafe { ConvertSidToStringSidW(user.User.Sid, &mut sid_ptr) };
+        assert!(
+            ok != 0 && !sid_ptr.is_null(),
+            "ConvertSidToStringSidW failed"
+        );
+        let sid_str = unsafe {
+            let mut len = 0usize;
+            while *sid_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let slice = std::slice::from_raw_parts(sid_ptr, len);
+            let s = String::from_utf16(slice).expect("UTF-16 SID");
+            LocalFree(sid_ptr.cast());
+            s
+        };
+        hex::encode(Sha256::digest(sid_str.as_bytes()))
+    }
+
+    pub fn derive_named_pipe_path(state_dir: &Path) -> PathBuf {
+        let canon = canonicalize_state_dir(state_dir);
+        let state_hash = &hex::encode(Sha256::digest(canon.as_bytes()))[..32];
+        let sid_hash = current_user_sid_hash();
+        PathBuf::from(format!(r"\\.\pipe\ipab-{sid_hash}-{state_hash}"))
     }
 }
 
@@ -114,41 +355,53 @@ pub fn find_kernel_binary() -> PathBuf {
         return p;
     }
 
+    #[cfg(windows)]
+    let bin_name = "ipab-kernel.exe";
+    #[cfg(not(windows))]
+    let bin_name = "ipab-kernel";
+
     if let Ok(exe) = std::env::current_exe() {
         // Test binaries live in `target/<profile>/deps/<bin>-<hash>`.
         if let Some(target_profile_dir) = exe.parent().and_then(|p| p.parent()) {
-            let candidate = target_profile_dir.join("ipab-kernel");
+            let candidate = target_profile_dir.join(bin_name);
             if candidate.is_file() {
                 return candidate;
             }
         }
     }
 
-    let debug_candidate = workspace_root()
-        .join("target")
-        .join("debug")
-        .join("ipab-kernel");
+    let debug_candidate = workspace_root().join("target").join("debug").join(bin_name);
     if debug_candidate.is_file() {
         return debug_candidate;
     }
 
     panic!(
-        "compiled `ipab-kernel` binary not found; run `cargo build -p ipab-kernel` before running conformance tests"
+        "compiled `{bin_name}` binary not found; run `cargo build -p ipab-kernel` before running conformance tests"
     );
 }
 
 /// Locate the `node` binary on PATH for real `.mjs` Bundle execution tests.
 pub fn find_node_binary() -> PathBuf {
-    let output = Command::new("which")
+    #[cfg(unix)]
+    let cmd = "which";
+    #[cfg(windows)]
+    let cmd = "where";
+
+    let output = Command::new(cmd)
         .arg("node")
         .output()
-        .expect("invoke `which node`");
+        .expect("locate `node` binary");
     assert!(
         output.status.success(),
-        "`node` binary must be available on PATH for Phase 6 conformance tests"
+        "`node` binary must be available on PATH for conformance tests"
     );
-    let path_str = String::from_utf8(output.stdout).expect("UTF-8 node path");
-    PathBuf::from(path_str.trim())
+    let path_str = String::from_utf8_lossy(&output.stdout);
+    let first_line = path_str
+        .lines()
+        .next()
+        .expect("node binary path line")
+        .trim();
+    PathBuf::from(first_line)
 }
 
 /// Spawn options for an external `ipab-kernel` OS process.
@@ -195,9 +448,12 @@ impl DaemonProcess {
         cmd.arg("--state-dir").arg(&opts.state_dir);
         if let Some(ref trust_root) = opts.trust_root {
             cmd.arg("--trust-root").arg(trust_root);
+            if !opts.state_dir.join("trust.initialized").exists() {
+                cmd.arg("--init-trust");
+            }
         }
         if let Some(ref node_path) = opts.node_path {
-            cmd.arg("--node-path").arg(node_path);
+            cmd.arg("--node-bin").arg(node_path);
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -222,15 +478,20 @@ impl DaemonProcess {
             }
 
             if opts.state_dir.is_dir() {
-                let sock = derive_unix_socket_path(&opts.state_dir);
-                if sock.exists() {
-                    if let Ok(mut stream) = UnixStream::connect(&sock).await {
+                let endpoint = derive_endpoint_path(&opts.state_dir);
+                #[cfg(unix)]
+                let ready_to_probe = endpoint.exists();
+                #[cfg(windows)]
+                let ready_to_probe = true;
+
+                if ready_to_probe {
+                    if let Ok(mut stream) = connect_ipc(&endpoint).await {
                         let ping_req = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
                         if stream.write_all(ping_req).await.is_ok() && stream.flush().await.is_ok()
                         {
                             if let Ok(resp) = try_read_http_response(&mut stream).await {
                                 if resp.status == 200 {
-                                    break sock;
+                                    break endpoint;
                                 }
                             }
                         }
@@ -265,7 +526,7 @@ impl DaemonProcess {
             cmd.arg("--trust-root").arg(trust_root);
         }
         if let Some(ref node_path) = opts.node_path {
-            cmd.arg("--node-path").arg(node_path);
+            cmd.arg("--node-bin").arg(node_path);
         }
         let output = cmd
             .stdin(Stdio::null())
@@ -287,33 +548,42 @@ impl DaemonProcess {
         self.child.as_ref().expect("child still active").id()
     }
 
-    /// Send `SIGTERM` and wait for graceful daemon exit.
+    /// Gracefully shut down the daemon (`SIGTERM` on Unix; `TerminateProcess` on Windows,
+    /// where `KILL_ON_JOB_CLOSE` immediately reaps all managed child processes).
     pub async fn graceful_shutdown(mut self) -> ExitStatus {
         let mut child = self.child.take().expect("child not already stopped");
-        let pid = child.id() as libc::pid_t;
-        #[allow(unsafe_code)]
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
+        #[cfg(unix)]
+        {
+            let pid = child.id() as libc::pid_t;
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().expect("wait after SIGTERM") {
+                    return status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("ipab-kernel pid {pid} did not exit within 10s after SIGTERM");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            if let Some(status) = child.try_wait().expect("wait after SIGTERM") {
-                return status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("ipab-kernel pid {pid} did not exit within 10s after SIGTERM");
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        #[cfg(windows)]
+        {
+            let _ = child.kill();
+            child.wait().expect("reap terminated ipab-kernel")
         }
     }
 
-    /// Abruptly terminate the daemon with `SIGKILL` (simulating power loss / OS crash).
+    /// Abruptly terminate the daemon (`SIGKILL` on Unix; `TerminateProcess` on Windows).
     pub fn sigkill(mut self) -> ExitStatus {
         let mut child = self.child.take().expect("child not already stopped");
-        child.kill().expect("SIGKILL ipab-kernel");
-        child.wait().expect("reap SIGKILLed ipab-kernel")
+        child.kill().expect("kill ipab-kernel");
+        child.wait().expect("reap killed ipab-kernel")
     }
 }
 
@@ -321,22 +591,30 @@ impl Drop for DaemonProcess {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             if child.try_wait().ok().flatten().is_none() {
-                let pid = child.id() as libc::pid_t;
-                #[allow(unsafe_code)]
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
+                #[cfg(unix)]
+                {
+                    let pid = child.id() as libc::pid_t;
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        libc::kill(pid, libc::SIGTERM);
+                    }
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    loop {
+                        if child.try_wait().ok().flatten().is_some() {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
-                let deadline = Instant::now() + Duration::from_secs(3);
-                loop {
-                    if child.try_wait().ok().flatten().is_some() {
-                        break;
-                    }
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
+                #[cfg(windows)]
+                {
+                    let _ = child.kill();
+                    let _ = child.wait();
                 }
             }
         }
@@ -376,11 +654,11 @@ impl RawHttpResponse {
     }
 }
 
-/// Send raw HTTP/1.1 bytes over UDS and read the complete response.
+/// Send raw HTTP/1.1 bytes over local IPC and read the complete response.
 pub async fn send_raw_http(socket: &Path, raw_request: &[u8]) -> RawHttpResponse {
-    let mut stream = UnixStream::connect(socket)
+    let mut stream = connect_ipc(socket)
         .await
-        .unwrap_or_else(|e| panic!("connect to UDS {}: {e}", socket.display()));
+        .unwrap_or_else(|e| panic!("connect to IPC {}: {e}", socket.display()));
     stream
         .write_all(raw_request)
         .await
@@ -391,15 +669,15 @@ pub async fn send_raw_http(socket: &Path, raw_request: &[u8]) -> RawHttpResponse
 
 /// Send raw HTTP/1.1 bytes and tolerate either an HTTP error response or immediate connection close.
 pub async fn try_send_raw_http(socket: &Path, raw_request: &[u8]) -> Option<RawHttpResponse> {
-    let mut stream = UnixStream::connect(socket)
+    let mut stream = connect_ipc(socket)
         .await
-        .unwrap_or_else(|e| panic!("connect to UDS {}: {e}", socket.display()));
+        .unwrap_or_else(|e| panic!("connect to IPC {}: {e}", socket.display()));
     let _ = stream.write_all(raw_request).await;
     let _ = stream.flush().await;
     try_read_http_response(&mut stream).await.ok()
 }
 
-pub async fn try_read_http_response(stream: &mut UnixStream) -> Result<RawHttpResponse, String> {
+pub async fn try_read_http_response(stream: &mut IpcStream) -> Result<RawHttpResponse, String> {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     let n = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut status_line))
@@ -489,7 +767,7 @@ pub async fn try_read_http_response(stream: &mut UnixStream) -> Result<RawHttpRe
     })
 }
 
-pub async fn read_http_response(stream: &mut UnixStream) -> RawHttpResponse {
+pub async fn read_http_response(stream: &mut IpcStream) -> RawHttpResponse {
     try_read_http_response(stream)
         .await
         .expect("read valid HTTP/1.1 response")
@@ -552,9 +830,9 @@ pub async fn post_chunked_deterministic_file(
     chunk_size: usize,
     seed: u64,
 ) -> (Receipt, String) {
-    let mut stream = UnixStream::connect(socket)
+    let mut stream = connect_ipc(socket)
         .await
-        .expect("connect UDS for chunked upload");
+        .expect("connect IPC for chunked upload");
     let headers = "POST /v1/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     stream
         .write_all(headers.as_bytes())
@@ -607,9 +885,9 @@ pub async fn post_chunked_deterministic_file(
 /// Download a file incrementally without retaining the full payload in memory,
 /// returning `(status, total_bytes, sha256_hex)`.
 pub async fn get_file_stream_digest(socket: &Path, path_and_query: &str) -> (u16, u64, String) {
-    let mut stream = UnixStream::connect(socket)
+    let mut stream = connect_ipc(socket)
         .await
-        .expect("connect UDS for streaming download");
+        .expect("connect IPC for streaming download");
     let req =
         format!("GET {path_and_query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     stream
@@ -675,9 +953,9 @@ pub struct SseEvent {
     pub data: String,
 }
 
-/// Live SSE client reading chunked `text/event-stream` frames over a real UDS.
+/// Live SSE client reading chunked `text/event-stream` frames over local IPC.
 pub struct SseClient {
-    reader: BufReader<UnixStream>,
+    reader: BufReader<IpcStream>,
     chunked: bool,
     pending_buf: String,
 }
@@ -689,9 +967,9 @@ impl SseClient {
         query: &str,
         last_event_id: Option<&str>,
     ) -> Result<Self, RawHttpResponse> {
-        let mut stream = UnixStream::connect(socket)
+        let mut stream = connect_ipc(socket)
             .await
-            .expect("connect to kernel UDS for SSE");
+            .expect("connect to kernel IPC for SSE");
         let mut req = format!("GET /v1/events?{query} HTTP/1.1\r\nHost: localhost\r\n");
         if let Some(id) = last_event_id {
             req.push_str(&format!("Last-Event-ID: {id}\r\n"));
@@ -913,6 +1191,17 @@ impl TestTrustFixture {
         });
         fs::write(&path, serde_json::to_vec_pretty(&jwk_json).unwrap())
             .expect("write trust root JWK file");
+        #[cfg(windows)]
+        {
+            let mut permissions = fs::metadata(&path).unwrap().permissions();
+            permissions.set_readonly(true);
+            fs::set_permissions(&path, permissions).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        }
         path
     }
 

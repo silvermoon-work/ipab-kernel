@@ -453,7 +453,6 @@ async fn pl08_descendant_processes_reaped_on_kill_and_exit() {
         .wait_exited(&snap.process.session_id, Duration::from_secs(3))
         .await;
 
-    #[cfg(unix)]
     assert!(
         !is_pid_alive(child_pid),
         "descendant pid {child_pid} must be reaped before terminal publication"
