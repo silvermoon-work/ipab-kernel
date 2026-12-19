@@ -218,7 +218,7 @@ stderr 持续排空，以不超过 16 KiB 原始字节切片，不等换行、�
 
 ## 6. Events：一个有界的权威序列
 
-`GET /v1/events?topics=session.*,content.headChanged&sessions=*`。两个参数必填；各为 `*` 或逗号分隔的非空列表，最多 128 项。`topics` 接受下表精确名或完整域加 `.*`；`sessions` 接受会话 ID，仅限制会话域。组内取并集，组间取交集。无请求体。
+`GET /v1/events?topics=session.*,content.headChanged&sessions=*`。两个参数必填；各为 `*` 或逗号分隔的非空列表，最多 128 项。`topics` 接受下表精确名或完整域加 `.*`；`sessions` 接受会话 ID，仅限制会话域。组内取并集，组间取交集。`topics` 中的 `trust.changed`、`trust.*` 或全选 `*` 均匹配 `trust.changed`，重叠匹配只发送一次，不受 `sessions` 过滤。无请求体。
 
 | SSE `event` | 单行 `data` 的 JSON 类型 |
 |---|---|
@@ -226,6 +226,7 @@ stderr 持续排空，以不超过 16 KiB 原始字节切片，不等换行、�
 | `session.stateChanged` | `Process` |
 | `session.message` | `{sessionId:Id, payload:Payload}` |
 | `session.log` | `{sessionId:Id, offset:U64, data:Bytes}` |
+| `trust.changed` | `{revision:U64, epoch:U64, generation:U64}` |
 | `events.checkpoint` | `{}`，流控制帧，不参与过滤 |
 
 ```text
@@ -236,6 +237,12 @@ data: {"sessionId":"8fd8b5c7-0077-4211-b79e-c54f82434f06","offset":"0","data":"b
 ```
 
 每帧以空行结束。每次启动生成新 `boot`，序号从 0 开始，业务事件依次加一。状态可见、追加事件和生成查询快照水位共享一个发布顺序；先持久提交再发布。事件环默认最多 32 MiB、32768 条或 120 秒，任一先到淘汰最旧。检查点不分配新序号。
+
+仅当 `trust.install` 安装更高 `generation` 的名册（含首次安装）或 `trust.apply` 返回 `changed:true` 时，每次变更发布一次 `trust.changed`。写入失败、幂等重交或忽略过低计数均不发布、不分配业务序号。载荷仅含该次提交的本机持久 `revision` 和当前名册的 `epoch`、`generation`，均为 §3 规定的规范无符号十进制字符串。不得携带签名、设备信息、任何 CID（含 `appCid`）、决定、撤销详情或其他字段。
+
+两种写入与 §7 的最终启动验权必须共用**同一把串行锁**，顺序为：**持久提交 → 在统一事件总线上分配业务序号并将 `trust.changed` 追加到同一事件环 → 释放串行锁**。不得在提交与发布之间放行下一次写入或最终验权，不得在 HTTP 响应后异步补发或另设授信总线。发布不等待订阅者收取；无订阅者或调用方断连也不取消已提交变更的发布。
+
+`trust.changed` 仅提示宿主重新核对授信，不代表特定应用已被撤销。宿主仍须定期对账，并在启动或事件缺口后重新查询 §7 的授信状态；持久 `revision` 不能代替事件游标。
 
 无 `Last-Event-ID` 时先发当前水位检查点，再读后续。带该头时从严格大于该位置处读同一环，先回放再跟随，不切换队列。异启动、超前或早于最大已淘汰序号均在开流前返回 `409`。过滤允许跳号。追平后及每 15 秒发检查点，仅能越过已发送或已过滤的事件。每订阅最多 256 KiB 待写；写超时或未读项被覆盖时直接断开，不阻塞发布者。
 
