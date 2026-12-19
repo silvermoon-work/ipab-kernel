@@ -521,11 +521,11 @@ impl TrustDb {
         })
     }
 
-    pub(crate) fn install(
+    pub(crate) fn install_with_outcome(
         &self,
         parsed: &ParsedJws<Roster>,
         configured_root: &KeyId,
-    ) -> TrustResult<Authority> {
+    ) -> TrustResult<(Authority, crate::TrustWriteOutcome)> {
         self.transaction(TransactionBehavior::Immediate, |tx| {
             Self::install_in(tx, parsed, configured_root)
         })
@@ -587,7 +587,7 @@ impl TrustDb {
         tx: Transaction<'_>,
         parsed: &ParsedJws<Roster>,
         configured_root: &KeyId,
-    ) -> TrustResult<Authority> {
+    ) -> TrustResult<(Authority, crate::TrustWriteOutcome)> {
         let row = read_authority_row(&tx)?;
         let current_roster = match &row.roster {
             Some(signed) => Some(parse_stored_roster(signed)?),
@@ -598,13 +598,20 @@ impl TrustDb {
             validate_roster_transition(current_roster.as_ref(), &parsed.payload, configured_root)?;
 
         if transition == RosterTransition::Idempotent {
-            return Ok(row.into_authority());
+            let outcome = crate::TrustWriteOutcome {
+                changed: false,
+                revision: row.revision.get(),
+                epoch: row.epoch.get(),
+                generation: row.generation.get(),
+            };
+            return Ok((row.into_authority(), outcome));
         }
         let reset = transition == RosterTransition::EpochReset;
         if reset {
             tx.execute("DELETE FROM decisions", [])
                 .map_err(map_sqlite_err)?;
         }
+        let next_rev = next_revision(row.revision)?;
         tx.execute(
             "UPDATE authority_state
              SET generation = ?1, epoch = ?2, roster_jws = ?3, revision = ?4,
@@ -614,27 +621,36 @@ impl TrustDb {
                 u64_to_be(parsed.payload.generation).as_slice(),
                 u64_to_be(parsed.payload.epoch).as_slice(),
                 parsed.compact.as_str(),
-                u64_to_be(next_revision(row.revision)?).as_slice(),
+                u64_to_be(next_rev).as_slice(),
                 reset,
             ],
         )
         .map_err(map_sqlite_err)?;
         tx.commit().map_err(map_sqlite_err)?;
-        Ok(Authority {
-            root: configured_root.clone(),
-            generation: parsed.payload.generation,
-            epoch: parsed.payload.epoch,
-            roster: Some(parsed.compact.clone()),
-        })
+        let outcome = crate::TrustWriteOutcome {
+            changed: true,
+            revision: next_rev.get(),
+            epoch: parsed.payload.epoch.get(),
+            generation: parsed.payload.generation.get(),
+        };
+        Ok((
+            Authority {
+                root: configured_root.clone(),
+                generation: parsed.payload.generation,
+                epoch: parsed.payload.epoch,
+                roster: Some(parsed.compact.clone()),
+            },
+            outcome,
+        ))
     }
 
-    pub(crate) fn apply(
+    pub(crate) fn apply_with_outcome(
         &self,
         parsed: &ParsedJws<Decision>,
         configured_root: &KeyId,
         max_general_bytes: Option<u64>,
         revocation_reserve_bytes: u64,
-    ) -> TrustResult<TrustApplyResponse> {
+    ) -> TrustResult<(TrustApplyResponse, crate::TrustWriteOutcome)> {
         self.transaction(TransactionBehavior::Immediate, |tx| {
             Self::apply_in(
                 tx,
@@ -652,7 +668,7 @@ impl TrustDb {
         configured_root: &KeyId,
         max_general_bytes: Option<u64>,
         revocation_reserve_bytes: u64,
-    ) -> TrustResult<TrustApplyResponse> {
+    ) -> TrustResult<(TrustApplyResponse, crate::TrustWriteOutcome)> {
         let row = read_authority_row(&tx)?;
         let Some(roster_signed) = &row.roster else {
             return Err(TrustError::epoch_conflict(
@@ -712,7 +728,13 @@ impl TrustDb {
         };
 
         if outcome == DecisionOutcome::NoOp {
-            return Ok(TrustApplyResponse { changed: false });
+            let write_outcome = crate::TrustWriteOutcome {
+                changed: false,
+                revision: row.revision.get(),
+                epoch: row.epoch.get(),
+                generation: row.generation.get(),
+            };
+            return Ok((TrustApplyResponse { changed: false }, write_outcome));
         }
 
         let new_len = parsed.compact.as_str().len() as u64;
@@ -779,7 +801,13 @@ impl TrustDb {
         .map_err(map_sqlite_err)?;
 
         tx.commit().map_err(map_sqlite_err)?;
-        Ok(TrustApplyResponse { changed: true })
+        let write_outcome = crate::TrustWriteOutcome {
+            changed: true,
+            revision: new_rev.get(),
+            epoch: row.epoch.get(),
+            generation: row.generation.get(),
+        };
+        Ok((TrustApplyResponse { changed: true }, write_outcome))
     }
 
     pub(crate) fn evaluate(&self, request: &TrustEvaluateRequest) -> TrustResult<Verdict> {

@@ -327,6 +327,7 @@ export type EventName =
   | "session.stateChanged"
   | "session.message"
   | "session.log"
+  | "trust.changed"
   | "events.checkpoint";
 
 export interface HeadChangedEvent {
@@ -345,11 +346,18 @@ export interface SessionLogEvent {
   data: BytesBase64Url;
 }
 
+export interface TrustChangedEvent {
+  revision: U64;
+  epoch: U64;
+  generation: U64;
+}
+
 export type KernelSseEvent =
   | { id: Cursor; event: "content.headChanged"; data: HeadChangedEvent }
   | { id: Cursor; event: "session.stateChanged"; data: Process }
   | { id: Cursor; event: "session.message"; data: SessionMessageEvent }
   | { id: Cursor; event: "session.log"; data: SessionLogEvent }
+  | { id: Cursor; event: "trust.changed"; data: TrustChangedEvent }
   | { id: Cursor; event: "events.checkpoint"; data: Empty };
 
 export interface SubscribeEventsOptions {

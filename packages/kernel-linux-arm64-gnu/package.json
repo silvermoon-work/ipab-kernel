@@ -1,6 +1,6 @@
 {
   "name": "@ipab/kernel-linux-arm64-gnu",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "IPAB 1.0.0 microkernel native binary for Linux arm64 (glibc)",
   "license": "MIT",
   "os": [

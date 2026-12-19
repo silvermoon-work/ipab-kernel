@@ -12,10 +12,11 @@ use common::{
     DaemonProcess, SpawnOptions, SseClient, TestTrustFixture, WorkspaceTempDir,
 };
 use ipab_protocol::{
-    Authority, Change, Condition, ContentCommitRequest, ContentCommitResponse, Detail, Empty,
-    ErrorCode, HeadChangedEvent, KernelInfo, Path as IpabPath, Receipt, SessionIdRequest,
-    SessionStartRequest, Snapshot, TrustApplyRequest, TrustApplyResponse, TrustEvaluateRequest,
-    TrustInstallRequest, Verdict,
+    to_string_canonical, Authority, Change, Condition, ContentCommitRequest, ContentCommitResponse,
+    Detail, Empty, ErrorCode, Evidence, HeadChangedEvent, Id, KernelInfo, Path as IpabPath,
+    Receipt, SessionIdRequest, SessionStartRequest, Snapshot, TrustApplyRequest,
+    TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest, TrustInstallRequest,
+    TrustListRequest, UInt, Verdict, U64,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -414,4 +415,538 @@ process.exit(0);
         disconnected,
         "stalled slow subscriber whose unread events were evicted must be disconnected"
     );
+}
+
+#[tokio::test]
+async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
+    let tmp = WorkspaceTempDir::new("s5-trust-sse-01");
+    let fixture = TestTrustFixture::generate(61);
+    let root_jwk = fixture.write_root_jwk_file(tmp.path());
+    let daemon =
+        DaemonProcess::spawn(SpawnOptions::new(tmp.path().join("wb")).with_trust_root(&root_jwk))
+            .await;
+    let sock = daemon.socket_path();
+
+    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let dev_a = info.device_id.clone();
+    let dev_b = Id::parse("22222222-2222-4222-8222-222222222222").unwrap();
+
+    // Seed a content file to use as an appCid.
+    let app_rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"app")
+        .await
+        .json();
+    let app_cid = app_rec.cid;
+
+    let mut sse = SseClient::connect(sock, "topics=*&sessions=*", None)
+        .await
+        .expect("SSE 200");
+    let init_cp = sse.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(init_cp.event, "events.checkpoint");
+
+    // 1. Initial trust.install (gen=1, epoch=1) -> rev=1.
+    let r1 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
+    let install = TrustInstallRequest { roster: r1 };
+    let (auth1, duplicate): (Authority, Authority) = tokio::join!(
+        post_control(sock, "/v1/trust/install", &install),
+        post_control(sock, "/v1/trust/install", &install),
+    );
+    assert_eq!(auth1, duplicate);
+    assert_eq!(auth1.generation.get(), 1);
+    assert_eq!(auth1.epoch.get(), 1);
+
+    let ev1 = sse.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(ev1.event, "trust.changed");
+    let raw1: serde_json::Value = serde_json::from_str(&ev1.data).unwrap();
+    let mut keys1: Vec<&str> = raw1
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys1.sort();
+    assert_eq!(keys1, vec!["epoch", "generation", "revision"]);
+    assert_eq!(
+        serde_json::from_str::<TrustChangedEvent>(&ev1.data).unwrap(),
+        TrustChangedEvent {
+            revision: U64::new(1),
+            epoch: U64::new(1),
+            generation: U64::new(1),
+        }
+    );
+
+    // 2. Pure expansion (gen=2, epoch=1) -> rev=2.
+    let r2 = fixture.sign_roster(
+        2,
+        1,
+        &[(&dev_a, &fixture.hot_a.jwk), (&dev_b, &fixture.hot_b.jwk)],
+    );
+    let _: Authority = post_control(
+        sock,
+        "/v1/trust/install",
+        &TrustInstallRequest { roster: r2.clone() },
+    )
+    .await;
+    let ev2 = sse.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(ev2.event, "trust.changed");
+    assert_eq!(
+        serde_json::from_str::<TrustChangedEvent>(&ev2.data).unwrap(),
+        TrustChangedEvent {
+            revision: U64::new(2),
+            epoch: U64::new(1),
+            generation: U64::new(2),
+        }
+    );
+
+    // 3. Epoch-changing contraction (gen=4, epoch=3) -> rev=3.
+    let r3 = fixture.sign_roster(4, 3, &[(&dev_a, &fixture.hot_a.jwk)]);
+    let _: Authority = post_control(
+        sock,
+        "/v1/trust/install",
+        &TrustInstallRequest { roster: r3.clone() },
+    )
+    .await;
+    let ev3 = sse.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(ev3.event, "trust.changed");
+    assert_eq!(
+        serde_json::from_str::<TrustChangedEvent>(&ev3.data).unwrap(),
+        TrustChangedEvent {
+            revision: U64::new(3),
+            epoch: U64::new(3),
+            generation: U64::new(4),
+        }
+    );
+
+    // 4. Fresh approval (counter=10) -> rev=4, epoch=3, gen=4.
+    let empty_barrier = common::compute_barrier(&[], &[]);
+    let appr10 = fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 10, &empty_barrier);
+    let apply = TrustApplyRequest { decision: appr10 };
+    let (first, second): (TrustApplyResponse, TrustApplyResponse) = tokio::join!(
+        post_control(sock, "/v1/trust/apply", &apply),
+        post_control(sock, "/v1/trust/apply", &apply),
+    );
+    assert_ne!(first.changed, second.changed);
+    let ev4 = sse.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(ev4.event, "trust.changed");
+    assert_eq!(
+        serde_json::from_str::<TrustChangedEvent>(&ev4.data).unwrap(),
+        TrustChangedEvent {
+            revision: U64::new(4),
+            epoch: U64::new(3),
+            generation: U64::new(4),
+        }
+    );
+
+    // 5. Fresh revocation (counter=1) -> rev=5.
+    let rev1 = fixture.sign_revoke(&fixture.hot_a, 3, &app_cid, None, 1);
+    let rev_resp: TrustApplyResponse = post_control(
+        sock,
+        "/v1/trust/apply",
+        &TrustApplyRequest { decision: rev1 },
+    )
+    .await;
+    assert!(rev_resp.changed);
+    let ev5 = sse.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(ev5.event, "trust.changed");
+    assert_eq!(
+        serde_json::from_str::<TrustChangedEvent>(&ev5.data).unwrap(),
+        TrustChangedEvent {
+            revision: U64::new(5),
+            epoch: U64::new(3),
+            generation: U64::new(4),
+        }
+    );
+
+    // 6. Higher counter approval with stale barrier (remains untrusted, still mutates -> rev=6).
+    let appr11 = fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 11, &empty_barrier);
+    let appr11_resp: TrustApplyResponse = post_control(
+        sock,
+        "/v1/trust/apply",
+        &TrustApplyRequest {
+            decision: appr11.clone(),
+        },
+    )
+    .await;
+    assert!(appr11_resp.changed);
+    let ev6 = sse.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(ev6.event, "trust.changed");
+    assert_eq!(
+        serde_json::from_str::<TrustChangedEvent>(&ev6.data).unwrap(),
+        TrustChangedEvent {
+            revision: U64::new(6),
+            epoch: U64::new(3),
+            generation: U64::new(4),
+        }
+    );
+
+    // Verify public trust.list revision matches committed revision 6 at quiescent point.
+    let evidence: Evidence = post_control(
+        sock,
+        "/v1/trust/list",
+        &TrustListRequest {
+            app_cid: app_cid.clone(),
+            device_id: None,
+            after: None,
+            limit: UInt::new(16),
+        },
+    )
+    .await;
+    assert_eq!(evidence.revision.get(), 6);
+
+    // 7. CON-03 silence checks: idempotent install replay, idempotent apply replay,
+    // stale lower counter, and failed rollback write -> ZERO trust.changed events.
+    let _: Authority = post_control(
+        sock,
+        "/v1/trust/install",
+        &TrustInstallRequest { roster: r3 },
+    )
+    .await;
+    let dup_apply: TrustApplyResponse = post_control(
+        sock,
+        "/v1/trust/apply",
+        &TrustApplyRequest { decision: appr11 },
+    )
+    .await;
+    assert!(!dup_apply.changed);
+
+    let stale_apply_jws =
+        fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 2, &empty_barrier);
+    let stale_apply: TrustApplyResponse = post_control(
+        sock,
+        "/v1/trust/apply",
+        &TrustApplyRequest {
+            decision: stale_apply_jws,
+        },
+    )
+    .await;
+    assert!(!stale_apply.changed);
+
+    let rollback = post_raw(
+        sock,
+        "/v1/trust/install",
+        "application/json",
+        to_string_canonical(&TrustInstallRequest { roster: r2 })
+            .unwrap()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(rollback.status, 409);
+
+    let old_epoch = fixture.sign_revoke(&fixture.hot_a, 1, &app_cid, None, 50);
+    let rejected = post_raw(
+        sock,
+        "/v1/trust/apply",
+        "application/json",
+        to_string_canonical(&TrustApplyRequest {
+            decision: old_epoch,
+        })
+        .unwrap()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(rejected.status, 409);
+
+    // Fence: commit a content file and assert content.headChanged is the very next event.
+    let fence_rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"f")
+        .await
+        .json();
+    let fence: ContentCommitResponse = post_control(
+        sock,
+        "/v1/content/commit",
+        &ContentCommitRequest {
+            expected_head: None,
+            changes: vec![Change::Bind {
+                path: IpabPath::parse("/silence-fence.txt").unwrap(),
+                cid: fence_rec.cid,
+                expect: Condition::Absent,
+            }],
+        },
+    )
+    .await;
+
+    let fence_ev = sse.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(
+        fence_ev.event, "content.headChanged",
+        "expected ZERO trust.changed events for no-op/stale/failed writes"
+    );
+    assert_eq!(fence.cursor.sequence().get(), 7);
+    let checkpoint = sse.next_event(Duration::from_secs(20)).await.unwrap();
+    assert_eq!(checkpoint.event, "events.checkpoint");
+    assert_eq!(checkpoint.id, Some(fence.cursor.to_string()));
+}
+
+#[tokio::test]
+async fn trust_changed_04_05_06_07_filters_replay_checkpoint_and_restart() {
+    let tmp = WorkspaceTempDir::new("s5-trust-sse-04");
+    let state_dir = tmp.path().join("wb");
+    let fixture = TestTrustFixture::generate(62);
+    let root_jwk = fixture.write_root_jwk_file(tmp.path());
+
+    let daemon =
+        DaemonProcess::spawn(SpawnOptions::new(&state_dir).with_trust_root(&root_jwk)).await;
+    let sock = daemon.socket_path();
+
+    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let dev_a = info.device_id.clone();
+    let pre_cursor = info.cursor.to_string();
+    let unrelated_sid = "33333333-3333-4333-8333-333333333333";
+
+    let mut sub_exact = SseClient::connect(
+        sock,
+        &format!("topics=trust.changed&sessions={unrelated_sid}"),
+        None,
+    )
+    .await
+    .expect("exact");
+    let mut sub_wild = SseClient::connect(
+        sock,
+        &format!("topics=trust.*&sessions={unrelated_sid}"),
+        None,
+    )
+    .await
+    .expect("wild");
+    let mut sub_all = SseClient::connect(sock, &format!("topics=*&sessions={unrelated_sid}"), None)
+        .await
+        .expect("all");
+    let mut sub_content = SseClient::connect(sock, "topics=content.*&sessions=*", None)
+        .await
+        .expect("content");
+    let mut sub_session = SseClient::connect(sock, "topics=session.*&sessions=*", None)
+        .await
+        .expect("session");
+
+    for s in [
+        &mut sub_exact,
+        &mut sub_wild,
+        &mut sub_all,
+        &mut sub_content,
+        &mut sub_session,
+    ] {
+        let cp = s.next_event(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(cp.event, "events.checkpoint");
+    }
+
+    // Install roster -> trust.changed.
+    let r1 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
+    let _: Authority = post_control(
+        sock,
+        "/v1/trust/install",
+        &TrustInstallRequest { roster: r1 },
+    )
+    .await;
+
+    let ev_exact = sub_exact.next_event(Duration::from_secs(3)).await.unwrap();
+    let ev_wild = sub_wild.next_event(Duration::from_secs(3)).await.unwrap();
+    let ev_all = sub_all.next_event(Duration::from_secs(3)).await.unwrap();
+    for ev in [&ev_exact, &ev_wild, &ev_all] {
+        assert_eq!(ev.event, "trust.changed");
+        assert_eq!(ev.id, ev_exact.id);
+        assert_eq!(ev.data, ev_exact.data);
+    }
+
+    // Content fence verifies content.* did not get trust.changed.
+    let rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"x")
+        .await
+        .json();
+    let commit: ContentCommitResponse = post_control(
+        sock,
+        "/v1/content/commit",
+        &ContentCommitRequest {
+            expected_head: None,
+            changes: vec![Change::Bind {
+                path: IpabPath::parse("/f.txt").unwrap(),
+                cid: rec.cid,
+                expect: Condition::Absent,
+            }],
+        },
+    )
+    .await;
+    let cf = sub_content
+        .next_event(Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(cf.event, "content.headChanged");
+    assert_eq!(cf.id.as_deref(), Some(commit.cursor.to_string().as_str()));
+
+    let all_fence = sub_all.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(all_fence.event, "content.headChanged");
+    // A timeout or disconnection cannot prove absence on filtered streams.
+    for sub in [
+        &mut sub_session,
+        &mut sub_exact,
+        &mut sub_wild,
+        &mut sub_all,
+        &mut sub_content,
+    ] {
+        let checkpoint = sub.next_event(Duration::from_secs(20)).await.unwrap();
+        assert_eq!(checkpoint.event, "events.checkpoint");
+        assert_eq!(checkpoint.id, Some(commit.cursor.to_string()));
+    }
+
+    // Replay from pre_cursor -> trust.changed, then content.headChanged, then checkpoint at commit.cursor.
+    let mut replay = SseClient::connect(sock, "topics=*&sessions=*", Some(&pre_cursor))
+        .await
+        .expect("replay");
+    let r_ev1 = replay.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(r_ev1.event, "trust.changed");
+    assert_eq!(r_ev1.id, ev_exact.id);
+    let r_ev2 = replay.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(r_ev2.event, "content.headChanged");
+    let r_cp = replay.next_event(Duration::from_secs(3)).await.unwrap();
+    assert_eq!(r_cp.event, "events.checkpoint");
+    assert_eq!(r_cp.id.as_deref(), Some(commit.cursor.to_string().as_str()));
+
+    // Replay from trust.changed cursor excludes trust.changed itself.
+    let tc_id = ev_exact.id.clone().unwrap();
+    let mut replay_after = SseClient::connect(sock, "topics=trust.*&sessions=*", Some(&tc_id))
+        .await
+        .expect("replay after tc");
+    let cp_after = replay_after
+        .next_event(Duration::from_secs(3))
+        .await
+        .unwrap();
+    assert_eq!(cp_after.event, "events.checkpoint");
+    assert_eq!(
+        cp_after.id.as_deref(),
+        Some(commit.cursor.to_string().as_str())
+    );
+
+    // Restart daemon: old-boot cursor returns 409; durable trust state & revision persist.
+    drop(sub_exact);
+    drop(sub_wild);
+    drop(sub_all);
+    drop(sub_content);
+    drop(sub_session);
+    drop(replay);
+    drop(replay_after);
+    drop(daemon);
+
+    let daemon2 =
+        DaemonProcess::spawn(SpawnOptions::new(&state_dir).with_trust_root(&root_jwk)).await;
+    let sock2 = daemon2.socket_path();
+
+    let err_old_boot = SseClient::connect(sock2, "topics=trust.*&sessions=*", Some(&tc_id))
+        .await
+        .err()
+        .expect("old-boot cursor must return 409");
+    assert_eq!(err_old_boot.status, 409);
+    assert_eq!(
+        err_old_boot.failure().error.code,
+        ErrorCode::EventsInvalidCursor
+    );
+
+    let auth_after: Authority = post_control(sock2, "/v1/trust/inspect", &Empty {}).await;
+    assert_eq!(auth_after.generation.get(), 1);
+    assert_eq!(auth_after.epoch.get(), 1);
+    let evidence: Evidence = post_control(
+        sock2,
+        "/v1/trust/list",
+        &TrustListRequest {
+            app_cid: info.head_cid,
+            device_id: None,
+            after: None,
+            limit: UInt::new(16),
+        },
+    )
+    .await;
+    assert_eq!(evidence.revision.get(), 1);
+}
+
+#[tokio::test]
+async fn trust_changed_08_concurrent_revoke_vs_session_start() {
+    let tmp = WorkspaceTempDir::new("s5-trust-sse-08");
+    let fixture = TestTrustFixture::generate(63);
+    let root_jwk = fixture.write_root_jwk_file(tmp.path());
+    let daemon = DaemonProcess::spawn(
+        SpawnOptions::new(tmp.path().join("wb"))
+            .with_trust_root(&root_jwk)
+            .with_node_path(find_node_binary()),
+    )
+    .await;
+    let sock = daemon.socket_path();
+
+    let app_cid = upload_and_commit_node_bundle(
+        sock,
+        "/apps/con08",
+        "setTimeout(() => process.exit(0), 150);\n",
+    )
+    .await;
+    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let roster = fixture.sign_roster(1, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
+    let _: Authority =
+        post_control(sock, "/v1/trust/install", &TrustInstallRequest { roster }).await;
+
+    let empty_barrier = common::compute_barrier(&[], &[]);
+    let approve = fixture.sign_approve(&fixture.hot_a, 1, &app_cid, None, 1, &empty_barrier);
+    let _: TrustApplyResponse = post_control(
+        sock,
+        "/v1/trust/apply",
+        &TrustApplyRequest { decision: approve },
+    )
+    .await;
+
+    let mut sse = SseClient::connect(sock, "topics=trust.*,session.*&sessions=*", None)
+        .await
+        .expect("SSE 200");
+    let _ = sse.next_event(Duration::from_secs(3)).await.unwrap();
+
+    // Race revoke against session.start concurrently.
+    let revoke = fixture.sign_revoke(&fixture.hot_a, 1, &app_cid, None, 1);
+    let rev_body = to_string_canonical(&TrustApplyRequest { decision: revoke }).unwrap();
+    let start_body = to_string_canonical(&SessionStartRequest {
+        app_cid: app_cid.clone(),
+        argv: vec![],
+    })
+    .unwrap();
+
+    let (rev_resp, start_resp) = tokio::join!(
+        post_raw(
+            sock,
+            "/v1/trust/apply",
+            "application/json",
+            rev_body.as_bytes()
+        ),
+        post_raw(
+            sock,
+            "/v1/session/start",
+            "application/json",
+            start_body.as_bytes()
+        ),
+    );
+    assert_eq!(rev_resp.status, 200);
+    assert!(rev_resp.json::<TrustApplyResponse>().changed);
+    assert!(
+        start_resp.status == 200 || start_resp.status == 403,
+        "concurrent session.start must either succeed before revoke or fail with 403 (got {})",
+        start_resp.status
+    );
+
+    // Subsequent session.start after revocation MUST fail with 403 trust.untrusted.
+    let after_resp = post_raw(
+        sock,
+        "/v1/session/start",
+        "application/json",
+        start_body.as_bytes(),
+    )
+    .await;
+    assert_eq!(after_resp.status, 403);
+    assert_eq!(after_resp.failure().error.code, ErrorCode::TrustUntrusted);
+
+    // Observe trust.changed for revision 3.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut saw_trust_changed = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(ev) = sse.next_event(Duration::from_secs(3)).await {
+            if ev.event == "trust.changed" {
+                let tc: TrustChangedEvent = serde_json::from_str(&ev.data).unwrap();
+                assert_eq!(tc.revision.get(), 3);
+                assert_eq!(tc.epoch.get(), 1);
+                assert_eq!(tc.generation.get(), 1);
+                saw_trust_changed = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(saw_trust_changed, "must receive trust.changed after revoke");
 }

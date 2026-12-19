@@ -90,6 +90,7 @@ export type {
   Time,
   TrustApplyRequest,
   TrustApplyResponse,
+  TrustChangedEvent,
   TrustEvaluateRequest,
   TrustInstallRequest,
   TrustListRequest,

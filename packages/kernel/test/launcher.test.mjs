@@ -78,6 +78,28 @@ function readCargoWorkspaceVersion() {
 describe("@ipab/kernel distribution manifests (P01, P02)", () => {
   const expectedVersion = readCargoWorkspaceVersion();
 
+  it("workspace version is pinned to 0.3.0", () => {
+    assert.equal(expectedVersion, "0.3.0");
+    const rootPkg = readJson("package.json");
+    assert.equal(rootPkg.version, "0.3.0");
+  });
+
+  it("locks every workspace package and platform pin to the release version", () => {
+    const lock = readJson("package-lock.json");
+    assert.equal(lock.version, expectedVersion);
+    for (const dir of ["", "packages/kernel", "packages/kernel-client"]) {
+      assert.equal(lock.packages[dir].version, expectedVersion, dir || "root");
+    }
+    assert.deepEqual(
+      lock.packages["packages/kernel"].optionalDependencies,
+      readJson("packages/kernel/package.json").optionalDependencies
+    );
+    const cargoLock = fs.readFileSync(path.join(REPO_ROOT, "Cargo.lock"), "utf8");
+    const versions = [...cargoLock.matchAll(/^name = "(ipab-[^"]+)"\r?\nversion = "([^"]+)"/gm)];
+    assert.ok(versions.length > 0);
+    for (const [, name, version] of versions) assert.equal(version, expectedVersion, name);
+  });
+
   it("all 6 platform packages match exact metadata contract and have zero lifecycle scripts", () => {
     for (const spec of EXPECTED_PLATFORMS) {
       const manifest = readJson(`packages/${spec.dir}/package.json`);
@@ -247,6 +269,13 @@ describe("release workflow npm OIDC Trusted Publishing alignment", () => {
     );
 
     const jobBlocks = yaml.split(/\n(?=  [a-z0-9-]+:\n)/);
+    const preflight = jobBlocks.find((block) => block.startsWith("  preflight:\n"));
+    assert.doesNotMatch(preflight, /^    if:/m, "resume must also run version preflight");
+    assert.match(preflight, /test "\$GITHUB_REF_TYPE" = tag/);
+    assert.match(preflight, /test "\$GITHUB_REF_NAME" = "v.*packages\/kernel\/package\.json/);
+    const resume = jobBlocks.find((block) => block.startsWith("  publish-npm-meta-and-client:\n"));
+    assert.match(resume, /needs\.preflight\.result == 'success' &&/);
+    assert.match(resume, /npm view .*@ipab\/kernel-\$\{suffix\}.*version[\s\S]*npm publish/);
     for (const jobName of ["publish-npm-platforms", "publish-npm-meta-and-client"]) {
       const jobBlock = jobBlocks.find((block) => block.startsWith(`  ${jobName}:\n`));
       assert.ok(jobBlock, `workflow must define job ${jobName}`);

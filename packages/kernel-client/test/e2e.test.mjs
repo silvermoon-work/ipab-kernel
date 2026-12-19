@@ -187,6 +187,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     const info = await client.kernel.inspect();
     assert.equal(info.abiVersion, "1.0.0");
     assert.equal(info.implementation.name, "ipab-kernel");
+    assert.equal(info.implementation.version, "0.3.0");
     assert.ok(info.headCid.startsWith("b"));
     assert.ok(info.cursor.includes(":"));
     deviceId = info.deviceId;
@@ -610,5 +611,100 @@ describe("@ipab/kernel-client real-binary E2E", () => {
       replayed.some((e) => e.event === "content.headChanged"),
       "Last-Event-ID replay must deliver content.headChanged strictly after checkpoint"
     );
+  });
+
+  it("5. trust.changed SSE delivery on trust.install & trust.apply, no-op silence, unrelated sessions filter, and Last-Event-ID replay", async () => {
+    const unrelatedSid = "44444444-4444-4444-8444-444444444444";
+    const live = client.subscribeEvents({
+      topics: ["trust.*", "content.headChanged"],
+      sessions: [unrelatedSid],
+      signal: AbortSignal.timeout(25_000),
+    });
+    const { value: initial } = await live.next();
+    assert.equal(initial.event, "events.checkpoint");
+    const baselineCursor = initial.id;
+    assert.ok(baselineCursor.startsWith(`${bootId}:`));
+
+    // 1. Expand roster to generation 2 (epoch 1) -> trust.changed (rev=3, epoch=1, gen=2)
+    const deviceKey2 = generateEd25519Keypair();
+    const deviceId2 = "55555555-5555-4555-8555-555555555555";
+    const members = [
+      { deviceId, key: deviceKey.publicJwk },
+      { deviceId: deviceId2, key: deviceKey2.publicJwk },
+    ].sort((a, b) => a.deviceId.localeCompare(b.deviceId));
+    const roster2Jws = signJws(
+      { alg: "EdDSA", kid: ownerRoot.keyId, typ: "ipab-roster-v1+jws" },
+      { root: ownerRoot.keyId, generation: "2", epoch: "1", members },
+      ownerRoot.privateKey
+    );
+    const auth2 = await client.trust.install({ roster: roster2Jws });
+    assert.equal(auth2.generation, "2");
+    assert.equal(auth2.epoch, "1");
+
+    // 2. Apply revocation (counter=1) -> trust.changed (rev=4, epoch=1, gen=2)
+    const revokeJws = signJws(
+      { alg: "EdDSA", kid: deviceKey.keyId, typ: "ipab-decision-v1+jws" },
+      {
+        root: ownerRoot.keyId,
+        epoch: "1",
+        appCid: appBundleCid,
+        deviceId: null,
+        action: "revoke",
+        counter: "1",
+      },
+      deviceKey.privateKey
+    );
+    const revRes = await client.trust.apply({ decision: revokeJws });
+    assert.equal(revRes.changed, true);
+
+    // 3. Idempotent replays -> ZERO extra trust.changed events
+    await client.trust.install({ roster: roster2Jws });
+    const dupRev = await client.trust.apply({ decision: revokeJws });
+    assert.equal(dupRev.changed, false);
+
+    // 4. Fence with content.commit so we know all prior events have been delivered
+    const fenceRec = await client.uploadFile(Readable.from([Buffer.from("trust-fence")]));
+    const headNow = await client.kernel.inspect();
+    const fence = await client.content.commit({
+      expectedHead: headNow.headCid,
+      changes: [
+        { kind: "bind", path: "/sse/trust-fence.txt", cid: fenceRec.cid, expect: { kind: "absent" } },
+      ],
+    });
+
+    const trustEvents = [];
+    let checkpoint;
+    for await (const ev of live) {
+      if (ev.event === "trust.changed") trustEvents.push(ev);
+      if (ev.event === "events.checkpoint" && ev.id === fence.cursor) {
+        checkpoint = ev.id;
+        break;
+      }
+    }
+    assert.equal(checkpoint, fence.cursor);
+    assert.equal(trustEvents.length, 2, `expected exactly 2 trust.changed events, got ${trustEvents.length}`);
+    assert.deepEqual(trustEvents[0].data, { revision: "3", epoch: "1", generation: "2" });
+    assert.deepEqual(trustEvents[1].data, { revision: "4", epoch: "1", generation: "2" });
+    assert.deepEqual(Object.keys(trustEvents[0].data).sort(), ["epoch", "generation", "revision"]);
+
+    // 5. Last-Event-ID replay from baselineCursor recovers both trust.changed events
+    const replayedTrust = [];
+    let replayCheckpoint;
+    for await (const ev of client.subscribeEvents({
+      topics: ["trust.changed"],
+      sessions: [unrelatedSid],
+      lastEventId: baselineCursor,
+      signal: AbortSignal.timeout(5_000),
+    })) {
+      if (ev.event === "trust.changed") {
+        replayedTrust.push(ev);
+      }
+      if (ev.event === "events.checkpoint") {
+        replayCheckpoint = ev.id;
+        break;
+      }
+    }
+    assert.equal(replayCheckpoint, fence.cursor);
+    assert.deepEqual(replayedTrust, trustEvents);
   });
 });

@@ -239,7 +239,11 @@ impl KernelDaemon {
         );
 
         let trust_result = open_isolated_trust_store(&canonical_state_dir, &config);
-        let trust = Arc::new(TrustGate::new(trust_result, device_id.clone()));
+        let trust = Arc::new(TrustGate::new(
+            trust_result,
+            device_id.clone(),
+            Arc::clone(&events),
+        ));
 
         let endpoint = derive_endpoint(&canonical_state_dir)?;
         let mut listener = IpcListener::bind(&endpoint, &lock)?;

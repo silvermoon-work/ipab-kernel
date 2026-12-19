@@ -1,6 +1,6 @@
 {
   "name": "@ipab/kernel-client",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "Zero-dependency TypeScript SDK client for the IPAB 1.0.0 local microkernel ABI",
   "license": "MIT",
   "type": "module",

@@ -6,8 +6,8 @@ use std::sync::Arc;
 use ipab_protocol::{
     Authority, Cid, ContentInspectRequest, ContentListRequest, Cursor, Detail, ErrorCode,
     EventPayload, Evidence, HeadChangedEvent, Id, Node, NodeKind, Path as IpabPath, Target,
-    TrustApplyRequest, TrustApplyResponse, TrustEvaluateRequest, TrustInstallRequest,
-    TrustListRequest, UInt, Verdict, MAX_LIST_LIMIT,
+    TrustApplyRequest, TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest,
+    TrustInstallRequest, TrustListRequest, UInt, Verdict, MAX_LIST_LIMIT, U64,
 };
 use ipab_session::{
     validate_entry_path, BoxFuture, LaunchTrustAuthorizer, LaunchTrustGuard, PreparedProgram,
@@ -26,19 +26,27 @@ use crate::events::EventBus;
 ///
 /// Serializes `trust.install`, `trust.apply`, and `session.start` final launch
 /// authorization so no revoked or epoch-invalidated program can slip through.
+/// When a trust write mutates state, `trust.changed` is synchronously published
+/// onto the unified [`EventBus`] BEFORE releasing the shared serialization lock.
 /// When the trust DB is corrupt/unreadable/missing, all trust operations fail closed
 /// with `503 trust.unavailable` while leaving content and ping healthy.
 pub struct TrustGate {
     store: Arc<AsyncMutex<Result<TrustStore, TrustError>>>,
     local_device_id: Id,
+    events: Arc<EventBus>,
 }
 
 impl TrustGate {
     /// Wrap an opened [`TrustStore`] (or an initialization error that forces fail-closed 503).
-    pub fn new(store: Result<TrustStore, TrustError>, local_device_id: Id) -> Self {
+    pub fn new(
+        store: Result<TrustStore, TrustError>,
+        local_device_id: Id,
+        events: Arc<EventBus>,
+    ) -> Self {
         Self {
             store: Arc::new(AsyncMutex::new(store)),
             local_device_id,
+            events,
         }
     }
 
@@ -51,7 +59,17 @@ impl TrustGate {
     pub fn install(&self, req: &TrustInstallRequest) -> Result<Authority, TrustError> {
         let guard = self.store.blocking_lock();
         let store = guard.as_ref().map_err(Clone::clone)?;
-        store.install(req)
+        let (authority, outcome) = store.install_with_outcome(req)?;
+        if outcome.changed {
+            self.events
+                .publish(EventPayload::TrustChanged(TrustChangedEvent {
+                    revision: U64::new(outcome.revision),
+                    epoch: U64::new(outcome.epoch),
+                    generation: U64::new(outcome.generation),
+                }));
+        }
+        drop(guard);
+        Ok(authority)
     }
 
     pub fn evaluate(&self, req: &TrustEvaluateRequest) -> Result<Verdict, TrustError> {
@@ -63,7 +81,17 @@ impl TrustGate {
     pub fn apply(&self, req: &TrustApplyRequest) -> Result<TrustApplyResponse, TrustError> {
         let guard = self.store.blocking_lock();
         let store = guard.as_ref().map_err(Clone::clone)?;
-        store.apply(req)
+        let (resp, outcome) = store.apply_with_outcome(req)?;
+        if outcome.changed {
+            self.events
+                .publish(EventPayload::TrustChanged(TrustChangedEvent {
+                    revision: U64::new(outcome.revision),
+                    epoch: U64::new(outcome.epoch),
+                    generation: U64::new(outcome.generation),
+                }));
+        }
+        drop(guard);
+        Ok(resp)
     }
 
     pub fn list(&self, req: &TrustListRequest) -> Result<Evidence, TrustError> {

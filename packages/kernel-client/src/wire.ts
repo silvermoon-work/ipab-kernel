@@ -91,6 +91,7 @@ const events: Record<string, Check> = {
   "session.stateChanged": processInfo,
   "session.message": closed({ sessionId: id, payload }),
   "session.log": closed({ sessionId: id, offset: u64, data: bytes }),
+  "trust.changed": closed({ revision: u64, epoch: u64, generation: u64 }),
   "events.checkpoint": empty,
 };
 

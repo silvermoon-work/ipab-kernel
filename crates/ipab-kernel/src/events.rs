@@ -100,7 +100,9 @@ fn payload_session_id(payload: &EventPayload) -> Option<&Id> {
         EventPayload::SessionStateChanged(p) => Some(&p.session_id),
         EventPayload::SessionMessage(m) => Some(&m.session_id),
         EventPayload::SessionLog(l) => Some(&l.session_id),
-        EventPayload::ContentHeadChanged(_) | EventPayload::EventsCheckpoint(_) => None,
+        EventPayload::ContentHeadChanged(_)
+        | EventPayload::TrustChanged(_)
+        | EventPayload::EventsCheckpoint(_) => None,
     }
 }
 

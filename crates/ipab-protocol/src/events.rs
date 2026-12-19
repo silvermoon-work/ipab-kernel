@@ -13,22 +13,24 @@ fn invalid_req(msg: impl Into<String>) -> ProtocolError {
     ProtocolError::new(ErrorCode::ProtocolInvalidRequest, msg)
 }
 
-/// Closed set of five ABI §6 SSE event names.
+/// Closed set of six ABI §6 SSE event names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EventName {
     ContentHeadChanged,
     SessionStateChanged,
     SessionMessage,
     SessionLog,
+    TrustChanged,
     EventsCheckpoint,
 }
 
 impl EventName {
-    pub const ALL: [EventName; 5] = [
+    pub const ALL: [EventName; 6] = [
         EventName::ContentHeadChanged,
         EventName::SessionStateChanged,
         EventName::SessionMessage,
         EventName::SessionLog,
+        EventName::TrustChanged,
         EventName::EventsCheckpoint,
     ];
 
@@ -38,6 +40,7 @@ impl EventName {
             EventName::SessionStateChanged => "session.stateChanged",
             EventName::SessionMessage => "session.message",
             EventName::SessionLog => "session.log",
+            EventName::TrustChanged => "trust.changed",
             EventName::EventsCheckpoint => "events.checkpoint",
         }
     }
@@ -48,6 +51,7 @@ impl EventName {
             "session.stateChanged" => Ok(EventName::SessionStateChanged),
             "session.message" => Ok(EventName::SessionMessage),
             "session.log" => Ok(EventName::SessionLog),
+            "trust.changed" => Ok(EventName::TrustChanged),
             "events.checkpoint" => Ok(EventName::EventsCheckpoint),
             _ => Err(invalid_req("unknown event name")),
         }
@@ -59,6 +63,7 @@ impl EventName {
             EventName::SessionStateChanged | EventName::SessionMessage | EventName::SessionLog => {
                 EventDomain::Session
             }
+            EventName::TrustChanged => EventDomain::Trust,
             EventName::EventsCheckpoint => EventDomain::Events,
         }
     }
@@ -69,6 +74,7 @@ impl EventName {
 pub enum EventDomain {
     Content,
     Session,
+    Trust,
     Events,
 }
 
@@ -146,6 +152,7 @@ fn parse_topic_filter(raw: &str) -> Result<TopicFilter, ProtocolError> {
         let matcher = match item {
             "content.*" => TopicMatcher::Domain(EventDomain::Content),
             "session.*" => TopicMatcher::Domain(EventDomain::Session),
+            "trust.*" => TopicMatcher::Domain(EventDomain::Trust),
             "events.*" => TopicMatcher::Domain(EventDomain::Events),
             other => TopicMatcher::Exact(EventName::parse(other)?),
         };
@@ -333,6 +340,44 @@ impl<'de> Deserialize<'de> for SessionLogEvent {
     }
 }
 
+/// Metadata-only payload for `trust.changed` (§6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustChangedEvent {
+    pub revision: U64,
+    pub epoch: U64,
+    pub generation: U64,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrustChangedEventWire {
+    revision: U64,
+    epoch: U64,
+    generation: U64,
+}
+
+impl Serialize for TrustChangedEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        TrustChangedEventWire {
+            revision: self.revision,
+            epoch: self.epoch,
+            generation: self.generation,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrustChangedEvent {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire: TrustChangedEventWire = crate::json::object(deserializer)?;
+        Ok(Self {
+            revision: wire.revision,
+            epoch: wire.epoch,
+            generation: wire.generation,
+        })
+    }
+}
+
 /// Typed SSE event data union (§6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EventPayload {
@@ -340,6 +385,7 @@ pub enum EventPayload {
     SessionStateChanged(Process),
     SessionMessage(SessionMessageEvent),
     SessionLog(SessionLogEvent),
+    TrustChanged(TrustChangedEvent),
     EventsCheckpoint(Empty),
 }
 
@@ -350,6 +396,7 @@ impl EventPayload {
             EventPayload::SessionStateChanged(_) => EventName::SessionStateChanged,
             EventPayload::SessionMessage(_) => EventName::SessionMessage,
             EventPayload::SessionLog(_) => EventName::SessionLog,
+            EventPayload::TrustChanged(_) => EventName::TrustChanged,
             EventPayload::EventsCheckpoint(_) => EventName::EventsCheckpoint,
         }
     }
@@ -386,6 +433,7 @@ impl SseFrame {
                 v.validate()?;
                 to_string_canonical(v)?
             }
+            EventPayload::TrustChanged(v) => to_string_canonical(v)?,
             EventPayload::EventsCheckpoint(v) => to_string_canonical(v)?,
         };
         Ok(format!(
@@ -417,6 +465,9 @@ impl SseFrame {
                 let ev: SessionLogEvent = from_slice_strict(data_json)?;
                 ev.validate()?;
                 Ok(EventPayload::SessionLog(ev))
+            }
+            EventName::TrustChanged => {
+                Ok(EventPayload::TrustChanged(from_slice_strict(data_json)?))
             }
             EventName::EventsCheckpoint => Ok(EventPayload::EventsCheckpoint(from_slice_strict(
                 data_json,

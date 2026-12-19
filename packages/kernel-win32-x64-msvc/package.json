@@ -1,6 +1,6 @@
 {
   "name": "@ipab/kernel-win32-x64-msvc",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "description": "IPAB 1.0.0 microkernel native binary for Windows x64 (MSVC)",
   "license": "MIT",
   "os": [

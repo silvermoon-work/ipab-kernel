@@ -30,6 +30,19 @@ use ipab_protocol::{
     TrustEvaluateRequest, TrustInstallRequest, TrustListRequest, Verdict, U64,
 };
 
+/// Internal write-path metadata captured atomically from the same durable SQLite transaction
+/// as a `trust.install` or `trust.apply` operation (ABI §6 & §7).
+///
+/// Not exposed in any public HTTP/JSON-RPC response body; used by `ipab-kernel` to
+/// synchronously publish `trust.changed` under the shared `TrustGate` serialization lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustWriteOutcome {
+    pub changed: bool,
+    pub revision: u64,
+    pub epoch: u64,
+    pub generation: u64,
+}
+
 /// Default reserved write headroom for revocations (1 MiB).
 pub const DEFAULT_REVOCATION_RESERVE_BYTES: u64 = 1024 * 1024;
 
@@ -253,6 +266,25 @@ impl TrustStore {
         <Self as TrustAuthority>::install_raw(self, raw_jws)
     }
 
+    /// Internal write path for `trust.install` returning both the public `Authority`
+    /// and atomic transaction metadata (`TrustWriteOutcome`) for `trust.changed` publication.
+    pub fn install_with_outcome(
+        &self,
+        request: &TrustInstallRequest,
+    ) -> TrustResult<(Authority, TrustWriteOutcome)> {
+        self.install_raw_with_outcome(request.roster.as_str())
+    }
+
+    /// Internal write path for raw `trust.install` returning both the public `Authority`
+    /// and atomic transaction metadata (`TrustWriteOutcome`).
+    pub fn install_raw_with_outcome(
+        &self,
+        raw_jws: &str,
+    ) -> TrustResult<(Authority, TrustWriteOutcome)> {
+        let parsed = parse_and_verify_roster_jws(raw_jws, &self.config.root_jwk, &self.root_id)?;
+        self.db.install_with_outcome(&parsed, &self.root_id)
+    }
+
     /// `trust.evaluate` (§7.2).
     pub fn evaluate(&self, request: &TrustEvaluateRequest) -> TrustResult<Verdict> {
         <Self as TrustAuthority>::evaluate(self, request)
@@ -266,6 +298,30 @@ impl TrustStore {
     /// `trust.apply` (§7.2) from a raw compact JWS string.
     pub fn apply_raw(&self, raw_jws: &str) -> TrustResult<TrustApplyResponse> {
         <Self as TrustAuthority>::apply_raw(self, raw_jws)
+    }
+
+    /// Internal write path for `trust.apply` returning both the public `TrustApplyResponse`
+    /// and atomic transaction metadata (`TrustWriteOutcome`) for `trust.changed` publication.
+    pub fn apply_with_outcome(
+        &self,
+        request: &TrustApplyRequest,
+    ) -> TrustResult<(TrustApplyResponse, TrustWriteOutcome)> {
+        self.apply_raw_with_outcome(request.decision.as_str())
+    }
+
+    /// Internal write path for raw `trust.apply` returning both the public `TrustApplyResponse`
+    /// and atomic transaction metadata (`TrustWriteOutcome`).
+    pub fn apply_raw_with_outcome(
+        &self,
+        raw_jws: &str,
+    ) -> TrustResult<(TrustApplyResponse, TrustWriteOutcome)> {
+        let parsed = parse_decision_jws_raw(raw_jws)?;
+        self.db.apply_with_outcome(
+            &parsed,
+            &self.root_id,
+            self.config.max_general_bytes,
+            self.config.revocation_reserve_bytes,
+        )
     }
 
     /// `trust.list` (§7.2).
@@ -289,8 +345,7 @@ impl TrustAuthority for TrustStore {
     }
 
     fn install_raw(&self, raw_jws: &str) -> TrustResult<Authority> {
-        let parsed = parse_and_verify_roster_jws(raw_jws, &self.config.root_jwk, &self.root_id)?;
-        self.db.install(&parsed, &self.root_id)
+        self.install_raw_with_outcome(raw_jws).map(|(auth, _)| auth)
     }
 
     fn evaluate(&self, request: &TrustEvaluateRequest) -> TrustResult<Verdict> {
@@ -302,13 +357,7 @@ impl TrustAuthority for TrustStore {
     }
 
     fn apply_raw(&self, raw_jws: &str) -> TrustResult<TrustApplyResponse> {
-        let parsed = parse_decision_jws_raw(raw_jws)?;
-        self.db.apply(
-            &parsed,
-            &self.root_id,
-            self.config.max_general_bytes,
-            self.config.revocation_reserve_bytes,
-        )
+        self.apply_raw_with_outcome(raw_jws).map(|(resp, _)| resp)
     }
 
     fn list(&self, request: &TrustListRequest) -> TrustResult<Evidence> {

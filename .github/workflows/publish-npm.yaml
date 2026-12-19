@@ -16,7 +16,6 @@ permissions:
 
 jobs:
   preflight:
-    if: ${{ github.event_name != 'workflow_dispatch' || !inputs.resume_meta_and_client_only }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -25,6 +24,7 @@ jobs:
           node-version: "22"
       - name: Verify tag and all eight manifests before publishing any assets
         run: |
+          test "$GITHUB_REF_TYPE" = tag
           test "$GITHUB_REF_NAME" = "v$(node -p 'require("./packages/kernel/package.json").version')"
           npm ci
           npm run build
@@ -186,8 +186,8 @@ jobs:
           done
 
   publish-npm-meta-and-client:
-    needs: [publish-npm-platforms]
-    if: ${{ always() && !cancelled() && ((github.event_name == 'workflow_dispatch' && inputs.resume_meta_and_client_only == true) || needs.publish-npm-platforms.result == 'success') }}
+    needs: [preflight, publish-npm-platforms]
+    if: ${{ always() && !cancelled() && needs.preflight.result == 'success' && ((github.event_name == 'workflow_dispatch' && inputs.resume_meta_and_client_only == true) || needs.publish-npm-platforms.result == 'success') }}
     runs-on: ubuntu-latest
     environment: npm
     permissions:
@@ -202,6 +202,12 @@ jobs:
       - run: npm install --omit=optional --no-package-lock --no-audit --no-fund
       - run: npm run build
       - run: npm run typecheck
+      - name: Confirm all six platform packages before resuming
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.resume_meta_and_client_only }}
+        run: |
+          for suffix in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc win32-arm64-msvc; do
+            test "$(npm view "@ipab/kernel-${suffix}@${GITHUB_REF_NAME#v}" version)" = "${GITHUB_REF_NAME#v}"
+          done
       - name: Publish @ipab/kernel and @ipab/kernel-client with OIDC provenance
         run: |
           for dir in packages/kernel packages/kernel-client; do

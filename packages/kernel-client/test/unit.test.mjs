@@ -303,4 +303,64 @@ describe("SSE frame parser (E02, E03)", () => {
     assert.equal(events[1].event, "content.headChanged");
     assert.equal(events[1].id, "00000000-0000-4000-8000-000000000001:1");
   });
+
+  it("parses trust.changed with lossless U64 bounds across arbitrary chunks and rejects non-closed/invalid payloads", () => {
+    assert.equal(
+      buildEventsQuery(["trust.*"], ["*"]),
+      "topics=trust.*&sessions=*"
+    );
+    assert.equal(
+      buildEventsQuery(["trust.changed"], ["00000000-0000-4000-8000-000000000001"]),
+      "topics=trust.changed&sessions=00000000-0000-4000-8000-000000000001"
+    );
+
+    const parser = new SseFrameParser();
+    const raw =
+      `id: 00000000-0000-4000-8000-000000000001:0\n` +
+      `event: events.checkpoint\n` +
+      `data: {}\n\n` +
+      `id: 00000000-0000-4000-8000-000000000001:1\n` +
+      `event: trust.changed\n` +
+      `data: {"revision":"9007199254740993","epoch":"0","generation":"18446744073709551615"}\n\n`;
+
+    const bytes = Buffer.from(raw, "utf8");
+    const events = [];
+    for (let i = 0; i < bytes.length; i += 5) {
+      events.push(...parser.push(bytes.subarray(i, i + 5)));
+    }
+    events.push(...parser.finish());
+    assert.equal(events.length, 2);
+    assert.equal(events[1].event, "trust.changed");
+    assert.deepEqual(events[1].data, {
+      revision: "9007199254740993",
+      epoch: "0",
+      generation: "18446744073709551615",
+    });
+
+    const badPayloads = [
+      '{"revision":1,"epoch":"1","generation":"1"}',
+      '{"revision":"1","epoch":null,"generation":"1"}',
+      '{"revision":"01","epoch":"1","generation":"1"}',
+      '{"revision":"18446744073709551616","epoch":"1","generation":"1"}',
+      '{"revision":"-1","epoch":"1","generation":"1"}',
+      '{"revision":"1","epoch":"1"}',
+      '{"revision":"1","epoch":"1","generation":"1","signature":"abc"}',
+      '{"revision":"1","epoch":"1","generation":"1","appCid":"bafkrei"}',
+      '{"revision":"1","epoch":"1","generation":"1","devices":[]}',
+      '{"revision":"1","epoch":"1","generation":"1","decision":"revoke"}',
+      '{"revision":"1","epoch":"1","generation":"1","extra":true}',
+      '{"revision":"1","revision":"1","epoch":"1","generation":"1"}',
+    ];
+    for (const bad of badPayloads) {
+      const p = new SseFrameParser();
+      const frame =
+        `id: 00000000-0000-4000-8000-000000000001:2\n` +
+        `event: trust.changed\n` +
+        `data: ${bad}\n\n`;
+      assert.throws(() => {
+        p.push(Buffer.from(frame, "utf8"));
+        p.finish();
+      }, KernelProtocolError, `should reject trust.changed payload: ${bad}`);
+    }
+  });
 });
