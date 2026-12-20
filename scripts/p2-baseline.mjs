@@ -133,14 +133,20 @@ function parseArgs(argv) {
       args.workDir = token.slice("--work-dir=".length);
     } else if (token === "--budget-approved") {
       const next = argv[i + 1];
-      if (next && !next.startsWith("-")) {
-        args.budgetApproved = argv[++i];
-      } else {
-        args.budgetApproved = "explicit-cli-flag";
+      if (!next || next.trim().length === 0 || next.startsWith("-")) {
+        throw new Error(
+          `--budget-approved requires a non-empty approver or approval ID (e.g. --budget-approved owner-2026-12-20).`
+        );
       }
+      args.budgetApproved = argv[++i].trim();
     } else if (token.startsWith("--budget-approved=")) {
       const val = token.slice("--budget-approved=".length).trim();
-      args.budgetApproved = val || null;
+      if (!val || val.startsWith("-")) {
+        throw new Error(
+          `--budget-approved= requires a non-empty approver or approval ID (e.g. --budget-approved=owner-2026-12-20).`
+        );
+      }
+      args.budgetApproved = val;
     } else {
       throw new Error(`Unknown argument: ${token}`);
     }
@@ -377,16 +383,23 @@ async function sampleDaemonMemory(pid) {
     }
   }
 
-  // Unix: read RSS from /proc/<pid>/status on Linux, fallback to `ps`.
+  // Unix: read RSS + FD count from /proc/<pid> on Linux, fallback to `ps` + `lsof` on other Unix.
   if (process.platform === "linux") {
     try {
       const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
       const rssMatch = /^VmRSS:\s+(\d+)\s+kB$/m.exec(status);
       const threadsMatch = /^Threads:\s+(\d+)$/m.exec(status);
+      let handles = null;
+      try {
+        handles = fs.readdirSync(`/proc/${pid}/fd`).length;
+      } catch {
+        handles = null;
+      }
       if (rssMatch) {
         return {
           metricKind: "unix_rss_bytes",
           rssBytes: Number(rssMatch[1]) * 1024,
+          handles,
           threads: threadsMatch ? Number(threadsMatch[1]) : null,
         };
       }
@@ -401,9 +414,22 @@ async function sampleDaemonMemory(pid) {
     });
     const kb = Number(stdout.trim());
     if (Number.isFinite(kb)) {
+      let handles = null;
+      try {
+        const lsofOut = await execFileAsync("lsof", ["-p", String(pid), "-Fn"], {
+          encoding: "utf8",
+          timeout: 2500,
+        });
+        handles = lsofOut.stdout
+          .split(/\r?\n/)
+          .filter((line) => line.startsWith("f")).length;
+      } catch {
+        handles = null;
+      }
       return {
         metricKind: "unix_rss_bytes",
         rssBytes: kb * 1024,
+        handles,
         threads: null,
       };
     }
@@ -1026,6 +1052,8 @@ async function main() {
   process.on("SIGTERM", onSigTerm);
 
   let exitStopResult = null;
+  let preservedStateDir = null;
+  let manualCleanupHint = null;
   let cleanupPromise = null;
   const ensureCleanup = () => {
     if (!cleanupPromise) {
@@ -1041,8 +1069,10 @@ async function main() {
           watchdogTimer = null;
         }
         stoppingDaemon = true;
+        let stopSucceeded = false;
         try {
           exitStopResult = await stopDaemon(daemon);
+          stopSucceeded = true;
         } catch (err) {
           cleanupErrors.push(`stopDaemon failed: ${err instanceof Error ? err.message : String(err)}`);
         }
@@ -1056,6 +1086,21 @@ async function main() {
             `final disk measurement failed: ${err instanceof Error ? err.message : String(err)}`
           );
         }
+
+        const daemonConfirmedExited =
+          stopSucceeded &&
+          exitStopResult !== null &&
+          !exitStopResult.forceExitTimedOut &&
+          !exitStopResult.pidAliveAfterStop;
+
+        if (!daemonConfirmedExited) {
+          preservedStateDir = runDir;
+          const residualPid = exitStopResult?.residualPid ?? daemon?.pid ?? null;
+          manualCleanupHint = `Daemon process (pid=${residualPid ?? "unknown"}) was not confirmed exited; preserved ${runDir} for inspection. Terminate PID manually before removing this directory.`;
+          cleanupErrors.push(manualCleanupHint);
+          return;
+        }
+
         if (fs.existsSync(trustRootPath)) {
           try {
             fs.chmodSync(trustRootPath, 0o600);
@@ -1180,19 +1225,23 @@ async function main() {
 
         const daemonPrimary =
           process.platform === "win32" ? daemonMem?.workingSetBytes : daemonMem?.rssBytes;
+        const handlesUnavailableInStandard =
+          profile.name === "standard" &&
+          (typeof daemonMem?.handles !== "number" || !Number.isFinite(daemonMem.handles));
 
-        // Fail-closed: if daemon memory or free-disk monitoring fails while daemon is active, abort immediately.
+        // Fail-closed: if daemon memory, free-disk, or (in standard) handle/FD monitoring fails while active, abort immediately.
         if (
           !stoppingDaemon &&
           !abortState.aborted &&
           (typeof daemonPrimary !== "number" ||
             !Number.isFinite(daemonPrimary) ||
             daemonPrimary <= 0 ||
-            freeDiskBytes === null)
+            freeDiskBytes === null ||
+            handlesUnavailableInStandard)
         ) {
           triggerAbort(
             "RESOURCE_MONITOR_UNAVAILABLE",
-            `Critical resource sampling failed (daemonPrimary=${daemonPrimary}, freeDiskBytes=${freeDiskBytes}); fail-closed`
+            `Critical resource sampling failed (daemonPrimary=${daemonPrimary}, freeDiskBytes=${freeDiskBytes}, handles=${daemonMem?.handles}); fail-closed`
           );
           return;
         }
@@ -1611,6 +1660,9 @@ async function main() {
       stopReason: abortState.aborted ? abortState : null,
       unexpectedError,
       cleanupErrors,
+      preservedStateDir,
+      manualCleanupHint,
+      residualPid: exitStopResult?.residualPid ?? null,
       integrityEvidence: integrityEvidenceAll,
       behavioralExitChecks: behavioralChecks,
       caseStatuses: {
