@@ -26,6 +26,10 @@ use crate::events::EventBus;
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrustApplyFaultPoint {
+    /// Immediately before `TrustGate::apply` blocks on the shared `TrustGate` serialization lock.
+    BeforeAcquire,
+    /// The first poll of the shared lock acquisition returned pending.
+    Contended,
     /// Immediately before the durable `TrustStore::apply_with_outcome` SQLite transaction runs.
     BeforeCommit,
     /// Immediately after `TrustStore::apply_with_outcome` durably commits (`outcome.changed`),
@@ -56,6 +60,118 @@ impl std::fmt::Debug for TrustApplyFaultHook {
     }
 }
 
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustInstallFaultPoint {
+    /// Immediately before `TrustGate::install` blocks on the shared `TrustGate` serialization lock.
+    BeforeAcquire,
+    /// The first poll of the shared lock acquisition returned pending.
+    Contended,
+    /// Immediately before the durable `TrustStore::install_with_outcome` SQLite transaction runs.
+    BeforeCommit,
+    /// Immediately after `TrustStore::install_with_outcome` durably commits (`outcome.changed`),
+    /// before `EventBus::publish` appends `trust.changed`.
+    AfterCommitBeforePublish,
+}
+
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TrustInstallFaultHook(Arc<dyn Fn(TrustInstallFaultPoint) + Send + Sync>);
+
+#[cfg(feature = "fault-injection")]
+impl TrustInstallFaultHook {
+    pub fn new(f: impl Fn(TrustInstallFaultPoint) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub(crate) fn fire(&self, point: TrustInstallFaultPoint) {
+        (self.0)(point);
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+impl std::fmt::Debug for TrustInstallFaultHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrustInstallFaultHook(..)")
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustLaunchFaultPoint {
+    /// Immediately before `TrustLaunchAuthorizer::authorize_launch` awaits the shared `TrustGate` lock.
+    BeforeAcquire,
+    /// The first poll of the shared lock acquisition returned pending.
+    Contended,
+    /// Immediately after `authorize_launch` succeeds while still holding the shared `TrustGate` lock,
+    /// before returning `LaunchTrustGuard` to `SessionManager` for OS child creation.
+    AfterAuthorizeHoldingLock,
+}
+
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TrustLaunchFaultHook(
+    Arc<dyn Fn(TrustLaunchFaultPoint) -> BoxFuture<'static, ()> + Send + Sync>,
+);
+
+#[cfg(feature = "fault-injection")]
+impl TrustLaunchFaultHook {
+    pub fn new<F, Fut>(f: F) -> Self
+    where
+        F: Fn(TrustLaunchFaultPoint) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self(Arc::new(move |point| Box::pin(f(point))))
+    }
+
+    pub(crate) async fn fire(&self, point: TrustLaunchFaultPoint) {
+        (self.0)(point).await;
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+impl std::fmt::Debug for TrustLaunchFaultHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrustLaunchFaultHook(..)")
+    }
+}
+
+// Observe the real acquisition, not a separate try_lock probe. Keep the same
+// future queued while the test driver releases the winning operation.
+#[cfg(feature = "fault-injection")]
+async fn observe_contention<F: std::future::Future>(
+    lock: F,
+    on_pending: impl std::future::Future<Output = ()>,
+) -> F::Output {
+    use std::{future::Future, task::Poll};
+    // Cooperative budget exhaustion must not look like lock contention.
+    let mut lock = std::pin::pin!(tokio::task::unconstrained(lock));
+    match std::future::poll_fn(|cx| Poll::Ready(lock.as_mut().poll(cx))).await {
+        Poll::Ready(guard) => guard,
+        Poll::Pending => {
+            on_pending.await;
+            lock.await
+        }
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+fn observe_blocking_lock<T>(
+    lock: &AsyncMutex<T>,
+    on_pending: impl FnOnce(),
+) -> tokio::sync::MutexGuard<'_, T> {
+    // The daemon runs writes on Tokio's blocking pool. Standalone callers may
+    // have no runtime, in which case retain the normal blocking_lock path.
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => handle.block_on(observe_contention(lock.lock(), async move { on_pending() })),
+        Err(_) => lock.blocking_lock(),
+    }
+}
+
 /// Serialized, fail-closed gate around the isolated [`TrustStore`].
 ///
 /// Serializes `trust.install`, `trust.apply`, and `session.start` final launch
@@ -70,6 +186,10 @@ pub struct TrustGate {
     events: Arc<EventBus>,
     #[cfg(feature = "fault-injection")]
     apply_fault_hook: Option<TrustApplyFaultHook>,
+    #[cfg(feature = "fault-injection")]
+    install_fault_hook: Option<TrustInstallFaultHook>,
+    #[cfg(feature = "fault-injection")]
+    launch_fault_hook: Option<TrustLaunchFaultHook>,
 }
 
 impl TrustGate {
@@ -85,6 +205,10 @@ impl TrustGate {
             events,
             #[cfg(feature = "fault-injection")]
             apply_fault_hook: None,
+            #[cfg(feature = "fault-injection")]
+            install_fault_hook: None,
+            #[cfg(feature = "fault-injection")]
+            launch_fault_hook: None,
         }
     }
 
@@ -95,6 +219,20 @@ impl TrustGate {
         self
     }
 
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn with_install_fault_hook(mut self, hook: Option<TrustInstallFaultHook>) -> Self {
+        self.install_fault_hook = hook;
+        self
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn with_launch_fault_hook(mut self, hook: Option<TrustLaunchFaultHook>) -> Self {
+        self.launch_fault_hook = hook;
+        self
+    }
+
     pub fn inspect(&self) -> Result<Authority, TrustError> {
         let guard = self.store.blocking_lock();
         let store = guard.as_ref().map_err(Clone::clone)?;
@@ -102,10 +240,26 @@ impl TrustGate {
     }
 
     pub fn install(&self, req: &TrustInstallRequest) -> Result<Authority, TrustError> {
+        #[cfg(feature = "fault-injection")]
+        let guard = if let Some(hook) = &self.install_fault_hook {
+            hook.fire(TrustInstallFaultPoint::BeforeAcquire);
+            observe_blocking_lock(&self.store, || hook.fire(TrustInstallFaultPoint::Contended))
+        } else {
+            self.store.blocking_lock()
+        };
+        #[cfg(not(feature = "fault-injection"))]
         let guard = self.store.blocking_lock();
         let store = guard.as_ref().map_err(Clone::clone)?;
+        #[cfg(feature = "fault-injection")]
+        if let Some(hook) = &self.install_fault_hook {
+            hook.fire(TrustInstallFaultPoint::BeforeCommit);
+        }
         let (authority, outcome) = store.install_with_outcome(req)?;
         if outcome.changed {
+            #[cfg(feature = "fault-injection")]
+            if let Some(hook) = &self.install_fault_hook {
+                hook.fire(TrustInstallFaultPoint::AfterCommitBeforePublish);
+            }
             self.events
                 .publish(EventPayload::TrustChanged(TrustChangedEvent {
                     revision: U64::new(outcome.revision),
@@ -124,6 +278,14 @@ impl TrustGate {
     }
 
     pub fn apply(&self, req: &TrustApplyRequest) -> Result<TrustApplyResponse, TrustError> {
+        #[cfg(feature = "fault-injection")]
+        let guard = if let Some(hook) = &self.apply_fault_hook {
+            hook.fire(TrustApplyFaultPoint::BeforeAcquire);
+            observe_blocking_lock(&self.store, || hook.fire(TrustApplyFaultPoint::Contended))
+        } else {
+            self.store.blocking_lock()
+        };
+        #[cfg(not(feature = "fault-injection"))]
         let guard = self.store.blocking_lock();
         let store = guard.as_ref().map_err(Clone::clone)?;
         #[cfg(feature = "fault-injection")]
@@ -340,6 +502,18 @@ impl LaunchTrustAuthorizer for TrustLaunchAuthorizer {
         let gate = Arc::clone(&self.gate);
         let cid = app_cid.clone();
         Box::pin(async move {
+            #[cfg(feature = "fault-injection")]
+            if let Some(hook) = &gate.launch_fault_hook {
+                hook.fire(TrustLaunchFaultPoint::BeforeAcquire).await;
+            }
+            #[cfg(feature = "fault-injection")]
+            let guard = observe_contention(Arc::clone(&gate.store).lock_owned(), async {
+                if let Some(hook) = &gate.launch_fault_hook {
+                    hook.fire(TrustLaunchFaultPoint::Contended).await;
+                }
+            })
+            .await;
+            #[cfg(not(feature = "fault-injection"))]
             let guard = Arc::clone(&gate.store).lock_owned().await;
             {
                 let store = guard
@@ -348,6 +522,11 @@ impl LaunchTrustAuthorizer for TrustLaunchAuthorizer {
                 store
                     .authorize_launch(&cid, &gate.local_device_id)
                     .map_err(map_trust_err_to_session)?;
+            }
+            #[cfg(feature = "fault-injection")]
+            if let Some(hook) = &gate.launch_fault_hook {
+                hook.fire(TrustLaunchFaultPoint::AfterAuthorizeHoldingLock)
+                    .await;
             }
             Ok(Box::new(guard) as LaunchTrustGuard)
         })

@@ -34,7 +34,10 @@ pub use crate::server::{KernelRuntime, PlaneBudgets};
 pub use crate::wiring::{EventBusSink, StoreProgramMaterializer, TrustGate, TrustLaunchAuthorizer};
 #[cfg(feature = "fault-injection")]
 #[doc(hidden)]
-pub use crate::wiring::{TrustApplyFaultHook, TrustApplyFaultPoint};
+pub use crate::wiring::{
+    TrustApplyFaultHook, TrustApplyFaultPoint, TrustInstallFaultHook, TrustInstallFaultPoint,
+    TrustLaunchFaultHook, TrustLaunchFaultPoint,
+};
 
 /// Daemon startup, IPC, and lifecycle errors.
 #[derive(Debug, Error)]
@@ -103,6 +106,12 @@ pub struct KernelConfig {
     #[cfg(feature = "fault-injection")]
     #[doc(hidden)]
     pub trust_apply_fault_hook: Option<TrustApplyFaultHook>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub trust_install_fault_hook: Option<TrustInstallFaultHook>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub trust_launch_fault_hook: Option<TrustLaunchFaultHook>,
 }
 
 impl KernelConfig {
@@ -133,6 +142,10 @@ impl KernelConfig {
             stop_grace: Duration::from_secs(5),
             #[cfg(feature = "fault-injection")]
             trust_apply_fault_hook: None,
+            #[cfg(feature = "fault-injection")]
+            trust_install_fault_hook: None,
+            #[cfg(feature = "fault-injection")]
+            trust_launch_fault_hook: None,
         }
     }
 }
@@ -249,7 +262,10 @@ impl KernelDaemon {
         let trust_result = open_isolated_trust_store(&canonical_state_dir, &config);
         let trust = TrustGate::new(trust_result, device_id.clone(), Arc::clone(&events));
         #[cfg(feature = "fault-injection")]
-        let trust = trust.with_apply_fault_hook(config.trust_apply_fault_hook.clone());
+        let trust = trust
+            .with_apply_fault_hook(config.trust_apply_fault_hook.clone())
+            .with_install_fault_hook(config.trust_install_fault_hook.clone())
+            .with_launch_fault_hook(config.trust_launch_fault_hook.clone());
         let trust = Arc::new(trust);
 
         let endpoint = derive_endpoint(&canonical_state_dir)?;

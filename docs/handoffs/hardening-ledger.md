@@ -121,3 +121,115 @@ The deterministic short regression is retained by the existing CI
   versus launch orderings), **P0-1c** (slow trust subscribers), then **P0-2**
   (content/receipt multi-path CAS, crash and concurrent-GC closure preservation).
   Dedicated 10 GiB stress remains separate and budget-dependent.
+
+## Round 2 (P0-1b) — deterministic trust/launch orderings
+
+### Identity and scope
+
+- **Date:** 2026-12-20.
+- **Baseline:** commit `2220a310d62e6cf0c8efd097c3b09b9590081e56`
+  (`2220a31`, accepted Round 1), on `main`.
+- **Acceptance:** independent QA reran every gate below and inspected the
+  final authorization guard through the production OS-spawn call.
+- **Closure commit subject:** `test(hardening): close Round 2 (P0-1b) deterministic trust/launch orderings`.
+  The commit containing this entry identifies the accepted harness and evidence.
+- **Artifact:** `crates/ipab-kernel/tests/hardening_p0_1b.rs`.
+- **Platform tested:** macOS 27.0.1 (26A434), arm64 / `aarch64-apple-darwin`.
+- **Rust:** `rustc 1.100.1 (20ddd0171 2026-11-25)`; separate all-target
+  MSRV check with Rust 1.85.0.
+- **Node:** v26.15.1 for real supervised session launches.
+
+### Falsifiable invariant and deterministic controls
+
+Starting at an installed roster and committed approval, revision **R = 2**,
+`trust.apply` revocation or `trust.install` roster contraction must serialize
+against the final `session.start` authorization and OS child creation on the
+same `TrustGate` lock. If mutation wins, a racing launch that already passed
+precheck and materialization must fail with **403 `trust.untrusted`**, create
+no session and emit no `session.stateChanged`. If launch wins, the authorized
+child may run; the waiting mutation then commits exactly once at **R+1 = 3**,
+and a subsequent launch must fail with the same trust error.
+
+Applicable clauses in [ABI 1.0](../../spec/kernel-abi-1.0.md): §6 (durability
+before unified-ring publication and checkpoint watermarks), §7 (durable trust
+and final serialized launch authorization), and §8 (`403 trust.untrusted`).
+
+Each path uses an isolated state directory, a signed roster containing the local
+device, an uploaded Node bundle and a quiescent SSE checkpoint. Revocation keeps
+epoch/generation **1/1**; contraction removes the local device while retaining
+a peer and advances epoch/generation to **2/2**. Fixed signing seeds are
+**51/52/53/54**, with peer seeds **153/154** for contraction.
+
+Feature-gated hooks pause launch immediately before acquiring the final lock,
+or after successful authorization while holding it; mutation can pause after
+durable commit and before publication while holding that same lock.
+The losing operation's actual lock-acquisition future is polled and observed
+pending, then kept queued, rather than relying on sleeps or a separate
+`try_lock` probe. Every path confirms a single boundary hit and an unchanged
+ring head while paused, then checks the raw SSE transcript through an
+authoritative final checkpoint.
+
+### Independently observed results
+
+| Path | Forced ordering | Observed result |
+| --- | --- | --- |
+| 1 (seed 51) | Revocation wins; racing final launch acquisition contends. | **PASS:** mutation succeeds; racing launch returns `403 trust.untrusted`; session list is empty and verdict untrusted; exactly one `trust.changed` at R+1, epoch/generation 1/1, zero session events, fenced checkpoint at initial sequence +1. |
+| 2 (seed 52) | Launch authorizes while holding the lock; revocation acquisition contends. | **PASS:** launch returns a Running session; revocation succeeds; subsequent launch returns `403 trust.untrusted`; exactly one Running event for the winning session and one `trust.changed` at R+1, epoch/generation 1/1, fenced checkpoint at initial sequence +2; winning child is stopped and exit awaited. |
+| 3 (seed 53; peer 153) | Roster contraction wins; racing final launch acquisition contends. | **PASS:** install returns epoch/generation 2/2; racing launch returns `403 trust.untrusted`; session list is empty and verdict untrusted; exactly one `trust.changed` at R+1, epoch/generation 2/2, zero session events, fenced checkpoint at initial sequence +1. |
+| 4 (seed 54; peer 154) | Launch authorizes while holding the lock; contraction acquisition contends. | **PASS:** launch returns a Running session; install returns epoch/generation 2/2; subsequent launch returns `403 trust.untrusted`; exactly one Running event for the winning session and one `trust.changed` at R+1, epoch/generation 2/2, fenced checkpoint at initial sequence +2; winning child is stopped and exit awaited. |
+
+**Exact reproduction command:**
+
+```sh
+cargo test -p ipab-kernel --test hardening_p0_1b -- --nocapture
+```
+
+Observed: **4 passed, 0 failed, 0 ignored**, in **0.79 s**:
+**4/4 PASS**. No failing counterexample was observed.
+
+### Independent acceptance gates
+
+All commands below exited **0** on the platform above:
+
+| Exact command | Observed result |
+| --- | --- |
+| `cargo test -p ipab-kernel --test hardening_p0_1b -- --nocapture` | 4 passed, 0 failed, 0 ignored; all four forced orderings PASS. |
+| `cargo fmt --all -- --check` | PASS. |
+| `cargo check --workspace` | PASS with default production features; no `fault-injection` flag. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS, no warnings. |
+| `cargo build -p ipab-kernel && cargo test --workspace` | Build PASS; **352 passed, 0 failed, 2 ignored**, including all seven native conformance suites (4/4/3/2/7/3/2). Ignored entries remain the opt-in 10 GiB stress test and Round 1 child helper. |
+| `cargo +1.85.0 check --workspace --all-targets` | PASS. |
+
+`git diff --check` also passed. The full workspace run independently repeated
+Round 2: **4 passed, 0 failed, 0 ignored**, in **0.75 s**, and Round 1:
+**3 passed, 0 failed, 1 child helper ignored**.
+
+### Classification and disposition
+
+**CLOSED — NO PRODUCTION DEFECT.** No production fix or default-feature
+production behavior change was necessary. The `lib.rs` and `wiring.rs` additions
+are non-default `fault-injection` instrumentation only, enabled for tests by
+the existing self dev-dependency. No ABI, dependency, or release-version change
+was required. The deterministic short regression is retained by the existing
+Unix `cargo test --workspace` CI.
+
+### Uncovered boundaries and queue
+
+- Evidence is native macOS arm64 only; Linux/Windows runtime results are not
+  claimed. The test is `#![cfg(unix)]`; a Windows zero-test run does not close
+  the corresponding native Windows ordering boundary.
+- The harness observes actual lock contention and real Running sessions, but
+  **spawn itself is verified by code inspection, not OS-level instrumentation**:
+  `SessionManager::start` holds `trust_guard` across
+  `SupervisedProcess::spawn`, which calls `cmd.spawn()`, and drops the guard
+  only after that call succeeds or fails. There is no instrumented OS-spawn
+  boundary or OS audit proving the precise child-creation instant.
+- The lock protects authorization through spawn, not Running-event publication.
+  Launch-winning transcripts require contiguous shared-ring sequences and a
+  final fence, not a fixed relative order between Running and `trust.changed`.
+- This closes the four selected deterministic orderings, not every scheduler
+  interleaving, spawn failure/cancellation boundary, concurrent shutdown,
+  sustained load, subscriber backpressure or crash/storage-failure scenario.
+- **Next queued P0 items:** **P0-1c** (slow trust subscribers), then **P0-2**
+  (content/receipt multi-path CAS, crash and concurrent-GC closure preservation).
+  Dedicated 10 GiB stress remains separate and budget-dependent.
