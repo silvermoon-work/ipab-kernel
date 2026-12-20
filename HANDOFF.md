@@ -10,6 +10,11 @@
 - **Swarm 配套资料**（`scott-fleet`）：
   - 架构演进 Wiki：`ipab://scott-fleet/docs/ipab-1.0-kernel-architecture-wiki`
   - 多模型方案横评（Design Arena）：`ipab://scott-fleet/docs/ipab-1.0-kernel-design-arena`
+  - PMO 交接 Wiki：`ipab://scott-fleet/docs/ipab-kernel-pmo-handoff-wiki`
+- **仓内最新 PMO 接手台账与签字记录**：
+  - Office PC PMO 接手规范与现状台账（2026-12-20）：[docs/handoffs/pmo-takeover-2026-12-20.md](./docs/handoffs/pmo-takeover-2026-12-20.md)
+  - P0 Hardening 证据台账：[docs/handoffs/hardening-ledger.md](./docs/handoffs/hardening-ledger.md)
+  - Owner 签字决策记录：[docs/decisions-for-owner-review.md](./docs/decisions-for-owner-review.md)
 - **当前仓库状态**：Cargo Workspace（5 个 crate：`ipab-protocol`、`ipab-store`、`ipab-trust`、`ipab-session`、`ipab-kernel`）与三平台 CI（`.github/workflows/ci.yml`）已初始化并通过 `fmt`/`clippy`/`test`。
 
 ---
