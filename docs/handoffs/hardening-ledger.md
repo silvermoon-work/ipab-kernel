@@ -233,3 +233,97 @@ Unix `cargo test --workspace` CI.
 - **Next queued P0 items:** **P0-1c** (slow trust subscribers), then **P0-2**
   (content/receipt multi-path CAS, crash and concurrent-GC closure preservation).
   Dedicated 10 GiB stress remains separate and budget-dependent.
+
+## Round 3 (P0-1c) — `trust.changed` slow-subscriber eviction
+
+### Identity and scope
+
+- **Date:** 2026-12-20.
+- **Baseline:** commit `d4be668e2b32c1106d1decbd4380e9d7889317cd`
+  (`d4be668`, accepted Round 2), on `main`.
+- **Acceptance:** independent QA inspected the harness and reran every gate below.
+- **Closure commit subject:** `test(hardening): close Round 3 (P0-1c) trust.changed slow-subscriber eviction`.
+  The commit containing this entry identifies the accepted harness and evidence.
+- **Artifact:** `crates/ipab-kernel/tests/hardening_p0_1c.rs`.
+- **Platform tested:** macOS 27.0.1 (26A434), arm64 / `aarch64-apple-darwin`.
+- **Rust:** `rustc 1.100.1 (20ddd0171 2026-11-25)`; separate all-target
+  MSRV check with Rust 1.85.0.
+- **Node:** v26.15.1 for real supervised session launches.
+
+### Falsifiable invariant and controls
+
+Under real `trust.apply` and `trust.install` bursts, a subscriber that stops
+reading after its initial checkpoint must be evicted, reach finite EOF with
+an incomplete event prefix and release its subscription permit **before the
+client resumes reading or closes its socket**. Eviction must not block durable
+trust mutations, a healthy subscriber receiving every revision monotonically,
+or bounded concurrent control requests and launch authorization.
+
+Applicable clauses in [ABI 1.0](../../spec/kernel-abi-1.0.md): §6 (unified-ring
+publication, checkpoints, slow-subscriber eviction and subscription limits),
+§7 (trust and final launch authorization), and §8 (`503 kernel.busy` and
+`403 trust.untrusted`).
+
+Each path uses an isolated state directory, a signed initial roster and two
+subscription permits: one stalled stream and one continuously drained healthy
+stream. A third connection initially returns **503 `kernel.busy`**. Ring limits
+are **64** events for apply and **48** for install; subscriber write timeout is
+**400 ms** and checkpoint interval **250 ms**. Signing seeds are **111/112**.
+Requests have **5 s** deadlines. After the burst, a replacement must connect
+within **3 s** while the stalled socket remains unread; another connection
+must again return `kernel.busy`. The healthy stream reaches the replacement's
+checkpoint watermark without trailing duplicates, and the stalled stream is
+then drained to EOF with contiguous revisions and a nonempty incomplete prefix.
+
+### Independently observed results
+
+| Path | Burst and concurrent probes | Observed result |
+| --- | --- | --- |
+| Apply (seed 111) | 600 alternating approvals/revocations, followed by one final approval; 30 write-bracketed concurrent ping/inspect/launch probe rounds. | **PASS:** all **601** mutations changed state; healthy received **601/601** `trust.changed` events, revisions **3–603**, epoch/generation **1/1**, zero drops; stalled reached EOF after **65** events; permit saturation/reclamation checks passed; unapproved/revoked launches returned `403 trust.untrusted`, approved launches succeeded. The 600-step burst took **989.871167 ms**. |
+| Install (seed 112) | 600 signed roster rotations; concurrent ping/inspect probes every 25 steps. | **PASS:** all **600** installs succeeded; healthy received **600/600** `trust.changed` events, revision/epoch/generation **2–601**, zero drops; stalled reached EOF after **64** events; permit saturation/reclamation and bounded control probes passed. |
+
+**Exact reproduction command:**
+
+```sh
+cargo test -p ipab-kernel --test hardening_p0_1c -- --nocapture
+```
+
+Observed: **2 passed, 0 failed, 0 ignored**, in **1.73 s**: **2/2 PASS**.
+Both daemons shut down cleanly; no failing counterexample was observed.
+
+### Independent acceptance gates
+
+All commands below exited **0** on the platform above:
+
+| Exact command | Observed result |
+| --- | --- |
+| `cargo test -p ipab-kernel --test hardening_p0_1c -- --nocapture` | 2 passed, 0 failed, 0 ignored; apply/install eviction paths PASS. |
+| `cargo fmt --all -- --check` | PASS. |
+| `cargo check --workspace` | PASS with default production features; no `fault-injection` flag. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS, no warnings. |
+| `cargo build -p ipab-kernel && cargo test --workspace` | Build PASS; **354 passed, 0 failed, 2 ignored**, including all seven native conformance suites (4/4/3/2/7/3/2). Ignored entries remain the opt-in 10 GiB stress test and Round 1 child helper. |
+| `cargo +1.85.0 check --workspace --all-targets` | PASS. |
+
+`git diff --check` also passed. The full workspace run independently repeated
+Round 3: **2 passed, 0 failed, 0 ignored**, in **1.44 s**.
+
+### Classification and disposition
+
+**CLOSED — NO PRODUCTION DEFECT.** **0 production changes**: this closure adds
+only the acceptance test and this ledger entry. No production fix, instrumentation,
+ABI, dependency or release-version change was required. The short regression is
+retained by the existing Unix `cargo test --workspace` CI.
+
+### Uncovered boundaries and queue
+
+- Evidence is native macOS arm64 only. The test is Unix-gated
+  (`#![cfg(unix)]`); **Windows Named Pipe slow-subscriber eviction is not directly
+  exercised here**. A Windows zero-test run or compilation does not close it;
+  Linux runtime results are not claimed.
+- The harness accepts either ring-lag eviction or subscriber write timeout;
+  it does not separately force or distinguish those internal eviction mechanisms.
+- These bounded bursts do not cover every scheduler interleaving, prolonged
+  stress, reconnect/replay boundary, shutdown race, crash or storage failure.
+- **Next queued P0 item:** **P0-2** (content/receipt multi-path CAS, crash and
+  concurrent-GC closure preservation). Dedicated 10 GiB stress remains separate
+  and budget-dependent.
