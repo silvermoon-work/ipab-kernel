@@ -19,12 +19,15 @@
   - Windows 11 x64 三仓独立基线 QA 实测报告（2026-12-20）：[docs/handoffs/windows-baseline-qa-2026-12-20.md](./docs/handoffs/windows-baseline-qa-2026-12-20.md)
   - Windows 11 x64 E2E 排障裁决报告（2026-12-20）：[docs/handoffs/windows-e2e-root-cause-2026-12-20.md](./docs/handoffs/windows-e2e-root-cause-2026-12-20.md)
   - P2 Baseline Collector 与 Windows 探针独立 QA（2026-12-20，指定范围 PASS，正式基线未运行）：[docs/handoffs/p2-baseline-and-win-probe-qa-2026-12-20.md](./docs/handoffs/p2-baseline-and-win-probe-qa-2026-12-20.md)
+  - P1 A 类与 Windows WIN-01 独立 QA（2026-12-20 授权，12-21 实测：8/8 门禁、suite8 7/7、WIN-01 6/6、TS unit 25/25 PASS；B 类与 WIN-02..05 未覆盖，Sync 组 A BLOCKED）：[docs/handoffs/p1-class-a-and-win01-qa-2026-12-20.md](./docs/handoffs/p1-class-a-and-win01-qa-2026-12-20.md)
+  - P2 Windows standard 首次采集失败归档（正式基线 BLOCKED；非已完成性能报告）：[docs/handoffs/p2-windows-standard-baseline-2026-12-20.md](./docs/handoffs/p2-windows-standard-baseline-2026-12-20.md)
   - P0 Hardening 证据台账：[docs/handoffs/hardening-ledger.md](./docs/handoffs/hardening-ledger.md)
   - Owner 签字决策记录：[docs/decisions-for-owner-review.md](./docs/decisions-for-owner-review.md)
 - **已签发 Test Plans（APPROVED FOR TDD）**：
   - P1 跨仓真实消费者集成 Test Plan：[docs/test-plans/p1-consumer-integration.md](./docs/test-plans/p1-consumer-integration.md)
   - P2 性能与长时稳定性基线测量方案：[docs/test-plans/p2-performance-stability-baseline.md](./docs/test-plans/p2-performance-stability-baseline.md)
   - P1 SDK B-01 / B-02 Remediation Test Plan：[docs/test-plans/p1-sdk-b01-b02-remediation.md](./docs/test-plans/p1-sdk-b01-b02-remediation.md)
+  - Windows Hardening Round 1 WIN-01 Test Plan（原签发记录；第⑥步 6/6 独立 PASS 见上述 QA 与台账）：[docs/test-plans/win-hardening-round1-terminate-process.md](./docs/test-plans/win-hardening-round1-terminate-process.md)
 - **当前仓库状态**：Cargo Workspace（5 个 crate：`ipab-protocol`、`ipab-store`、`ipab-trust`、`ipab-session`、`ipab-kernel`）与三平台 CI（`.github/workflows/ci.yml`）已初始化并通过 `fmt`/`clippy`/`test`。
 
 ---
