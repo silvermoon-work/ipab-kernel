@@ -10,6 +10,24 @@
 - **Swarm 配套资料**（`scott-fleet`）：
   - 架构演进 Wiki：`ipab://scott-fleet/docs/ipab-1.0-kernel-architecture-wiki`
   - 多模型方案横评（Design Arena）：`ipab://scott-fleet/docs/ipab-1.0-kernel-design-arena`
+  - PMO 交接 Wiki：`ipab://scott-fleet/docs/ipab-kernel-pmo-handoff-wiki`
+- **仓内最新 PMO 接手台账、评审与 QA 记录**：
+  - Office PC PMO 接手规范与现状台账（2026-12-20）：[docs/handoffs/pmo-takeover-2026-12-20.md](./docs/handoffs/pmo-takeover-2026-12-20.md)
+  - P1 App SDK ABI 1.0 草案深度架构评审：[docs/handoffs/p1-sdk-abi-draft-arch-review.md](./docs/handoffs/p1-sdk-abi-draft-arch-review.md)
+  - P1 SDK B-01 / B-02 独立 QA（2026-12-20，Windows x64 PASS，具备 READY FOR JOINT REVIEW 技术条件）：[docs/handoffs/p1-sdk-b01-b02-qa-2026-12-20.md](./docs/handoffs/p1-sdk-b01-b02-qa-2026-12-20.md)
+  - P1 Sync M2 Group B 与 WIN-SYNC-01 独立 QA（2026-12-20，分套件串行 PASS，App 连续三轮 2/2；真实 GC BLOCKED / NOT RUN，默认高并发观测待归因）：[docs/handoffs/p1-sync-m2-group-b-qa-2026-12-20.md](./docs/handoffs/p1-sync-m2-group-b-qa-2026-12-20.md)
+  - Windows 11 x64 三仓独立基线 QA 实测报告（2026-12-20）：[docs/handoffs/windows-baseline-qa-2026-12-20.md](./docs/handoffs/windows-baseline-qa-2026-12-20.md)
+  - Windows 11 x64 E2E 排障裁决报告（2026-12-20）：[docs/handoffs/windows-e2e-root-cause-2026-12-20.md](./docs/handoffs/windows-e2e-root-cause-2026-12-20.md)
+  - P2 Baseline Collector 与 Windows 探针独立 QA（2026-12-20，指定范围 PASS，正式基线未运行）：[docs/handoffs/p2-baseline-and-win-probe-qa-2026-12-20.md](./docs/handoffs/p2-baseline-and-win-probe-qa-2026-12-20.md)
+  - P1 A 类与 Windows WIN-01 独立 QA（2026-12-20 授权，12-21 实测：8/8 门禁、suite8 7/7、WIN-01 6/6、TS unit 25/25 PASS；B 类与 WIN-02..05 未覆盖，Sync 组 A BLOCKED）：[docs/handoffs/p1-class-a-and-win01-qa-2026-12-20.md](./docs/handoffs/p1-class-a-and-win01-qa-2026-12-20.md)
+  - P2 Windows standard 首次采集失败归档（正式基线 BLOCKED；非已完成性能报告）：[docs/handoffs/p2-windows-standard-baseline-2026-12-20.md](./docs/handoffs/p2-windows-standard-baseline-2026-12-20.md)
+  - P0 Hardening 证据台账：[docs/handoffs/hardening-ledger.md](./docs/handoffs/hardening-ledger.md)
+  - Owner 签字决策记录：[docs/decisions-for-owner-review.md](./docs/decisions-for-owner-review.md)
+- **已签发 Test Plans（APPROVED FOR TDD）**：
+  - P1 跨仓真实消费者集成 Test Plan：[docs/test-plans/p1-consumer-integration.md](./docs/test-plans/p1-consumer-integration.md)
+  - P2 性能与长时稳定性基线测量方案：[docs/test-plans/p2-performance-stability-baseline.md](./docs/test-plans/p2-performance-stability-baseline.md)
+  - P1 SDK B-01 / B-02 Remediation Test Plan：[docs/test-plans/p1-sdk-b01-b02-remediation.md](./docs/test-plans/p1-sdk-b01-b02-remediation.md)
+  - Windows Hardening Round 1 WIN-01 Test Plan（原签发记录；第⑥步 6/6 独立 PASS 见上述 QA 与台账）：[docs/test-plans/win-hardening-round1-terminate-process.md](./docs/test-plans/win-hardening-round1-terminate-process.md)
 - **当前仓库状态**：Cargo Workspace（5 个 crate：`ipab-protocol`、`ipab-store`、`ipab-trust`、`ipab-session`、`ipab-kernel`）与三平台 CI（`.github/workflows/ci.yml`）已初始化并通过 `fmt`/`clippy`/`test`。
 
 ---

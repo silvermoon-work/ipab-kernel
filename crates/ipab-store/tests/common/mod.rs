@@ -220,7 +220,7 @@ impl Read for FragmentedReader {
 pub fn generated_dir_names(count: usize, decimal_width: usize, last_suffix: &str) -> Vec<String> {
     (0..count)
         .map(|i| {
-            let mut name = format!("{i:0width$}", width = decimal_width);
+            let mut name = format!("{i:0decimal_width$}");
             if i + 1 == count {
                 name.push_str(last_suffix);
             }

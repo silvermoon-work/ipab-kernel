@@ -165,11 +165,15 @@ fn l2_l3_l4_issuer_ordering_bounds_continuation_and_complete_groups() {
     assert_eq!(page1.records.len(), 32);
     assert_eq!(page1.next.as_ref(), Some(&expected_issuers[15]));
 
-    for i in 0..16 {
-        let rev = parse_decision_jws(&page1.records[2 * i]).unwrap();
-        let app = parse_decision_jws(&page1.records[2 * i + 1]).unwrap();
-        assert_eq!(rev.header.kid, expected_issuers[i]);
-        assert_eq!(app.header.kid, expected_issuers[i]);
+    for (pair, expected_issuer) in page1
+        .records
+        .chunks_exact(2)
+        .zip(expected_issuers.iter().take(16))
+    {
+        let rev = parse_decision_jws(&pair[0]).unwrap();
+        let app = parse_decision_jws(&pair[1]).unwrap();
+        assert_eq!(rev.header.kid, *expected_issuer);
+        assert_eq!(app.header.kid, *expected_issuer);
         assert!(
             matches!(rev.payload.action, DecisionAction::Revoke { counter } if counter.get() == 1)
         );

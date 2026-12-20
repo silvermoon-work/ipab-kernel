@@ -445,3 +445,116 @@ The deterministic short regression remains in existing Unix workspace-test CI.
 
 All four selected P0 rounds are closed on their stated evidence, not blanket
 release approval. Their documented platform, crash and stress boundaries remain.
+
+## Windows Round 1 (WIN-01) — TerminateProcess trust commit-boundary recovery
+
+### Identity, authorization and disposition
+
+- **CLOSED — NO PRODUCTION DEFECT.** Independent step ⑥ acceptance:
+  **6/6 PASS**, no failing counterexample and no production fix.
+- Authorization/report date: **2026-12-20**; actual independent execution:
+  **2026-12-21, UTC+08:00**. QA: Sol (`gpt-6.1-sol` designated role).
+  Astra issued **APPROVED FOR QA** for the existing harness (task authorization).
+- Pre-QA HEAD: `60aef973b6fb0810e8e0963a7286203959c51d6d`, branch
+  `agents/ipab-kernel-sync-pmo-setup`. The approved working-tree tests and CI
+  changes were independently run, then preserved without editing in acceptance
+  commit **`c17972d74947a00d1f9711e129194fb521b6f793`**.
+- Platform: **Windows 11 x64**, Microsoft Windows 11 Enterprise Insider Preview
+  **10.0.26320**; native Named Pipe, not WSL. Rust **1.88.0
+  (6b00bc388 2025-06-23)**, separate MSRV **1.85.0** check;
+  Node **v26.13.1**, npm **11.20.0**.
+- Harness: `crates/ipab-kernel/tests/hardening_win_01.rs`;
+  [signed Test Plan](../test-plans/win-hardening-round1-terminate-process.md).
+  The plan's NOT RUN wording records its historical step ① state; this entry
+  and the [independent QA handoff](p1-class-a-and-win01-qa-2026-12-20.md)
+  supply the subsequent execution result.
+
+### Selected invariant and observed paths
+
+As the native Windows counterpart of Unix **P0-1a**, legally submitted
+`trust.apply` revocation / `trust.install` roster contraction cannot be partially
+recovered or silently rolled back after a proven durable commit. Caller
+disconnect must not suppress publication in a surviving boot. A kill before
+transaction entry must retain the complete old state. Applicable frozen ABI:
+§§2.1–2.2, 6, 7 and 8.
+
+Each path establishes its own S0: revision **R=3** (roster install plus two
+approvals), epoch/generation **1/1**, exact signed credentials, complete paginated
+trust snapshots, a real successful launch, and a separate control workbench.
+AP targets a new revocation; IN removes a third member while retaining local
+device and issuer, advancing epoch/generation to **2/2**.
+
+| Case / signing seed (control seed) | Controlled fault | Independent result |
+| --- | --- | --- |
+| WIN-01-AP-01 / 1 (101) | F1: caller disconnect after durable commit, resume live publication, then TerminateProcess | **PASS:** one fenced `trust.changed`, revision 4, epoch/generation 1/1; S1-AP survives restart and new launch is denied. |
+| WIN-01-AP-02 / 2 (102) | F2: TerminateProcess after commit, before publish/response | **PASS:** no corresponding old-boot event before EOF; full S1-AP, revision 4 and launch denial survive. |
+| WIN-01-AP-03 / 3 (103) | F3: TerminateProcess before transaction entry | **PASS:** unchanged checkpoint/no mutation event; full S0, revision 3, original approval/barrier and successful launch survive. |
+| WIN-01-IN-01 / 4 (104) | F1: caller disconnect after contraction commit, resume publication, then TerminateProcess | **PASS:** one fenced `trust.changed`, revision 4, epoch/generation 2/2; full new roster/current-epoch empty decision namespace and launch denial survive. |
+| WIN-01-IN-02 / 5 (105) | F2: TerminateProcess after contraction commit, before publish/response | **PASS:** no corresponding old-boot event before EOF; full S1-IN, revision 4, epoch/generation 2/2 survive without old-decision resurrection. |
+| WIN-01-IN-03 / 6 (106) | F3: TerminateProcess before contraction transaction entry | **PASS:** full old signed roster, decisions/barriers, revision 3 and successful launch survive; no fictitious switch. |
+
+Boundaries are correlated child markers, not sleep-based guesses:
+AP call **3**, IN call **2**, `after_commit_before_publish` for F1/F2 and
+`before_commit` for F3. The owned child is terminated through its process handle;
+Win32 acceptance and actual OS exit with **0xDEAD0001** are checked separately.
+For F1, the live event occupies exactly C0 sequence +1 and the following
+checkpoint fences it with zero duplicates before the later kill.
+
+### BR-1 / BR-2 and common recovery evidence
+
+All six passing paths execute `verify_recovery_and_second_restart`:
+
+- **BR-1:** B1 differs from B0; a fresh stream observes **B1:0** before business
+  operations. Original C0 and paired **B0:0** receive pre-stream
+  **409 `events.invalidCursor`**; identical topic/session parameters with
+  **B1:0** open successfully and produce that checkpoint. A new cursorless
+  subscription after read-only reconciliation still observes **B1:0**,
+  proving queries did not invent `trust.changed`. Equal sequence-zero controls
+  exclude rejection solely because an old sequence was ahead.
+- **BR-2:** first restart retains the exact state directory and Named Pipe
+  endpoint without manual lock deletion, ACL changes, repair or stale-lock TTL.
+  Windows Restart Manager identifies the new host PID as the **sole
+  `kernel.lock` holder**. A raw sharing probe fails specifically with
+  **ERROR_SHARING_VIOLATION (32)**; independent `StateDirLock::acquire` yields
+  **AlreadyLocked**. Pipe-server PID, second-writer rejection and live control
+  requests are checked separately, not used as a substitute for lock proof.
+- Full paginated signed-state/epoch/revision/barrier/verdict reconciliation,
+  physical Trust/content/root isolation and unchanged control workbench are
+  asserted before real launch acceptance/denial. No automatic mutation resend.
+  B1 is hosted in the test runner PID, not a second external child executable;
+  the original faulted B0 is a real child process. A normal B2 restart repeats
+  persistent-state reconciliation; B1 shutdown releases the lock immediately.
+  Owned child/control instances are cleaned up by the harness.
+
+### Exact independent acceptance command and counts
+
+```powershell
+cargo test -p ipab-kernel --features fault-injection --test hardening_win_01 -- --nocapture
+```
+
+Runner result: **6 passed, 0 failed, 1 ignored, 0 measured, 0 filtered out**,
+**13.22 s**, exit **0**. The ignored `win_01_child_daemon_runner` is invoked by
+each acceptance path with exact helper selection; it is not a missing seventh
+acceptance case or the 10 GiB stress test.
+
+All eight ordered independent gates passed; exact commands/counts are in the
+[QA handoff](p1-class-a-and-win01-qa-2026-12-20.md). No `crates/*/src/` change,
+ABI change or release-version change was made.
+
+### Honest remaining boundaries
+
+- **Only WIN-01 is closed. WIN-02..05 remain NOT RUN / uncovered**:
+  native Windows trust/launch orderings, slow-subscriber backpressure,
+  multi-path CAS + active GC crash recovery, and Job/descendant-tree faults.
+  The corresponding Unix `cfg(unix)` suites are not Windows evidence.
+- TerminateProcess is not power loss. Transaction-internal faults, real disk
+  exhaustion, fsync dishonesty, SQLite corruption and controller/media/power
+  faults remain uncovered. F3 is before transaction entry, not mid-commit.
+- F1 is caller transport loss, not forced handler-future cancellation.
+  First-install/expansion/invalid-signature variants, every lock interleaving,
+  sustained load and repeated high-load kills are not claimed.
+- P1 suite8 closes only its selected Class A black-box contracts; malformed-frame
+  resume-watermark behavior uses **`SimulatedTrustSseResumeConsumer`**.
+  Real `ipab` Step 4 Host/Gateway **Class B integration remains uncovered**.
+- `ipab-sync` **M2-GC-A01–A09 remain BLOCKED / NOT RUN**, per Astra's feasibility
+  decision; the frozen ABI is not reopened. No 10 GiB or long stress run occurred.
