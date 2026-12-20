@@ -11,10 +11,16 @@
   - 架构演进 Wiki：`ipab://scott-fleet/docs/ipab-1.0-kernel-architecture-wiki`
   - 多模型方案横评（Design Arena）：`ipab://scott-fleet/docs/ipab-1.0-kernel-design-arena`
   - PMO 交接 Wiki：`ipab://scott-fleet/docs/ipab-kernel-pmo-handoff-wiki`
-- **仓内最新 PMO 接手台账与签字记录**：
+- **仓内最新 PMO 接手台账、评审与 QA 记录**：
   - Office PC PMO 接手规范与现状台账（2026-12-20）：[docs/handoffs/pmo-takeover-2026-12-20.md](./docs/handoffs/pmo-takeover-2026-12-20.md)
+  - P1 App SDK ABI 1.0 草案深度架构评审：[docs/handoffs/p1-sdk-abi-draft-arch-review.md](./docs/handoffs/p1-sdk-abi-draft-arch-review.md)
+  - Windows 11 x64 三仓独立基线 QA 实测报告（2026-12-20）：[docs/handoffs/windows-baseline-qa-2026-12-20.md](./docs/handoffs/windows-baseline-qa-2026-12-20.md)
   - P0 Hardening 证据台账：[docs/handoffs/hardening-ledger.md](./docs/handoffs/hardening-ledger.md)
   - Owner 签字决策记录：[docs/decisions-for-owner-review.md](./docs/decisions-for-owner-review.md)
+- **已签发 Test Plans（APPROVED FOR TDD）**：
+  - P1 跨仓真实消费者集成 Test Plan：[docs/test-plans/p1-consumer-integration.md](./docs/test-plans/p1-consumer-integration.md)
+  - P2 性能与长时稳定性基线测量方案：[docs/test-plans/p2-performance-stability-baseline.md](./docs/test-plans/p2-performance-stability-baseline.md)
+  - P1 SDK B-01 / B-02 Remediation Test Plan：[docs/test-plans/p1-sdk-b01-b02-remediation.md](./docs/test-plans/p1-sdk-b01-b02-remediation.md)
 - **当前仓库状态**：Cargo Workspace（5 个 crate：`ipab-protocol`、`ipab-store`、`ipab-trust`、`ipab-session`、`ipab-kernel`）与三平台 CI（`.github/workflows/ci.yml`）已初始化并通过 `fmt`/`clippy`/`test`。
 
 ---
