@@ -144,6 +144,20 @@ pub trait GcHooks: Send + Sync {
     /// Invoked immediately after the GC generation snapshot is taken and mark starts.
     fn on_mark_started(&self, _generation: u64) {}
 
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    fn on_initial_mark(&self, _generation: u64, _marked: &std::collections::HashSet<String>) {}
+
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    fn on_barrier_drained(
+        &self,
+        _generation: u64,
+        _roots: &[ipab_protocol::Cid],
+        _marked: &std::collections::HashSet<String>,
+    ) {
+    }
+
     /// Invoked before each bounded sweep batch (`batch_index` starts at 0).
     fn on_before_sweep_batch(&self, _generation: u64, _batch_index: usize) {}
 

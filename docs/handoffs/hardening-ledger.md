@@ -327,3 +327,121 @@ retained by the existing Unix `cargo test --workspace` CI.
 - **Next queued P0 item:** **P0-2** (content/receipt multi-path CAS, crash and
   concurrent-GC closure preservation). Dedicated 10 GiB stress remains separate
   and budget-dependent.
+
+## Round 4 (P0-2) — multi-path CAS, concurrent GC and crash recovery
+
+### Identity and scope
+
+- **Date:** 2026-12-20.
+- **Baseline:** commit `0c30033a5be5141721fd3665d2f9eb3f4e33e8d0`
+  (`0c30033`, accepted Round 3), on `main`.
+- **Acceptance:** independent QA inspected the complete harness and feature-gated
+  instrumentation, then reran all six local acceptance commands.
+- **Closure commit subject:** `test(hardening): close Round 4 (P0-2) multi-path CAS, concurrent GC, and crash recovery`.
+  The commit containing this entry identifies the accepted harness and evidence.
+- **Artifact:** `crates/ipab-kernel/tests/hardening_p0_2.rs`.
+- **Platform tested:** macOS 27.0.1 (26A434), arm64 /
+  `aarch64-apple-darwin`.
+- **Rust:** `rustc 1.100.1 (20ddd0171 2026-11-25)`; separate all-target
+  MSRV check with Rust 1.85.0. **Node:** v26.15.1.
+- **Interrupted-run consistency:** initial status contained the harness, kernel
+  hooks, store hooks and their feature manifests, plus a previous workspace log.
+  All source changes belong to the same test-instrumentation dependency set;
+  scratch logs are excluded from the closure commit.
+
+### Falsifiable invariant and deterministic controls
+
+A successful multi-path `content.commit` must publish one atomic HEAD and retain
+its entire DAG closure when publication overlaps active GC, including an expired
+staging root absent from the initial mark. A real process crash after publication
+and GC logical deletion must preserve that HEAD and readable content on restart.
+Plain CID text inside receipt bytes is not a DAG retention edge. Two competing
+multi-path CAS requests with the same expected HEAD must produce one winner and
+one `409 content.headConflict`, with no partial loser bindings.
+
+Applicable clauses in [ABI 1.0](../../spec/kernel-abi-1.0.md): §2 (committed effects
+and retention boundaries), §3 (`content.commit`, file/CAR/probe semantics) and
+§8 (`content.headConflict` and `content.notFound`).
+
+Each scenario uses an isolated state directory and actual HTTP over Unix-domain
+sockets. Scenario 1 uses a manual clock, staging TTL **60 s**, old-HEAD grace
+**30 s**, and sweep batch size **1**. Advancing **120 s** expires staging without
+sleeps. Hooks expose the initial mark and drained write-barrier roots, pause before
+the first sweep, and pause after a named victim's logical deletion but before
+physical unlink. Scenario 3 uses a two-party rendezvous immediately before the
+actual commit-lock acquisition; both HTTP requests reach this boundary before
+either proceeds. Scenarios 1 and 3 spawn a real daemon child, assert termination
+by **SIGKILL**, and reopen the identical state directory with a fresh boot ID.
+
+### Independently observed results
+
+| Scenario | Controlled boundary | Observed result |
+| --- | --- | --- |
+| 1 — multi-path CAS + concurrent GC + crash | Publish `/work/b.bin`, updated `/receipt.json` and `/closures/keep` while GC is paused after initial mark; drain barrier, logically delete one victim, then SIGKILL. | **PASS:** expired multi-chunk keep closure is absent from initial mark; drained roots contain keep and the new HEAD, end with the publication pair new/old HEAD, and mark every keep block. Restart preserves committed HEAD and exact bytes for all four paths; complete CAR exports/imports into a fresh store. Exactly one of three victims is initially Missing; resumed GC reclaims the rest while HEAD and bound content remain Complete. |
+| 2 — receipt CID-text non-retention | Bind receipt containing an unlinked CID as JSON text; expire staging and run GC. | **PASS:** unlinked block becomes Missing and direct download returns `404 content.notFound`; live multi-chunk content and receipt remain byte-exact and export as a complete CAR. Restart preserves both retention and non-retention observations. |
+| 3 — competing CAS + crash control | Rendezvous two multi-path requests using the same expected HEAD, then SIGKILL after responses. | **PASS:** exactly one `200` winner and one `409 content.headConflict` loser; conflict detail identifies winner HEAD. Restart preserves winner HEAD, all four winner paths and complete CAR closure; loser's exclusive path returns `404 content.notFound`. |
+
+**Exact reproduction command:**
+
+```sh
+cargo test -p ipab-kernel --test hardening_p0_2 -- --nocapture
+```
+
+Observed: **3 passed, 0 failed, 1 ignored**, in **2.78 s**:
+**3/3 PASS**. The ignored entry is the child-daemon runner, explicitly executed
+with `--ignored --exact` by Scenarios 1 and 3, not an untested acceptance path.
+No failing counterexample was observed.
+
+### Independent acceptance gates
+
+All commands below independently exited **0** on the platform above:
+
+| Exact command | Observed result |
+| --- | --- |
+| `cargo test -p ipab-kernel --test hardening_p0_2 -- --nocapture` | 3 passed, 0 failed, 1 child helper ignored; **3/3 PASS**. |
+| `cargo fmt --all -- --check` | PASS. |
+| `cargo check --workspace` | PASS with default production features; no `fault-injection` flag. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS, no warnings. |
+| `cargo build -p ipab-kernel && cargo test --workspace` | Build PASS; **357 passed, 0 failed, 3 ignored**, including all seven native conformance suites (4/4/3/2/7/3/2). Ignored entries: opt-in 10 GiB stress and Round 1/Round 4 spawned child helpers. |
+| `cargo +1.85.0 check --workspace --all-targets` | PASS. |
+
+`git diff --check` also passed. The full workspace run independently repeated
+Round 4: **3 passed, 0 failed, 1 child helper ignored**, in **2.80 s**.
+The closure push triggers the existing CI's MSRV job plus Linux, macOS and
+Windows jobs; remote results are verified separately against this closure commit.
+
+### Classification and disposition
+
+**CLOSED — NO PRODUCTION DEFECT.** No production fix or default-feature
+production behavior change was necessary. Kernel clock/config/store access and
+store initial-mark, barrier-drain and pre-commit-lock hooks are non-default
+`fault-injection` instrumentation only. The kernel feature forwards to the store
+feature; both manifests and store hook files are part of the required harness
+dependency set. No ABI, dependency-version or release-version change was required.
+The deterministic short regression remains in existing Unix workspace-test CI.
+
+### Uncovered boundaries
+
+- Local acceptance evidence is native macOS arm64. This test is **Unix-gated**
+  (`#![cfg(unix)]`); native Windows **`TerminateProcess` + GC composition** remains
+  uncovered. A green Windows build or zero-test harness execution does not close
+  that boundary; Linux runtime acceptance depends on the closure CI run.
+- These cases force selected mark/barrier/sweep and competing-CAS boundaries,
+  not every scheduler interleaving, every GC phase or failure during SQLite commit,
+  fsync, disk exhaustion, corruption, power loss or storage-controller loss.
+- The receipt is ordinary file content, not an upper-layer semantic retention
+  manifest; plain CID text intentionally does not keep unlinked artifacts alive.
+- The **opt-in 10 GiB stress test** remains ignored in daily CI and was not run.
+  Long-duration stress and native Windows crash/GC coverage remain separate work.
+
+## P0 Summary — selected hardening rounds
+
+| Round | Selected invariant | Disposition |
+| --- | --- | --- |
+| 1 (P0-1a) | `trust.changed` commit-boundary interruption | **CLOSED — NO PRODUCTION DEFECT** |
+| 2 (P0-1b) | Deterministic trust/launch orderings | **CLOSED — NO PRODUCTION DEFECT** |
+| 3 (P0-1c) | `trust.changed` slow-subscriber eviction | **CLOSED — NO PRODUCTION DEFECT** |
+| 4 (P0-2) | Multi-path CAS, concurrent GC and crash recovery | **CLOSED — NO PRODUCTION DEFECT** |
+
+All four selected P0 rounds are closed on their stated evidence, not blanket
+release approval. Their documented platform, crash and stress boundaries remain.

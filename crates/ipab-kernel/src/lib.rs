@@ -39,6 +39,18 @@ pub use crate::wiring::{
     TrustLaunchFaultHook, TrustLaunchFaultPoint,
 };
 
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct StoreClockHook(pub Arc<dyn ipab_store::gc::Clock>);
+
+#[cfg(feature = "fault-injection")]
+impl std::fmt::Debug for StoreClockHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StoreClockHook(..)")
+    }
+}
+
 /// Daemon startup, IPC, and lifecycle errors.
 #[derive(Debug, Error)]
 pub enum KernelError {
@@ -112,6 +124,18 @@ pub struct KernelConfig {
     #[cfg(feature = "fault-injection")]
     #[doc(hidden)]
     pub trust_launch_fault_hook: Option<TrustLaunchFaultHook>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub store_clock: Option<StoreClockHook>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub store_staging_ttl: Option<Duration>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub store_old_head_grace: Option<Duration>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub store_sweep_batch_size: Option<usize>,
 }
 
 impl KernelConfig {
@@ -146,6 +170,14 @@ impl KernelConfig {
             trust_install_fault_hook: None,
             #[cfg(feature = "fault-injection")]
             trust_launch_fault_hook: None,
+            #[cfg(feature = "fault-injection")]
+            store_clock: None,
+            #[cfg(feature = "fault-injection")]
+            store_staging_ttl: None,
+            #[cfg(feature = "fault-injection")]
+            store_old_head_grace: None,
+            #[cfg(feature = "fault-injection")]
+            store_sweep_batch_size: None,
         }
     }
 }
@@ -255,9 +287,26 @@ impl KernelDaemon {
         store_cfg.block_budget = Some(BlockBudget::new(config.block_budget_bytes));
         store_cfg.max_storage_bytes = config.max_storage_bytes;
         store_cfg.event_publisher = Some(event_sink.clone());
+        #[cfg(feature = "fault-injection")]
+        {
+            if let Some(clock) = &config.store_clock {
+                store_cfg.clock = Some(Arc::clone(&clock.0));
+            }
+            if let Some(ttl) = config.store_staging_ttl {
+                store_cfg.staging_ttl = ttl;
+            }
+            if let Some(grace) = config.store_old_head_grace {
+                store_cfg.old_head_grace = grace;
+            }
+            if let Some(batch) = config.store_sweep_batch_size {
+                store_cfg.sweep_batch_size = batch;
+            }
+        }
         let store = Arc::new(
             ContentStore::open(store_cfg).map_err(|e| KernelError::Storage(e.to_string()))?,
         );
+        #[cfg(feature = "fault-injection")]
+        let store_handle = Arc::clone(&store);
 
         let trust_result = open_isolated_trust_store(&canonical_state_dir, &config);
         let trust = TrustGate::new(trust_result, device_id.clone(), Arc::clone(&events));
@@ -366,6 +415,8 @@ impl KernelDaemon {
             device_id,
             shutdown_tx,
             accept_task,
+            #[cfg(feature = "fault-injection")]
+            store: store_handle,
         })
     }
 }
@@ -378,6 +429,8 @@ pub struct RunningKernel {
     device_id: Id,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
+    #[cfg(feature = "fault-injection")]
+    store: Arc<ContentStore>,
 }
 
 impl RunningKernel {
@@ -399,6 +452,12 @@ impl RunningKernel {
     /// Persistent local device UUIDv4 reported by `kernel.inspect`.
     pub fn device_id(&self) -> &Id {
         &self.device_id
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn content_store(&self) -> Arc<ContentStore> {
+        Arc::clone(&self.store)
     }
 
     /// Gracefully stop accepting new requests, reap all supervised session trees,

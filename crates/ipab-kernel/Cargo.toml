@@ -7,7 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [features]
-fault-injection = []
+fault-injection = ["ipab-store/fault-injection"]
 
 [dependencies]
 base64.workspace = true

@@ -139,6 +139,8 @@ struct StoreInner {
     events: Arc<dyn EventPublisher>,
     db: Mutex<Connection>,
     commit_lock: Mutex<()>,
+    #[cfg(feature = "fault-injection")]
+    before_commit_lock: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     gc_lock: Mutex<()>,
     gc_generation: AtomicU64,
     next_storage_version: AtomicU64,
@@ -1279,6 +1281,8 @@ impl ContentStore {
             events,
             db: Mutex::new(conn),
             commit_lock: Mutex::new(()),
+            #[cfg(feature = "fault-injection")]
+            before_commit_lock: std::sync::OnceLock::new(),
             gc_lock: Mutex::new(()),
             gc_generation: AtomicU64::new(gc_gen),
             next_storage_version: AtomicU64::new(next_ver),
@@ -1449,6 +1453,11 @@ impl ContentStore {
     /// `content.commit` (§4.2, §4.4).
     pub fn commit(&self, req: &ContentCommitRequest) -> Result<CommitOutcome, StoreError> {
         req.validate().map_err(StoreError::from)?;
+
+        #[cfg(feature = "fault-injection")]
+        if let Some(hook) = self.inner.before_commit_lock.get() {
+            hook();
+        }
 
         let _commit_guard = self
             .inner
@@ -2060,6 +2069,8 @@ impl ContentStore {
             let conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
             StoreInner::mark_closure(&conn, &closure_roots, &mut marked)?;
         }
+        #[cfg(feature = "fault-injection")]
+        hooks.on_initial_mark(gen, &marked);
 
         let batch_size = self.inner.config.sweep_batch_size.max(1);
         let mut batch_index = 0usize;
@@ -2086,6 +2097,11 @@ impl ContentStore {
                 }
                 let conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
                 StoreInner::mark_closure(&conn, &drained, &mut marked)?;
+                #[cfg(feature = "fault-injection")]
+                {
+                    drop(conn);
+                    hooks.on_barrier_drained(gen, &drained, &marked);
+                }
             }
 
             // Under DB lock, recheck barrier queue; if new protections arrived, loop & drain again.
@@ -2273,6 +2289,12 @@ impl ContentStore {
     /// Read raw verified block bytes for `cid`, if present.
     pub fn block_bytes(&self, cid: &Cid) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.read_verified_block(cid)
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn set_before_commit_lock_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        assert!(self.inner.before_commit_lock.set(Box::new(hook)).is_ok());
     }
 
     /// Configure a deterministic fault/crash injection point for recovery tests.
