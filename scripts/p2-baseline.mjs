@@ -26,7 +26,11 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
 import { resolveKernelBinaryPath, spawnKernel } from "../packages/kernel/dist/index.js";
-import { KernelClient } from "../packages/kernel-client/dist/index.js";
+import {
+  KernelApiError,
+  KernelClient,
+  KernelProtocolError,
+} from "../packages/kernel-client/dist/index.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -395,26 +399,80 @@ function isPidAlive(pid) {
   }
 }
 
-async function waitForDaemonReady(client, child, stderrRef, timeoutMs = 10_000) {
+/** Classify errors accurately using KernelApiError.code / httpStatus (never nonexistent err.status). */
+function classifyClientError(err, runSignal) {
+  if (runSignal?.aborted || err?.name === "AbortError") {
+    return { category: "cancelled", code: "aborted", httpStatus: null };
+  }
+  if (err instanceof KernelApiError) {
+    if (err.code === "kernel.busy" || err.code === "trust.unavailable") {
+      return { category: "rejected", code: err.code, httpStatus: err.httpStatus };
+    }
+    if (err.code === "protocol.timeout" || err.code === "session.timeout") {
+      return { category: "timedOut", code: err.code, httpStatus: err.httpStatus };
+    }
+    return { category: "otherFailed", code: err.code, httpStatus: err.httpStatus };
+  }
+  if (err instanceof KernelProtocolError) {
+    return {
+      category: "otherFailed",
+      code: "protocolError",
+      httpStatus: err.httpStatus ?? null,
+    };
+  }
+  if (err?.name === "TimeoutError" || err?.code === "ETIMEDOUT") {
+    return { category: "timedOut", code: err?.code ?? "TimeoutError", httpStatus: null };
+  }
+  return {
+    category: "otherFailed",
+    code: err?.code ?? err?.name ?? "UnknownError",
+    httpStatus: null,
+  };
+}
+
+function recordErrorBucket(buckets, classified) {
+  if (classified.category === "rejected") buckets.rejected += 1;
+  else if (classified.category === "timedOut") buckets.timedOut += 1;
+  else if (classified.category === "cancelled") buckets.cancelled += 1;
+  else buckets.otherFailed += 1;
+
+  const key = classified.httpStatus
+    ? `${classified.code}(${classified.httpStatus})`
+    : String(classified.code);
+  buckets.byCode[key] = (buckets.byCode[key] ?? 0) + 1;
+}
+
+async function waitForDaemonReady(client, child, stderrRef, runCtx, timeoutMs = 20_000) {
   const start = process.hrtime.bigint();
   const deadline = Date.now() + timeoutMs;
   let lastError = null;
   let probes = 0;
 
   while (Date.now() < deadline) {
+    runCtx.checkAborted();
     if (child.exitCode !== null || child.signalCode !== null) {
       throw new Error(
         `ipab-kernel exited early (${child.exitCode ?? child.signalCode}): ${stderrRef.text}`
       );
     }
+    const remainingMs = Math.max(1, deadline - Date.now());
+    const perProbeMs = Math.min(2000, remainingMs);
+    const probeSignal = AbortSignal.any([runCtx.signal, AbortSignal.timeout(perProbeMs)]);
     probes += 1;
     try {
-      await client.kernel.ping();
+      await client.kernel.ping({ signal: probeSignal });
+      runCtx.markProgress();
       const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
       return { elapsedMs: Number(elapsedMs.toFixed(3)), probes };
     } catch (err) {
+      if (runCtx.signal.aborted) {
+        throw new Error(`Aborted while waiting for daemon readiness: ${runCtx.abortState.reason}`);
+      }
       lastError = err;
-      await new Promise((r) => setTimeout(r, 25));
+      const sleepMs = Math.min(25, Math.max(0, deadline - Date.now()));
+      if (sleepMs > 0) {
+        await new Promise((r) => setTimeout(r, sleepMs));
+      }
     }
   }
   throw new Error(
@@ -456,35 +514,37 @@ function generateOwnerRootJwk() {
   return { kty: "OKP", crv: "Ed25519", x: raw.x };
 }
 
-async function runControlRound(client, totalRequests, concurrency, inspectRatio) {
+async function runControlRound(client, totalRequests, concurrency, inspectRatio, runCtx) {
   let nextIdx = 0;
+  let attempted = 0;
   const latenciesMs = [];
   let succeeded = 0;
   let failed = 0;
-  let rejected = 0;
+  const errorBuckets = { rejected: 0, timedOut: 0, cancelled: 0, otherFailed: 0, byCode: {} };
   const roundStart = process.hrtime.bigint();
 
   async function worker() {
     while (true) {
+      if (runCtx.signal.aborted) return;
       const idx = nextIdx;
       nextIdx += 1;
       if (idx >= totalRequests) return;
+      attempted += 1;
       const isInspect = (idx % 100) < Math.round(inspectRatio * 100);
       const t0 = process.hrtime.bigint();
       try {
         if (isInspect) {
-          await client.kernel.inspect();
+          await client.kernel.inspect({ signal: runCtx.signal });
         } else {
-          await client.kernel.ping();
+          await client.kernel.ping({ signal: runCtx.signal });
         }
         const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
         latenciesMs.push(elapsedMs);
         succeeded += 1;
+        runCtx.markProgress();
       } catch (err) {
         failed += 1;
-        if (err?.status === 429 || err?.status === 503) {
-          rejected += 1;
-        }
+        recordErrorBucket(errorBuckets, classifyClientError(err, runCtx.signal));
       }
     }
   }
@@ -493,10 +553,15 @@ async function runControlRound(client, totalRequests, concurrency, inspectRatio)
   const roundSec = Number(process.hrtime.bigint() - roundStart) / 1e9;
 
   return {
-    attempted: totalRequests,
+    planned: totalRequests,
+    attempted,
     succeeded,
     failed,
-    rejected,
+    rejected: errorBuckets.rejected,
+    timedOut: errorBuckets.timedOut,
+    cancelled: errorBuckets.cancelled,
+    otherFailed: errorBuckets.otherFailed,
+    errorByCode: errorBuckets.byCode,
     durationSec: Number(roundSec.toFixed(4)),
     opsPerSec: roundSec > 0 ? Number((succeeded / roundSec).toFixed(2)) : 0,
     latenciesMs,
@@ -504,53 +569,110 @@ async function runControlRound(client, totalRequests, concurrency, inspectRatio)
   };
 }
 
-async function runDataRound(client, sizeBytes, concurrency, mode, baseSeed) {
+async function runDataRound(client, opts, runCtx) {
+  const { sizeBytes, concurrency, mode, seeds, expectedDuplicateCid = null } = opts;
   const uploadLatenciesMs = [];
   const downloadLatenciesMs = [];
   let logicalUploadedBytes = 0;
   let wireUploadedBytes = 0;
   let logicalDownloadedBytes = 0;
   let integrityFailures = 0;
+  const integrityEvidence = [];
+  let cidMatches = 0;
+  const observedCids = [];
+  let attempted = 0;
   let succeeded = 0;
   let failed = 0;
+  const errorBuckets = { rejected: 0, timedOut: 0, cancelled: 0, otherFailed: 0, byCode: {} };
 
-  // For duplicate mode, all streams share identical seed so content CID is identical.
   const roundStart = process.hrtime.bigint();
 
   async function worker(workerIdx) {
-    const seed =
-      mode === "duplicate"
-        ? (baseSeed >>> 0)
-        : ((baseSeed + (workerIdx + 1) * 0x10001) >>> 0);
-
+    if (runCtx.signal.aborted) return;
+    attempted += 1;
+    const seed = seeds[workerIdx];
     const gen = createSeededStream(sizeBytes, seed);
     const tUp = process.hrtime.bigint();
     let receipt;
     try {
-      receipt = await client.uploadFile(gen.stream);
-      uploadLatenciesMs.push(Number(process.hrtime.bigint() - tUp) / 1e6);
+      receipt = await client.uploadFile(gen.stream, { signal: runCtx.signal });
+      const uploadMs = Number(process.hrtime.bigint() - tUp) / 1e6;
+      uploadLatenciesMs.push(uploadMs);
       logicalUploadedBytes += sizeBytes;
       wireUploadedBytes += sizeBytes;
-    } catch {
+      observedCids.push(receipt.cid);
+      runCtx.markProgress();
+    } catch (err) {
       failed += 1;
+      recordErrorBucket(errorBuckets, classifyClientError(err, runCtx.signal));
       return;
     }
+
     const expectedSha = gen.getSha256();
+    if (mode === "duplicate" && expectedDuplicateCid !== null) {
+      if (receipt.cid === expectedDuplicateCid) {
+        cidMatches += 1;
+      } else {
+        integrityFailures += 1;
+        failed += 1;
+        const ev = {
+          kind: "duplicate_cid_mismatch",
+          mode,
+          sizeBytes,
+          workerIdx,
+          expectedCid: expectedDuplicateCid,
+          actualCid: receipt.cid,
+        };
+        integrityEvidence.push(ev);
+        runCtx.triggerAbort(
+          "DATA_INTEGRITY_MISMATCH",
+          `Duplicate CID mismatch: expected ${expectedDuplicateCid}, got ${receipt.cid}`
+        );
+        return;
+      }
+    }
+
+    if (runCtx.signal.aborted) return;
 
     const tDown = process.hrtime.bigint();
     try {
-      const dl = await client.downloadFile({ target: { root: receipt.cid, path: "/" } });
+      const dl = await client.downloadFile({
+        target: { root: receipt.cid, path: "/" },
+        signal: runCtx.signal,
+      });
       const { bytes, sha256 } = await consumeAndHashStream(dl.stream);
-      downloadLatenciesMs.push(Number(process.hrtime.bigint() - tDown) / 1e6);
-      logicalDownloadedBytes += bytes;
+      const downloadMs = Number(process.hrtime.bigint() - tDown) / 1e6;
+
+      // Issue 3: verify length & SHA-256 BEFORE counting as successful latency/bytes.
       if (bytes !== sizeBytes || sha256 !== expectedSha) {
         integrityFailures += 1;
         failed += 1;
-      } else {
-        succeeded += 1;
+        const ev = {
+          kind: "download_hash_or_length_mismatch",
+          mode,
+          sizeBytes,
+          workerIdx,
+          cid: receipt.cid,
+          expectedBytes: sizeBytes,
+          actualBytes: bytes,
+          expectedSha256: expectedSha,
+          actualSha256: sha256,
+        };
+        integrityEvidence.push(ev);
+        runCtx.triggerAbort(
+          "DATA_INTEGRITY_MISMATCH",
+          `Download integrity failure for ${receipt.cid}: bytes=${bytes}/${sizeBytes}, shaMatch=${sha256 === expectedSha}`
+        );
+        return;
       }
-    } catch {
+
+      downloadLatenciesMs.push(downloadMs);
+      logicalDownloadedBytes += bytes;
+      succeeded += 1;
+      runCtx.markProgress();
+    } catch (err) {
       failed += 1;
+      recordErrorBucket(errorBuckets, classifyClientError(err, runCtx.signal));
     }
   }
 
@@ -562,10 +684,19 @@ async function runDataRound(client, sizeBytes, concurrency, mode, baseSeed) {
     mode,
     sizeBytes,
     concurrency,
-    attempted: concurrency,
+    planned: concurrency,
+    attempted,
     succeeded,
     failed,
+    rejected: errorBuckets.rejected,
+    timedOut: errorBuckets.timedOut,
+    cancelled: errorBuckets.cancelled,
+    otherFailed: errorBuckets.otherFailed,
+    errorByCode: errorBuckets.byCode,
     integrityFailures,
+    integrityEvidence,
+    observedCids,
+    cidMatches,
     durationSec: Number(roundSec.toFixed(4)),
     logicalBytesPerSec: roundSec > 0 ? Number((totalLogicalBytes / roundSec).toFixed(2)) : 0,
     wireUploadBytesPerSec: roundSec > 0 ? Number((wireUploadedBytes / roundSec).toFixed(2)) : 0,
@@ -576,8 +707,9 @@ async function runDataRound(client, sizeBytes, concurrency, mode, baseSeed) {
   };
 }
 
-async function runSsePropagationCheck(client, commitsCount) {
-  const abort = new AbortController();
+async function runSsePropagationCheck(client, commitsCount, runCtx) {
+  const localAbort = new AbortController();
+  const combinedSignal = AbortSignal.any([runCtx.signal, localAbort.signal]);
   const commitTimestamps = new Map();
   const receivedTimestamps = new Map();
   let receivedHeadChanged = 0;
@@ -585,7 +717,7 @@ async function runSsePropagationCheck(client, commitsCount) {
   const stream = client.subscribeEvents({
     topics: ["content.headChanged"],
     sessions: ["*"],
-    signal: abort.signal,
+    signal: combinedSignal,
   });
 
   let readerError = null;
@@ -599,14 +731,15 @@ async function runSsePropagationCheck(client, commitsCount) {
             receivedTimestamps.set(headCid, tRecv);
           }
           receivedHeadChanged += 1;
+          runCtx.markProgress();
           if (receivedHeadChanged >= commitsCount) {
-            abort.abort();
+            localAbort.abort();
             break;
           }
         }
       }
     } catch (err) {
-      if (!abort.signal.aborted) {
+      if (!combinedSignal.aborted) {
         readerError = err;
       }
     }
@@ -615,34 +748,39 @@ async function runSsePropagationCheck(client, commitsCount) {
   // Small settle delay to ensure SSE subscription is registered before first commit.
   await new Promise((r) => setTimeout(r, 150));
 
-  let info = await client.kernel.inspect();
+  let info = await client.kernel.inspect({ signal: runCtx.signal });
   let currentHead = info.headCid;
   let committed = 0;
   for (let i = 0; i < commitsCount; i += 1) {
+    if (runCtx.signal.aborted) break;
     const payload = Buffer.from(`p2-sse-event-${i}-${Date.now()}`, "utf8");
-    const rec = await client.uploadFile(payload);
+    const rec = await client.uploadFile(payload, { signal: runCtx.signal });
     const tCommit = process.hrtime.bigint();
-    const res = await client.content.commit({
-      expectedHead: currentHead,
-      changes: [
-        {
-          kind: "bind",
-          path: `/p2-sse/item-${i}.txt`,
-          cid: rec.cid,
-          expect: { kind: "absent" },
-        },
-      ],
-    });
+    const res = await client.content.commit(
+      {
+        expectedHead: currentHead,
+        changes: [
+          {
+            kind: "bind",
+            path: `/p2-sse/item-${i}.txt`,
+            cid: rec.cid,
+            expect: { kind: "absent" },
+          },
+        ],
+      },
+      { signal: runCtx.signal }
+    );
     commitTimestamps.set(res.headCid, tCommit);
     currentHead = res.headCid;
     committed += 1;
+    runCtx.markProgress();
   }
 
-  const deadlineTimer = setTimeout(() => abort.abort(), 10_000);
+  const deadlineTimer = setTimeout(() => localAbort.abort(), 10_000);
   deadlineTimer.unref();
   await readerPromise;
   clearTimeout(deadlineTimer);
-  if (readerError) {
+  if (readerError && !runCtx.signal.aborted) {
     throw readerError;
   }
 
@@ -655,9 +793,10 @@ async function runSsePropagationCheck(client, commitsCount) {
   }
 
   return {
+    planned: commitsCount,
     committed,
     receivedHeadChanged,
-    allDelivered: receivedHeadChanged >= committed,
+    allDelivered: committed === commitsCount && receivedHeadChanged >= committed,
     propagationLatency: summarizeLatenciesMs(propagationLatenciesMs),
   };
 }
@@ -681,37 +820,141 @@ async function main() {
   const trustRootPath = path.join(runDir, "root-jwk.json");
 
   let daemon = null;
+  let stoppingDaemon = false;
   let samplerTimer = null;
+  let watchdogTimer = null;
   const stderrRef = { text: "" };
   const resourceSamples = [];
+  const integrityEvidenceAll = [];
   let peakDiskBytes = 0;
   let startDiskBytes = 0;
   let endDiskBytes = 0;
 
-  const cleanupSync = () => {
-    if (samplerTimer) {
-      clearInterval(samplerTimer);
-      samplerTimer = null;
-    }
-    if (daemon?.pid && daemon.exitCode === null && daemon.signalCode === null) {
-      try {
-        daemon.kill();
-      } catch {
-        // ignore
+  const wallStart = process.hrtime.bigint();
+  let lastProgressNs = wallStart;
+  let currentPhase = "init";
+  const runController = new AbortController();
+  const abortState = {
+    aborted: false,
+    code: null,
+    reason: null,
+    phase: null,
+    atSec: null,
+    signalName: null,
+  };
+
+  const triggerAbort = (code, reason, signalName = null) => {
+    if (abortState.aborted) return;
+    abortState.aborted = true;
+    abortState.code = code;
+    abortState.reason = reason;
+    abortState.phase = currentPhase;
+    abortState.atSec = Number((Number(process.hrtime.bigint() - wallStart) / 1e9).toFixed(3));
+    abortState.signalName = signalName;
+    console.error(`[p2-baseline] ABORT (${code}) during ${currentPhase}: ${reason}`);
+    runController.abort(new Error(reason));
+  };
+
+  const runCtx = {
+    signal: runController.signal,
+    abortState,
+    markProgress: () => {
+      lastProgressNs = process.hrtime.bigint();
+    },
+    triggerAbort,
+    checkAborted: () => {
+      if (abortState.aborted) {
+        throw new Error(`Run aborted (${abortState.code}): ${abortState.reason}`);
       }
+    },
+  };
+
+  const enforceRuntimeBudgets = (diskBytes, combinedMemBytes) => {
+    const now = process.hrtime.bigint();
+    const wallSec = Number(now - wallStart) / 1e9;
+    const idleSec = Number(now - lastProgressNs) / 1e9;
+    const b = profile.safetyBudget;
+
+    if (wallSec >= b.maxWallClockSec) {
+      triggerAbort(
+        "BUDGET_WALL_CLOCK",
+        `Wall-clock elapsed ${wallSec.toFixed(1)}s reached safety stop-line ${b.maxWallClockSec}s`
+      );
+      return;
+    }
+    if (idleSec >= b.noProgressTimeoutSec) {
+      triggerAbort(
+        "WATCHDOG_NO_PROGRESS",
+        `No progress observed for ${idleSec.toFixed(1)}s (stop-line ${b.noProgressTimeoutSec}s)`
+      );
+      return;
+    }
+    if (typeof diskBytes === "number" && diskBytes > b.maxDiskBytes) {
+      triggerAbort(
+        "BUDGET_DISK",
+        `stateDir size ${diskBytes} bytes exceeded safety stop-line ${b.maxDiskBytes} bytes`
+      );
+      return;
+    }
+    if (typeof combinedMemBytes === "number" && combinedMemBytes > b.maxCombinedMemoryBytes) {
+      triggerAbort(
+        "BUDGET_MEMORY",
+        `Combined client+daemon memory ${combinedMemBytes} bytes exceeded safety stop-line ${b.maxCombinedMemoryBytes} bytes`
+      );
     }
   };
-  process.once("SIGINT", () => {
-    cleanupSync();
-    process.exit(130);
-  });
-  process.once("SIGTERM", () => {
-    cleanupSync();
-    process.exit(143);
-  });
 
-  const wallStart = process.hrtime.bigint();
+  // Issue 2: Signals converge into unified async abort + cleanup (never direct process.exit).
+  const onSigInt = () => triggerAbort("SIGNAL", "Received SIGINT", "SIGINT");
+  const onSigTerm = () => triggerAbort("SIGNAL", "Received SIGTERM", "SIGTERM");
+  process.on("SIGINT", onSigInt);
+  process.on("SIGTERM", onSigTerm);
+
   let exitStopResult = null;
+  let cleanupPromise = null;
+  const ensureCleanup = () => {
+    if (!cleanupPromise) {
+      cleanupPromise = (async () => {
+        process.off("SIGINT", onSigInt);
+        process.off("SIGTERM", onSigTerm);
+        if (samplerTimer) {
+          clearInterval(samplerTimer);
+          samplerTimer = null;
+        }
+        if (watchdogTimer) {
+          clearInterval(watchdogTimer);
+          watchdogTimer = null;
+        }
+        stoppingDaemon = true;
+        exitStopResult = await stopDaemon(daemon);
+        if (fs.existsSync(stateDir)) {
+          endDiskBytes = measureDirBytes(stateDir);
+          if (endDiskBytes > peakDiskBytes) peakDiskBytes = endDiskBytes;
+        }
+        if (fs.existsSync(trustRootPath)) {
+          try {
+            fs.chmodSync(trustRootPath, 0o600);
+          } catch {
+            // ignore
+          }
+        }
+        if (fs.existsSync(runDir)) {
+          fs.rmSync(runDir, { recursive: true, force: true });
+        }
+        if (!args.workDir && fs.existsSync(workBase)) {
+          try {
+            if (fs.readdirSync(workBase).length === 0) {
+              fs.rmdirSync(workBase);
+            }
+          } catch {
+            // ignore
+          }
+        }
+      })();
+    }
+    return cleanupPromise;
+  };
+
   let kernelInfo = null;
   let readyMetrics = null;
   const controlResults = [];
@@ -740,15 +983,32 @@ async function main() {
         env: { ...process.env, RUST_LOG: "warn" },
       }
     );
+    daemon.on("error", (err) => {
+      triggerAbort("DAEMON_PROCESS_ERROR", `Daemon process error: ${err.message}`);
+    });
+    daemon.on("exit", (code, sig) => {
+      if (!stoppingDaemon) {
+        triggerAbort(
+          "DAEMON_UNEXPECTED_EXIT",
+          `Daemon exited unexpectedly (code=${code}, signal=${sig})`
+        );
+      }
+    });
     daemon.stderr?.on("data", (chunk) => {
       stderrRef.text += chunk.toString("utf8");
     });
 
+    watchdogTimer = setInterval(() => enforceRuntimeBudgets(null, null), 1000);
+    watchdogTimer.unref();
+
     const client = new KernelClient({ stateDir });
     console.error(`[p2-baseline] waiting for daemon readiness (pid=${daemon.pid})...`);
-    readyMetrics = await waitForDaemonReady(client, daemon, stderrRef, 20_000);
-    console.error(`[p2-baseline] daemon ready in ${readyMetrics.elapsedMs}ms (${readyMetrics.probes} probes)`);
-    kernelInfo = await client.kernel.inspect();
+    readyMetrics = await waitForDaemonReady(client, daemon, stderrRef, runCtx, 20_000);
+    console.error(
+      `[p2-baseline] daemon ready in ${readyMetrics.elapsedMs}ms (${readyMetrics.probes} probes)`
+    );
+    kernelInfo = await client.kernel.inspect({ signal: runCtx.signal });
+    runCtx.markProgress();
 
     startDiskBytes = measureDirBytes(stateDir);
     peakDiskBytes = startDiskBytes;
@@ -762,20 +1022,26 @@ async function main() {
         const daemonMem = await sampleDaemonMemory(daemon?.pid);
         const diskBytes = measureDirBytes(stateDir);
         if (diskBytes > peakDiskBytes) peakDiskBytes = diskBytes;
+        const daemonPrimary =
+          process.platform === "win32" ? daemonMem?.workingSetBytes : daemonMem?.rssBytes;
+        const combinedMem =
+          typeof daemonPrimary === "number" ? clientMem.rss + daemonPrimary : clientMem.rss;
+
         resourceSamples.push({
           tSec: Number((Number(process.hrtime.bigint() - wallStart) / 1e9).toFixed(3)),
           phase,
           clientRssBytes: clientMem.rss,
           clientHeapUsedBytes: clientMem.heapUsed,
           daemon: daemonMem,
+          combinedMemoryBytes: combinedMem,
           stateDirBytes: diskBytes,
         });
+        enforceRuntimeBudgets(diskBytes, combinedMem);
       } finally {
         samplingInFlight = false;
       }
     };
 
-    let currentPhase = "init";
     await takeSample(currentPhase);
     samplerTimer = setInterval(() => {
       void takeSample(currentPhase);
@@ -785,31 +1051,41 @@ async function main() {
     // P2-BAS-01: Control plane throughput & tail latency
     currentPhase = "P2-BAS-01-control";
     for (const concurrency of profile.control.concurrencies) {
+      if (abortState.aborted) break;
       console.error(`[p2-baseline] ${currentPhase} c=${concurrency} starting...`);
       for (let w = 0; w < profile.control.warmupRounds; w += 1) {
+        if (abortState.aborted) break;
         await runControlRound(
           client,
           Math.min(profile.control.requestsPerRound, 500),
           concurrency,
-          profile.control.inspectRatio
+          profile.control.inspectRatio,
+          runCtx
         );
       }
       const rounds = [];
       const mergedLatenciesMs = [];
       for (let r = 0; r < profile.control.measuredRounds; r += 1) {
+        if (abortState.aborted) break;
         const res = await runControlRound(
           client,
           profile.control.requestsPerRound,
           concurrency,
-          profile.control.inspectRatio
+          profile.control.inspectRatio,
+          runCtx
         );
         mergedLatenciesMs.push(...res.latenciesMs);
         rounds.push({
           round: r + 1,
+          planned: res.planned,
           attempted: res.attempted,
           succeeded: res.succeeded,
           failed: res.failed,
           rejected: res.rejected,
+          timedOut: res.timedOut,
+          cancelled: res.cancelled,
+          otherFailed: res.otherFailed,
+          errorByCode: res.errorByCode,
           durationSec: res.durationSec,
           opsPerSec: res.opsPerSec,
           latency: res.latencySummary,
@@ -823,33 +1099,117 @@ async function main() {
         crossRoundOpsPerSec: summarizeSeries(rounds.map((r) => r.opsPerSec)),
         mergedRequestWeightedLatency: summarizeLatenciesMs(mergedLatenciesMs),
       });
-      takeSample(currentPhase);
+      await takeSample(currentPhase);
     }
 
-    // P2-BAS-02: Data plane streaming upload/download (unique & duplicate separated)
+    // P2-BAS-02: Data plane streaming upload/download (unique & true-duplicate separated)
     currentPhase = "P2-BAS-02-data";
-    let seedCursor = profile.seed;
+    let uniqueSeedCounter = profile.seed >>> 0;
+    const nextUniqueSeeds = (count) =>
+      Array.from({ length: count }, () => {
+        uniqueSeedCounter = (uniqueSeedCounter + 0x9e3779b1) >>> 0;
+        return uniqueSeedCounter || 1;
+      });
+
     for (const sizeBytes of profile.data.sizesBytes) {
+      if (abortState.aborted) break;
+
+      // Issue 4: Fixed deterministic content & pre-seeded CID for duplicate mode.
+      const fixedDuplicateSeed = ((profile.seed ^ sizeBytes) >>> 0) || 1;
+      let expectedDuplicateCid = null;
+
       for (const concurrency of profile.data.concurrencies) {
+        if (abortState.aborted) break;
         for (const mode of ["unique", "duplicate"]) {
-          console.error(`[p2-baseline] ${currentPhase} size=${sizeBytes} c=${concurrency} mode=${mode} starting...`);
-          for (let w = 0; w < profile.data.warmupRounds; w += 1) {
-            seedCursor += 1000;
-            await runDataRound(client, sizeBytes, concurrency, mode, seedCursor);
+          if (abortState.aborted) break;
+          console.error(
+            `[p2-baseline] ${currentPhase} size=${sizeBytes} c=${concurrency} mode=${mode} starting...`
+          );
+
+          // Pre-seed fixed duplicate content once per size so measured duplicate rounds truly hit existing blocks.
+          if (mode === "duplicate" && expectedDuplicateCid === null) {
+            const seedRes = await runDataRound(
+              client,
+              {
+                sizeBytes,
+                concurrency: 1,
+                mode: "duplicate",
+                seeds: [fixedDuplicateSeed],
+                expectedDuplicateCid: null,
+              },
+              runCtx
+            );
+            integrityEvidenceAll.push(...seedRes.integrityEvidence);
+            if (seedRes.integrityFailures > 0 || seedRes.observedCids.length === 0) {
+              triggerAbort(
+                "DATA_INTEGRITY_MISMATCH",
+                `Duplicate pre-seed failed for size=${sizeBytes}`
+              );
+              break;
+            }
+            expectedDuplicateCid = seedRes.observedCids[0];
           }
+
+          for (let w = 0; w < profile.data.warmupRounds; w += 1) {
+            if (abortState.aborted) break;
+            const warmupSeeds =
+              mode === "duplicate"
+                ? Array.from({ length: concurrency }, () => fixedDuplicateSeed)
+                : nextUniqueSeeds(concurrency);
+            const wRes = await runDataRound(
+              client,
+              {
+                sizeBytes,
+                concurrency,
+                mode,
+                seeds: warmupSeeds,
+                expectedDuplicateCid: mode === "duplicate" ? expectedDuplicateCid : null,
+              },
+              runCtx
+            );
+            integrityEvidenceAll.push(...wRes.integrityEvidence);
+          }
+
+          const diskBeforeMeasured = measureDirBytes(stateDir);
           const rounds = [];
           const mergedUploadMs = [];
           const mergedDownloadMs = [];
+          let totalUploadsInMeasured = 0;
+          let totalCidMatchesInMeasured = 0;
+
           for (let r = 0; r < profile.data.measuredRounds; r += 1) {
-            seedCursor += 1000;
-            const res = await runDataRound(client, sizeBytes, concurrency, mode, seedCursor);
+            if (abortState.aborted) break;
+            const roundSeeds =
+              mode === "duplicate"
+                ? Array.from({ length: concurrency }, () => fixedDuplicateSeed)
+                : nextUniqueSeeds(concurrency);
+            const res = await runDataRound(
+              client,
+              {
+                sizeBytes,
+                concurrency,
+                mode,
+                seeds: roundSeeds,
+                expectedDuplicateCid: mode === "duplicate" ? expectedDuplicateCid : null,
+              },
+              runCtx
+            );
+            integrityEvidenceAll.push(...res.integrityEvidence);
             mergedUploadMs.push(...res.uploadLatenciesMs);
             mergedDownloadMs.push(...res.downloadLatenciesMs);
+            totalUploadsInMeasured += res.observedCids.length;
+            totalCidMatchesInMeasured += res.cidMatches;
             rounds.push({
               round: r + 1,
+              planned: res.planned,
               attempted: res.attempted,
               succeeded: res.succeeded,
               failed: res.failed,
+              rejected: res.rejected,
+              timedOut: res.timedOut,
+              cancelled: res.cancelled,
+              otherFailed: res.otherFailed,
+              errorByCode: res.errorByCode,
               integrityFailures: res.integrityFailures,
               durationSec: res.durationSec,
               logicalBytesPerSec: res.logicalBytesPerSec,
@@ -858,56 +1218,59 @@ async function main() {
               downloadLatency: res.downloadLatencySummary,
             });
           }
+
+          const diskAfterMeasured = measureDirBytes(stateDir);
           dataResults.push({
             sizeBytes,
             concurrency,
             mode,
+            dedupVerification:
+              mode === "duplicate"
+                ? {
+                    fixedSeed: fixedDuplicateSeed,
+                    expectedCid: expectedDuplicateCid,
+                    uploadsChecked: totalUploadsInMeasured,
+                    cidMatches: totalCidMatchesInMeasured,
+                    cidConsistencyVerified:
+                      totalUploadsInMeasured > 0 &&
+                      totalCidMatchesInMeasured === totalUploadsInMeasured,
+                    observedDuplicateRatio:
+                      totalUploadsInMeasured > 0
+                        ? Number((totalCidMatchesInMeasured / totalUploadsInMeasured).toFixed(4))
+                        : null,
+                    stateDirDeltaBytesDuringMeasured: diskAfterMeasured - diskBeforeMeasured,
+                  }
+                : {
+                    observedDuplicateRatio: 0,
+                    stateDirDeltaBytesDuringMeasured: diskAfterMeasured - diskBeforeMeasured,
+                  },
             rounds,
             crossRoundLogicalBytesPerSec: summarizeSeries(rounds.map((r) => r.logicalBytesPerSec)),
             mergedUploadLatency: summarizeLatenciesMs(mergedUploadMs),
             mergedDownloadLatency: summarizeLatenciesMs(mergedDownloadMs),
           });
-          takeSample(currentPhase);
+          await takeSample(currentPhase);
         }
       }
     }
 
     // P2-BAS-03: SSE event propagation under healthy subscriber
-    currentPhase = "P2-BAS-03-sse";
-    console.error(`[p2-baseline] ${currentPhase} commits=${profile.sse.commits} starting...`);
-    sseResult = await runSsePropagationCheck(client, profile.sse.commits);
-    console.error(`[p2-baseline] ${currentPhase} done`);
-    await takeSample("final");
+    if (!abortState.aborted) {
+      currentPhase = "P2-BAS-03-sse";
+      console.error(`[p2-baseline] ${currentPhase} commits=${profile.sse.commits} starting...`);
+      sseResult = await runSsePropagationCheck(client, profile.sse.commits, runCtx);
+      console.error(`[p2-baseline] ${currentPhase} done`);
+      await takeSample("final");
+    }
+
     endDiskBytes = measureDirBytes(stateDir);
     if (endDiskBytes > peakDiskBytes) peakDiskBytes = endDiskBytes;
   } catch (err) {
-    unexpectedError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    if (!abortState.aborted) {
+      unexpectedError = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+    }
   } finally {
-    if (samplerTimer) {
-      clearInterval(samplerTimer);
-      samplerTimer = null;
-    }
-    exitStopResult = await stopDaemon(daemon);
-    if (fs.existsSync(trustRootPath)) {
-      try {
-        fs.chmodSync(trustRootPath, 0o600);
-      } catch {
-        // ignore
-      }
-    }
-    if (fs.existsSync(runDir)) {
-      fs.rmSync(runDir, { recursive: true, force: true });
-    }
-    // Remove empty default workBase directory if we created it and it is now empty.
-    if (!args.workDir && fs.existsSync(workBase)) {
-      try {
-        if (fs.readdirSync(workBase).length === 0) {
-          fs.rmdirSync(workBase);
-        }
-      } catch {
-        // ignore
-      }
-    }
+    await ensureCleanup();
   }
 
   const cleanupVerified = !fs.existsSync(runDir);
@@ -928,16 +1291,66 @@ async function main() {
     (acc, d) => acc + d.rounds.reduce((s, r) => s + r.failed + r.integrityFailures, 0),
     0
   );
+  const duplicateEntries = dataResults.filter((d) => d.mode === "duplicate");
+  const allDuplicateCidsConsistent =
+    duplicateEntries.length > 0 &&
+    duplicateEntries.every((d) => d.dedupVerification?.cidConsistencyVerified === true);
 
   const behavioralChecks = {
     zeroUnexpectedScriptErrors: unexpectedError === null,
+    notAborted: !abortState.aborted,
     controlZeroFailures: totalControlFailures === 0,
-    dataByteAndHashIntegrity: totalDataFailures === 0,
+    dataByteAndHashIntegrity: totalDataFailures === 0 && integrityEvidenceAll.length === 0,
+    duplicateCidConsistencyVerified: allDuplicateCidsConsistent,
     sseAllCommittedEventsDelivered: sseResult ? sseResult.allDelivered : false,
     daemonCleanShutdownNoOrphan: noOrphanDaemon,
     tempStateDirCleanedUp: cleanupVerified,
   };
   const allBehavioralPassed = Object.values(behavioralChecks).every(Boolean);
+
+  // Issue 5: Strict separation between script self-check and formal P2 baseline case status.
+  const isSmoke = profile.name === "smoke";
+  const scriptSelfCheckStatus = abortState.aborted
+    ? "ABORTED"
+    : allBehavioralPassed
+      ? "PASS"
+      : "FAIL";
+  const formalBaselineVerdict = isSmoke
+    ? "NOT APPLICABLE (smoke profile is a script self-check only; never certifies any P2 baseline item)"
+    : abortState.aborted
+      ? "ABORTED (partial observations preserved; cannot count as completed baseline run)"
+      : allBehavioralPassed
+        ? "PARTIAL_BASELINE_MEASURED (no product SLO defined; see uncovered sub-branches per case)"
+        : "FAIL (behavioral exit check failed)";
+
+  const buildCaseStatus = (id, coveredDesc, uncoveredDesc, executedOk, hasSamples) => {
+    if (isSmoke) {
+      return {
+        status: abortState.aborted ? "ABORTED" : "NOT RUN (smoke self-check only)",
+        coveredSubScenarios: hasSamples ? `smoke probe only: ${coveredDesc}` : "none",
+        uncoveredSubScenarios: `all formal L1–L4 baseline requirements; ${uncoveredDesc}`,
+      };
+    }
+    if (abortState.aborted) {
+      return {
+        status: hasSamples ? "ABORTED" : "NOT RUN",
+        coveredSubScenarios: hasSamples ? coveredDesc : "none",
+        uncoveredSubScenarios: uncoveredDesc,
+      };
+    }
+    if (!executedOk) {
+      return {
+        status: "FAIL",
+        coveredSubScenarios: coveredDesc,
+        uncoveredSubScenarios: uncoveredDesc,
+      };
+    }
+    return {
+      status: "PARTIAL",
+      coveredSubScenarios: coveredDesc,
+      uncoveredSubScenarios: uncoveredDesc,
+    };
+  };
 
   const report = {
     "P2-RPT-01_identity_and_environment": {
@@ -970,10 +1383,11 @@ async function main() {
       data: profile.data,
       sse: profile.sse,
       samplingIntervalMs: profile.samplingIntervalMs,
-      safetyStopLinesNotSlo: profile.safetyBudget,
+      safetyStopLinesEnforcedAtRuntimeNotSlo: profile.safetyBudget,
     },
     "P2-RPT-03_throughput_and_tail_latency": {
-      percentileDefinition: "nearest-rank ceil(p * N) over monotonic hrtime samples; merged percentiles are request-weighted over full raw samples",
+      percentileDefinition:
+        "nearest-rank ceil(p * N) over monotonic hrtime samples; merged percentiles are request-weighted over full raw samples; failed/unverified samples excluded from success percentiles",
       controlPlane: controlResults,
       dataPlane: dataResults,
       sseEventPropagation: sseResult ?? "NOT MEASURED",
@@ -1002,24 +1416,64 @@ async function main() {
     },
     "P2-RPT-06_long_duration_stability": {
       status: "NOT RUN",
-      reason: "L3 24h stability requires dedicated approved 24h window & budget (3x24h + 10min quiet windows)",
+      reason:
+        "L3 24h stability requires dedicated approved 24h window & budget (3x24h + 10min quiet windows)",
     },
     "P2-RPT-07_results_and_honest_scope": {
       sloVerdict: "NO SLO DEFINED — baseline measurement only (zero hardcoded performance thresholds)",
       totalWallClockSec: totalWallSec,
-      overallStatus: allBehavioralPassed ? "PASS" : "FAIL",
+      scriptSelfCheckStatus,
+      formalBaselineVerdict,
+      stopReason: abortState.aborted ? abortState : null,
       unexpectedError,
+      integrityEvidence: integrityEvidenceAll,
       behavioralExitChecks: behavioralChecks,
       caseStatuses: {
-        "P2-BAS-01": totalControlFailures === 0 && !unexpectedError ? "PASS" : "FAIL",
-        "P2-BAS-02": totalDataFailures === 0 && !unexpectedError ? "PASS" : "FAIL",
-        "P2-BAS-03": sseResult?.allDelivered && !unexpectedError ? "PASS" : "FAIL",
-        "P2-BAS-04": "PARTIAL (disk growth observed; forced-GC overlap NOT MEASURED)",
-        "P2-BAS-05": "NOT RUN (L3 24h excluded from smoke/standard)",
-        "P2-BAS-06": "NOT RUN (fault injection excluded from baseline script)",
-        "P2-GAP-01_10GiB": "NOT RUN (opt-in L4 10 GiB requires dedicated >=12 GiB+ approved budget)",
-        "P2-GAP-02_WinFault": "NOT RUN (Windows native fault injection scheduled separately)",
-        "P2-GAP-03_PowerLoss": "NOT RUN (underlying storage/host power-loss out of scope)",
+        "P2-BAS-01": buildCaseStatus(
+          "P2-BAS-01",
+          "idle-load ping/inspect at configured concurrencies",
+          "mixed control+data load, L2 concurrency, saturation/explicit admission rejection under budget exhaustion",
+          totalControlFailures === 0 && !unexpectedError,
+          controlResults.length > 0
+        ),
+        "P2-BAS-02": buildCaseStatus(
+          "P2-BAS-02",
+          "file upload/download with SHA-256 integrity and unique vs pre-seeded duplicate CID verification",
+          "CARv1 streaming, rate-limited streams, HTTP Range 206, mid-stream cancellation, L2 (256 MiB/1 GiB), L4 (10 GiB)",
+          totalDataFailures === 0 && allDuplicateCidsConsistent && !unexpectedError,
+          dataResults.length > 0
+        ),
+        "P2-BAS-03": buildCaseStatus(
+          "P2-BAS-03",
+          "single healthy SSE content.headChanged subscriber delivery & propagation latency",
+          "slow-subscriber eviction (256 KiB pending-write bound), multi-subscriber isolation, session/trust mixed admission saturation",
+          Boolean(sseResult?.allDelivered) && !unexpectedError,
+          sseResult !== null
+        ),
+        "P2-BAS-04": {
+          status: abortState.aborted
+            ? "ABORTED"
+            : isSmoke
+              ? "NOT RUN (smoke self-check only)"
+              : "PARTIAL",
+          coveredSubScenarios: "stateDir byte growth across unique/duplicate writes",
+          uncoveredSubScenarios:
+            "root-swap, upload-cancel, >=1h retention expiry GC curve, forced-GC overlap (BLOCKED: no forced-GC route in ABI 1.0)",
+        },
+        "P2-BAS-05": { status: "NOT RUN", reason: "L3 24h excluded from smoke/standard" },
+        "P2-BAS-06": { status: "NOT RUN", reason: "fault injection excluded from baseline script" },
+        "P2-GAP-01_10GiB": {
+          status: "NOT RUN",
+          reason: "opt-in L4 10 GiB requires dedicated >=12 GiB+ approved budget",
+        },
+        "P2-GAP-02_WinFault": {
+          status: "NOT RUN",
+          reason: "Windows native fault injection scheduled separately",
+        },
+        "P2-GAP-03_PowerLoss": {
+          status: "NOT RUN",
+          reason: "underlying storage/host power-loss out of scope",
+        },
       },
       daemonShutdown: exitStopResult,
     },
@@ -1030,7 +1484,6 @@ async function main() {
     fs.writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
   }
 
-  // Concise structured summary to stdout (omitting verbose per-second sample array)
   const summary = {
     ...report,
     "P2-RPT-04_memory_and_resource_curves": {
@@ -1040,7 +1493,11 @@ async function main() {
   };
   console.log(JSON.stringify(summary, null, 2));
 
-  if (!allBehavioralPassed) {
+  if (abortState.signalName === "SIGINT") {
+    process.exitCode = 130;
+  } else if (abortState.signalName === "SIGTERM") {
+    process.exitCode = 143;
+  } else if (abortState.aborted || !allBehavioralPassed) {
     process.exitCode = 1;
   }
 }

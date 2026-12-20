@@ -463,7 +463,7 @@ impl DaemonProcess {
             panic!("failed to spawn ipab-kernel at {}: {e}", bin.display());
         });
 
-        let start = Instant::now();
+        let start = tokio::time::Instant::now();
         let deadline = start + Duration::from_secs(10);
         let mut probe_count: u32 = 0;
         let mut last_err = String::from("state_dir not yet created");
@@ -482,8 +482,7 @@ impl DaemonProcess {
                 );
             }
 
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if tokio::time::Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
                 let mut stderr_buf = String::new();
@@ -530,12 +529,22 @@ impl DaemonProcess {
                             Err(format!("unexpected HTTP status {}", resp.status))
                         }
                     };
-                    match tokio::time::timeout(remaining, probe_fut).await {
-                        Ok(Ok(())) => break endpoint,
+                    match tokio::time::timeout_at(deadline, probe_fut).await {
+                        Ok(Ok(())) => {
+                            if tokio::time::Instant::now() <= deadline {
+                                break endpoint;
+                            }
+                            last_err = format!(
+                                "HTTP 200 received after 10s deadline (elapsed={:?})",
+                                start.elapsed()
+                            );
+                        }
                         Ok(Err(err)) => last_err = err,
                         Err(_) => {
-                            last_err =
-                                format!("probe timed out within remaining budget ({remaining:?})");
+                            last_err = format!(
+                                "probe timed out at 10s deadline (elapsed={:?})",
+                                start.elapsed()
+                            );
                         }
                     }
                 } else {
@@ -543,10 +552,9 @@ impl DaemonProcess {
                 }
             }
 
-            let sleep_for =
-                Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now()));
-            if !sleep_for.is_zero() {
-                tokio::time::sleep(sleep_for).await;
+            let wake_at = (tokio::time::Instant::now() + Duration::from_millis(25)).min(deadline);
+            if wake_at > tokio::time::Instant::now() {
+                tokio::time::sleep_until(wake_at).await;
             }
         };
 
