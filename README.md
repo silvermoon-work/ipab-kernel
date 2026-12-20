@@ -1,10 +1,10 @@
 # IPAB Kernel (`ipab-kernel`)
 
-Local-first Rust microkernel implementing the **IPAB 1.0.0 Transport & ABI Specification**.
+Local-first Rust microkernel for **IPAB 0.3.0**, implementing the frozen **Kernel ABI 1.0.0** specification.
 
 ## Authoritative Specification
 
-- [IPAB 1.0.0 Microkernel Transport & ABI Spec](./spec/kernel-abi-1.0.md)
+- [IPAB 0.3.0 Microkernel Transport & ABI Spec (ABI 1.0.0)](./spec/kernel-abi-1.0.md)
 - [Golden Test Vectors](./spec/golden-vectors/README.md)
 - [Black-Box Conformance Suite](./conformance/README.md)
 
@@ -21,7 +21,7 @@ Local-first Rust microkernel implementing the **IPAB 1.0.0 Transport & ABI Speci
 ```text
 ipab-kernel/
 ├── spec/
-│   ├── kernel-abi-1.0.md      # Frozen 1.0.0 specification (single source of truth)
+│   ├── kernel-abi-1.0.md      # Frozen 0.3.0 kernel ABI 1.0.0 specification (single source of truth)
 │   └── golden-vectors/        # Cross-language deterministic CID/TID/JWS vectors
 ├── crates/
 │   ├── ipab-protocol/         # Wire types, Cursor, Error/Detail, validation rules

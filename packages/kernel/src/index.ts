@@ -97,7 +97,7 @@ export function resolvePlatformPackageName(
     if (effectiveLibc !== "glibc") {
       throw new Error(
         `Unsupported Linux C library "${effectiveLibc ?? "unknown"}" on linux/${arch}. ` +
-          `@ipab/kernel v1.0 provides prebuilt Linux binaries for glibc only (musl is unsupported). ` +
+          `@ipab/kernel 0.3.0 provides prebuilt Linux binaries for glibc only (musl is unsupported). ` +
           `Set IPAB_KERNEL_BIN to a locally compiled ipab-kernel binary if building from source.`
       );
     }

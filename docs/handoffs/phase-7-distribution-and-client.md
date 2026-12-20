@@ -1,6 +1,6 @@
 # Phase 7 — distribution and TypeScript client
 
-**Review snapshot:** uncommitted changes over `ab694c6`, 2026-12-19. Not v1.0 release acceptance.
+**Review snapshot:** uncommitted changes over `ab694c6`, 2026-12-19. Not 0.3.0 release acceptance.
 
 - Root npm workspace/lockfile, strict TS configuration and `packages/`: launcher, six exact `0.1.0` optional native packages and zero-runtime-dependency SDK. Reviewed 19 control routes and 35 status mappings. Fixed Windows directory access/UTF-8 and read-only trust fixture, CLI signal exit, JSON and response validation, range metadata, SSE watermarks and body cancellation.
 - `.github/workflows/ci.yml` and `.github/workflows/publish-npm.yaml`: require seven non-empty native suites; preflight versions, smoke-test six packed native targets, verify archive inventory and SHA256SUMS, then publish platform tarballs → launcher → SDK with OIDC provenance. No OS signing.
@@ -14,7 +14,7 @@
 
 ## Release blockers
 
-Require native Node 22 CI including Windows pipe parity, six release builds, clean consumer installation, and actual published checksums/provenance. Configure npm trusted publishing for all eight packages. SDK endpoint naming does not authenticate OS peers: C05 UID/SID checks, pipe identification/backoff and ownership checks remain open. CAR download exposes bytes without independent closure verification. Full wire boundary coverage and [§7 carry-forward evidence](../test-plans/phase-7-distribution-and-client.md#7-exit-criteria-for-v10-release-acceptance), including stress and different-user IPC, remain outstanding.
+Require native Node 22 CI including Windows pipe parity, six release builds, clean consumer installation, and actual published checksums/provenance. Configure npm trusted publishing for all eight packages. SDK endpoint naming does not authenticate OS peers: C05 UID/SID checks, pipe identification/backoff and ownership checks remain open. CAR download exposes bytes without independent closure verification. Full wire boundary coverage and [§7 carry-forward evidence](../test-plans/phase-7-distribution-and-client.md#7-exit-criteria-for-030-release-acceptance), including stress and different-user IPC, remain outstanding.
 
 ## QA Acceptance
 
@@ -24,4 +24,4 @@ Require native Node 22 CI including Windows pipe parity, six release builds, cle
 - Independently asserted all seven distribution manifests plus the SDK use exact `0.1.0`, with no install/publish lifecycle scripts; six platform manifests have exact `os`/`cpu`/`libc` metadata and no scripts. Launcher optional dependencies pin all six versions exactly; root workspace and lockfile versions agree.
 - Parsed both workflow YAML files and checked Bash syntax. Release workflow has the exact six native targets, generates and verifies `SHA256SUMS`, and publishes six platform packages → `@ipab/kernel` → `@ipab/kernel-client`, with `--provenance` and `id-token: write`; no OS code signing.
 
-This accepts the local implementation and release workflow configuration, **not v1.0 release readiness**. The release blockers above remain open; remote native execution, npm publication and published provenance were not performed.
+This accepts the local implementation and release workflow configuration, **not 0.3.0 release readiness**. The release blockers above remain open; remote native execution, npm publication and published provenance were not performed.

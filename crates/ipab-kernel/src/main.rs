@@ -1,4 +1,4 @@
-//! IPAB 1.0.0 Microkernel Daemon CLI binary.
+//! IPAB 0.3.0 Microkernel Daemon CLI binary.
 
 use std::path::PathBuf;
 
@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "ipab-kernel",
     version,
-    about = "IPAB 1.0.0 Local Microkernel Daemon"
+    about = "IPAB 0.3.0 Local Microkernel Daemon"
 )]
 struct Cli {
     /// Workbench state directory (deterministically derives the local IPC endpoint).

@@ -1,4 +1,4 @@
-//! IPAB 1.0.0 Local Microkernel Daemon (`ipab-kernel`, Layer 2).
+//! IPAB 0.3.0 Local Microkernel Daemon (`ipab-kernel`, Layer 2).
 //!
 //! Wires `ipab-protocol`, `ipab-store`, `ipab-trust`, and `ipab-session` behind
 //! a hardened local-only IPC transport (POSIX UDS / Windows Named Pipe),

@@ -1,4 +1,4 @@
-# IPAB 1.0.0 Rust Microkernel — 开发交接文档 (Handoff)
+# IPAB 0.3.0 Rust Microkernel — 开发交接文档 (Handoff)
 
 本文档用于承接架构设计定型阶段，指导新会话在 `silvermoon-work/ipab-kernel` 中直接展开工程实现。
 
@@ -6,7 +6,7 @@
 
 ## 1. 当前状态与权威参考
 
-- **唯一规范真源**：[spec/kernel-abi-1.0.md](./spec/kernel-abi-1.0.md)（已冻结的 IPAB 1.0.0 传输层与 ABI 规范，经多轮多模型盲评与 `generation`/`epoch`、Bundle 生态对齐、`--state-dir` 多实例隔离等修订定型）。
+- **唯一规范真源**：[spec/kernel-abi-1.0.md](./spec/kernel-abi-1.0.md)（面向 IPAB 0.3.0 的已冻结传输层与 ABI 1.0.0 规范，经多轮多模型盲评与 `generation`/`epoch`、Bundle 生态对齐、`--state-dir` 多实例隔离等修订定型）。
 - **Swarm 配套资料**（`scott-fleet`）：
   - 架构演进 Wiki：`ipab://scott-fleet/docs/ipab-1.0-kernel-architecture-wiki`
   - 多模型方案横评（Design Arena）：`ipab://scott-fleet/docs/ipab-1.0-kernel-design-arena`

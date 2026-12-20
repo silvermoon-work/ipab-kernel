@@ -1,7 +1,7 @@
 {
   "name": "@ipab/kernel",
   "version": "0.3.0",
-  "description": "IPAB 1.0.0 local microkernel launcher and platform binary resolver",
+  "description": "IPAB 0.3.0 local microkernel launcher and platform binary resolver",
   "license": "MIT",
   "type": "module",
   "engines": {

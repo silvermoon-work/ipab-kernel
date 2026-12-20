@@ -1,7 +1,7 @@
 {
   "name": "@ipab/kernel-darwin-x64",
   "version": "0.3.0",
-  "description": "IPAB 1.0.0 microkernel native binary for macOS x64",
+  "description": "IPAB 0.3.0 microkernel native binary for macOS x64",
   "license": "MIT",
   "os": [
     "darwin"

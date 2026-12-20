@@ -2,7 +2,7 @@
 
 **Status:** **APPROVED FOR TDD** — see [Architect Review Sign-Off](#architect-review-sign-off).
 **Baseline:** ABI 1.0.0; owner decisions approved on 2026-12-19.
-**Purpose:** Define what must be tested and the evidence required for v1.0 acceptance, not how to implement it.
+**Purpose:** Define what must be tested and the evidence required for 0.3.0 acceptance, not how to implement it.
 
 ## 1. Scope & Out-of-Scope
 
@@ -21,7 +21,7 @@
 | Phase 7 client | In-repository `@ipab/kernel-client`, endpoint parity, all control methods/errors, file/CAR streaming, SSE, real-binary and real Node Bundle integration |
 | Release carry-forward | Close remaining ABI §9 evidence gaps explicitly identified by Phase 6; passing new packaging tests cannot waive them |
 
-**Out of scope:** macOS notarization/Apple code signing and Windows Authenticode (explicitly deferred beyond v1.0); browser/Gateway hosting, CORS/authentication, network discovery, TCP fallback, remote services, automatic runtime downloads, new executable profiles, a new ABI, and implementation of downstream CLI/MCP/Gateway features. No actual publishing, pushing, or release mutation is required to validate this plan.
+**Out of scope:** macOS notarization/Apple code signing and Windows Authenticode (explicitly deferred beyond 0.3.0); browser/Gateway hosting, CORS/authentication, network discovery, TCP fallback, remote services, automatic runtime downloads, new executable profiles, a new ABI, and implementation of downstream CLI/MCP/Gateway features. No actual publishing, pushing, or release mutation is required to validate this plan.
 
 ### Owner-decision traceability
 
@@ -43,7 +43,7 @@ Each matrix row requires a positive case, its specified boundary/rejection cases
 
 The Phase 6 macOS arm64 result (319 workspace passes, including 22 conformance passes; one ignored stress test) is historical evidence only. Windows previously executed zero conformance tests. No section below claims that planned tests have already run.
 
-## 2. Phase 6.5 — Windows v1.0 Parity Matrix
+## 2. Phase 6.5 — Windows 0.3.0 Parity Matrix
 
 ### Process containment
 
@@ -263,12 +263,12 @@ Real-binary coverage is required alongside SDK fixture/type tests. The [Phase 6 
 | R02 | Version/tag/package/ABI consistency and assembled tarballs | Kernel, launcher, optional dependencies and client versions align; ABI version remains independently meaningful; no partial/mismatched release |
 | R03 | `SHA256SUMS` generation and independent verification | Every distributed binary/archive asset has the correct digest and unambiguous filename; a modified/missing/duplicated asset fails validation; checksum file accompanies GitHub Release assets |
 | R04 | npm publish ordering and OIDC trusted publishing | All six binaries publish successfully before either `@ipab/kernel` or `@ipab/kernel-client`; a failed prerequisite blocks both. Require `id-token: write` and provenance attestations for **all eight** same-version packages matching package identity, repository and tag; no unprovenanced fallback |
-| R05 | v1.0 signing boundary | No macOS notarization or Windows Authenticode step, secret requirement or acceptance gate; checksums/provenance are not represented as OS signing |
+| R05 | 0.3.0 signing boundary | No macOS notarization or Windows Authenticode step, secret requirement or acceptance gate; checksums/provenance are not represented as OS signing |
 | R06 | Non-publishing rehearsal and failure paths | Dry-run/static checks validate pack contents, checksums and workflow permissions without creating releases or publishing npm packages; missing target/checksum/version mismatch stops acceptance |
 
 Static/dry-run success establishes workflow readiness, not that npm has issued an attestation. Actual release acceptance must subsequently record published package provenance and verify downloadable asset checksums; this plan does not authorize remote mutation.
 
-## 7. Exit Criteria for v1.0 Release Acceptance
+## 7. Exit Criteria for 0.3.0 Release Acceptance
 
 1. **Approval:** Chief Architect approves this plan before TDD starts; any clarified override/recovery boundary is recorded explicitly without altering the frozen ABI.
 2. **Hardening:** All Phase 6.5 rows pass, including Job-before-resume ordering, descendant cleanup, explicit cold-root initialization/recovery, trustworthy persistence, Node discovery/rejection and zero downloads.
