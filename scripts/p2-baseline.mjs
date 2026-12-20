@@ -416,13 +416,14 @@ async function sampleDaemonMemory(pid) {
     if (Number.isFinite(kb)) {
       let handles = null;
       try {
-        const lsofOut = await execFileAsync("lsof", ["-p", String(pid), "-Fn"], {
+        const lsofOut = await execFileAsync("lsof", ["-p", String(pid), "-Ff"], {
           encoding: "utf8",
           timeout: 2500,
         });
-        handles = lsofOut.stdout
+        const fdCount = lsofOut.stdout
           .split(/\r?\n/)
-          .filter((line) => line.startsWith("f")).length;
+          .filter((line) => /^f\d+$/.test(line)).length;
+        handles = fdCount > 0 ? fdCount : null;
       } catch {
         handles = null;
       }
