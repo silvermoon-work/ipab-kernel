@@ -62,7 +62,10 @@ const PROFILES = Object.freeze({
     safetyBudget: {
       maxWallClockSec: 120,
       maxDiskBytes: 256 * 1024 * 1024,
+      minFreeDiskBytes: 1 * 1024 * 1024 * 1024, // 1 GiB
       maxCombinedMemoryBytes: 2 * 1024 * 1024 * 1024,
+      maxDaemonHandles: 4096,
+      maxDaemonThreads: 256,
       noProgressTimeoutSec: 30,
     },
   },
@@ -90,7 +93,10 @@ const PROFILES = Object.freeze({
     safetyBudget: {
       maxWallClockSec: 3600,
       maxDiskBytes: 4 * 1024 * 1024 * 1024,
+      minFreeDiskBytes: 4 * 1024 * 1024 * 1024, // 4 GiB
       maxCombinedMemoryBytes: 4 * 1024 * 1024 * 1024,
+      maxDaemonHandles: 8192,
+      maxDaemonThreads: 512,
       noProgressTimeoutSec: 60,
     },
   },
@@ -102,6 +108,7 @@ function parseArgs(argv) {
     out: null,
     kernelBin: null,
     workDir: null,
+    budgetApproved: null,
     help: false,
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -124,6 +131,16 @@ function parseArgs(argv) {
       args.workDir = argv[++i] ?? null;
     } else if (token.startsWith("--work-dir=")) {
       args.workDir = token.slice("--work-dir=".length);
+    } else if (token === "--budget-approved") {
+      const next = argv[i + 1];
+      if (next && !next.startsWith("-")) {
+        args.budgetApproved = argv[++i];
+      } else {
+        args.budgetApproved = "explicit-cli-flag";
+      }
+    } else if (token.startsWith("--budget-approved=")) {
+      const val = token.slice("--budget-approved=".length).trim();
+      args.budgetApproved = val || null;
     } else {
       throw new Error(`Unknown argument: ${token}`);
     }
@@ -131,6 +148,12 @@ function parseArgs(argv) {
   if (!args.help && !PROFILES[args.profile]) {
     throw new Error(
       `Unsupported --profile "${args.profile}". Supported profiles: ${Object.keys(PROFILES).join(", ")}`
+    );
+  }
+  if (!args.help && args.profile === "standard" && !args.budgetApproved) {
+    throw new Error(
+      `Refusing to start --profile standard without explicit budget approval (P2 §5). ` +
+        `Pass --budget-approved <approval-id-or-approver> after confirming dedicated disk/memory/handle/wall-clock safety limits.`
     );
   }
   return args;
@@ -143,11 +166,12 @@ Usage:
   node scripts/p2-baseline.mjs --profile <smoke|standard> [options]
 
 Options:
-  --profile <smoke|standard>   Workload profile (default: smoke)
-  --out <path>                 Write full JSON report to file
-  --kernel-bin <path>          Explicit ipab-kernel executable path
-  --work-dir <path>            Base directory for isolated state (default: ./.p2-baseline-work)
-  -h, --help                   Show this help message
+  --profile <smoke|standard>      Workload profile (default: smoke)
+  --budget-approved <approver>    Required for --profile standard (P2 §5 safety budget sign-off)
+  --out <path>                    Write full JSON report to file
+  --kernel-bin <path>             Explicit ipab-kernel executable path
+  --work-dir <path>               Base directory for isolated state (default: ./.p2-baseline-work)
+  -h, --help                      Show this help message
 `);
 }
 
@@ -480,31 +504,67 @@ async function waitForDaemonReady(client, child, stderrRef, runCtx, timeoutMs = 
   );
 }
 
+function waitWithDeadline(promise, timeoutMs) {
+  let timer;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve("TIMEOUT"), timeoutMs);
+    timer.unref();
+  });
+  return Promise.race([promise.then(() => "EXITED"), timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 async function stopDaemon(child) {
-  if (!child?.pid) return { exitedCleanly: true, pidAliveAfterStop: false };
+  if (!child?.pid) {
+    return {
+      exitedCleanly: true,
+      forceExitTimedOut: false,
+      pid: null,
+      pidAliveAfterStop: false,
+      residualPid: null,
+    };
+  }
+
+  let forceExitTimedOut = false;
   if (child.exitCode === null && child.signalCode === null) {
     const exited = new Promise((resolve) => child.once("exit", () => resolve()));
-    if (process.platform === "win32") {
-      child.kill();
-    } else {
-      child.kill("SIGTERM");
-    }
-    const timer = setTimeout(() => {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
+    try {
+      if (process.platform === "win32") {
+        child.kill();
+      } else {
+        child.kill("SIGTERM");
       }
-    }, 5000);
-    timer.unref();
-    await exited;
-    clearTimeout(timer);
+    } catch {
+      // ignore if already exited
+    }
+
+    const gracefulResult = await waitWithDeadline(exited, 5000);
+    if (gracefulResult === "TIMEOUT" && child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      // Bounded final deadline after forced termination — never hang indefinitely.
+      const forcedResult = await waitWithDeadline(exited, 5000);
+      if (forcedResult === "TIMEOUT") {
+        forceExitTimedOut = true;
+      }
+    }
   }
+
   // Short settle window to confirm OS reaping.
   await new Promise((r) => setTimeout(r, 100));
+  const pidAliveAfterStop = isPidAlive(child.pid);
   return {
-    exitedCleanly: true,
+    exitedCleanly: !pidAliveAfterStop && !forceExitTimedOut,
+    forceExitTimedOut,
     exitCode: child.exitCode,
     signalCode: child.signalCode,
-    pidAliveAfterStop: isPidAlive(child.pid),
+    pid: child.pid,
+    pidAliveAfterStop,
+    residualPid: pidAliveAfterStop ? child.pid : null,
   };
 }
 
@@ -594,14 +654,10 @@ async function runDataRound(client, opts, runCtx) {
     const gen = createSeededStream(sizeBytes, seed);
     const tUp = process.hrtime.bigint();
     let receipt;
+    let uploadMs;
     try {
       receipt = await client.uploadFile(gen.stream, { signal: runCtx.signal });
-      const uploadMs = Number(process.hrtime.bigint() - tUp) / 1e6;
-      uploadLatenciesMs.push(uploadMs);
-      logicalUploadedBytes += sizeBytes;
-      wireUploadedBytes += sizeBytes;
-      observedCids.push(receipt.cid);
-      runCtx.markProgress();
+      uploadMs = Number(process.hrtime.bigint() - tUp) / 1e6;
     } catch (err) {
       failed += 1;
       recordErrorBucket(errorBuckets, classifyClientError(err, runCtx.signal));
@@ -609,21 +665,34 @@ async function runDataRound(client, opts, runCtx) {
     }
 
     const expectedSha = gen.getSha256();
+    // Issue 3: Validate upload receipt & duplicate CID consistency BEFORE recording upload latency/bytes.
+    if (!receipt || typeof receipt.cid !== "string" || receipt.cid.length === 0) {
+      integrityFailures += 1;
+      failed += 1;
+      integrityEvidence.push({
+        kind: "invalid_upload_receipt",
+        mode,
+        sizeBytes,
+        workerIdx,
+        receipt,
+      });
+      runCtx.triggerAbort("DATA_INTEGRITY_MISMATCH", "Upload returned invalid or empty CID receipt");
+      return;
+    }
     if (mode === "duplicate" && expectedDuplicateCid !== null) {
       if (receipt.cid === expectedDuplicateCid) {
         cidMatches += 1;
       } else {
         integrityFailures += 1;
         failed += 1;
-        const ev = {
+        integrityEvidence.push({
           kind: "duplicate_cid_mismatch",
           mode,
           sizeBytes,
           workerIdx,
           expectedCid: expectedDuplicateCid,
           actualCid: receipt.cid,
-        };
-        integrityEvidence.push(ev);
+        });
         runCtx.triggerAbort(
           "DATA_INTEGRITY_MISMATCH",
           `Duplicate CID mismatch: expected ${expectedDuplicateCid}, got ${receipt.cid}`
@@ -631,6 +700,12 @@ async function runDataRound(client, opts, runCtx) {
         return;
       }
     }
+
+    uploadLatenciesMs.push(uploadMs);
+    logicalUploadedBytes += sizeBytes;
+    wireUploadedBytes += sizeBytes;
+    observedCids.push(receipt.cid);
+    runCtx.markProgress();
 
     if (runCtx.signal.aborted) return;
 
@@ -826,9 +901,11 @@ async function main() {
   const stderrRef = { text: "" };
   const resourceSamples = [];
   const integrityEvidenceAll = [];
+  const cleanupErrors = [];
   let peakDiskBytes = 0;
   let startDiskBytes = 0;
   let endDiskBytes = 0;
+  let minObservedFreeDiskBytes = null;
 
   const wallStart = process.hrtime.bigint();
   let lastProgressNs = wallStart;
@@ -869,7 +946,24 @@ async function main() {
     },
   };
 
-  const enforceRuntimeBudgets = (diskBytes, combinedMemBytes) => {
+  const measureFreeDiskBytes = (targetPath) => {
+    try {
+      const st = fs.statfsSync(targetPath);
+      const avail = Number(st.bavail) * Number(st.bsize);
+      return Number.isFinite(avail) ? avail : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const enforceRuntimeBudgets = (metrics = {}) => {
+    const {
+      diskBytes = null,
+      freeDiskBytes = null,
+      combinedMemBytes = null,
+      daemonHandles = null,
+      daemonThreads = null,
+    } = metrics;
     const now = process.hrtime.bigint();
     const wallSec = Number(now - wallStart) / 1e9;
     const idleSec = Number(now - lastProgressNs) / 1e9;
@@ -896,10 +990,31 @@ async function main() {
       );
       return;
     }
+    if (typeof freeDiskBytes === "number" && freeDiskBytes < b.minFreeDiskBytes) {
+      triggerAbort(
+        "BUDGET_MIN_FREE_DISK",
+        `Available disk space ${freeDiskBytes} bytes dropped below safety stop-line ${b.minFreeDiskBytes} bytes`
+      );
+      return;
+    }
     if (typeof combinedMemBytes === "number" && combinedMemBytes > b.maxCombinedMemoryBytes) {
       triggerAbort(
         "BUDGET_MEMORY",
         `Combined client+daemon memory ${combinedMemBytes} bytes exceeded safety stop-line ${b.maxCombinedMemoryBytes} bytes`
+      );
+      return;
+    }
+    if (typeof daemonHandles === "number" && daemonHandles > b.maxDaemonHandles) {
+      triggerAbort(
+        "BUDGET_HANDLES",
+        `Daemon handle count ${daemonHandles} exceeded safety stop-line ${b.maxDaemonHandles}`
+      );
+      return;
+    }
+    if (typeof daemonThreads === "number" && daemonThreads > b.maxDaemonThreads) {
+      triggerAbort(
+        "BUDGET_THREADS",
+        `Daemon thread count ${daemonThreads} exceeded safety stop-line ${b.maxDaemonThreads}`
       );
     }
   };
@@ -926,28 +1041,48 @@ async function main() {
           watchdogTimer = null;
         }
         stoppingDaemon = true;
-        exitStopResult = await stopDaemon(daemon);
-        if (fs.existsSync(stateDir)) {
-          endDiskBytes = measureDirBytes(stateDir);
-          if (endDiskBytes > peakDiskBytes) peakDiskBytes = endDiskBytes;
+        try {
+          exitStopResult = await stopDaemon(daemon);
+        } catch (err) {
+          cleanupErrors.push(`stopDaemon failed: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        try {
+          if (fs.existsSync(stateDir)) {
+            endDiskBytes = measureDirBytes(stateDir);
+            if (endDiskBytes > peakDiskBytes) peakDiskBytes = endDiskBytes;
+          }
+        } catch (err) {
+          cleanupErrors.push(
+            `final disk measurement failed: ${err instanceof Error ? err.message : String(err)}`
+          );
         }
         if (fs.existsSync(trustRootPath)) {
           try {
             fs.chmodSync(trustRootPath, 0o600);
-          } catch {
-            // ignore
+          } catch (err) {
+            cleanupErrors.push(
+              `chmod trustRootPath failed: ${err instanceof Error ? err.message : String(err)}`
+            );
           }
         }
         if (fs.existsSync(runDir)) {
-          fs.rmSync(runDir, { recursive: true, force: true });
+          try {
+            fs.rmSync(runDir, { recursive: true, force: true });
+          } catch (err) {
+            cleanupErrors.push(
+              `rmSync(${runDir}) failed: ${err instanceof Error ? err.message : String(err)}`
+            );
+          }
         }
         if (!args.workDir && fs.existsSync(workBase)) {
           try {
             if (fs.readdirSync(workBase).length === 0) {
               fs.rmdirSync(workBase);
             }
-          } catch {
-            // ignore
+          } catch (err) {
+            cleanupErrors.push(
+              `rmdirSync(${workBase}) failed: ${err instanceof Error ? err.message : String(err)}`
+            );
           }
         }
       })();
@@ -998,8 +1133,21 @@ async function main() {
       stderrRef.text += chunk.toString("utf8");
     });
 
-    watchdogTimer = setInterval(() => enforceRuntimeBudgets(null, null), 1000);
+    watchdogTimer = setInterval(() => enforceRuntimeBudgets(), 1000);
     watchdogTimer.unref();
+
+    // Pre-flight free disk space check before starting workload.
+    const initialFreeDisk = measureFreeDiskBytes(stateDir);
+    if (initialFreeDisk === null) {
+      triggerAbort(
+        "RESOURCE_MONITOR_UNAVAILABLE",
+        `Failed to query free disk space via fs.statfsSync(${stateDir})`
+      );
+      runCtx.checkAborted();
+    }
+    minObservedFreeDiskBytes = initialFreeDisk;
+    enforceRuntimeBudgets({ freeDiskBytes: initialFreeDisk });
+    runCtx.checkAborted();
 
     const client = new KernelClient({ stateDir });
     console.error(`[p2-baseline] waiting for daemon readiness (pid=${daemon.pid})...`);
@@ -1015,18 +1163,41 @@ async function main() {
 
     let samplingInFlight = false;
     const takeSample = async (phase) => {
-      if (samplingInFlight) return;
+      if (samplingInFlight || stoppingDaemon || abortState.aborted) return;
       samplingInFlight = true;
       try {
         const clientMem = process.memoryUsage();
         const daemonMem = await sampleDaemonMemory(daemon?.pid);
         const diskBytes = measureDirBytes(stateDir);
+        const freeDiskBytes = measureFreeDiskBytes(stateDir);
         if (diskBytes > peakDiskBytes) peakDiskBytes = diskBytes;
+        if (
+          typeof freeDiskBytes === "number" &&
+          (minObservedFreeDiskBytes === null || freeDiskBytes < minObservedFreeDiskBytes)
+        ) {
+          minObservedFreeDiskBytes = freeDiskBytes;
+        }
+
         const daemonPrimary =
           process.platform === "win32" ? daemonMem?.workingSetBytes : daemonMem?.rssBytes;
-        const combinedMem =
-          typeof daemonPrimary === "number" ? clientMem.rss + daemonPrimary : clientMem.rss;
 
+        // Fail-closed: if daemon memory or free-disk monitoring fails while daemon is active, abort immediately.
+        if (
+          !stoppingDaemon &&
+          !abortState.aborted &&
+          (typeof daemonPrimary !== "number" ||
+            !Number.isFinite(daemonPrimary) ||
+            daemonPrimary <= 0 ||
+            freeDiskBytes === null)
+        ) {
+          triggerAbort(
+            "RESOURCE_MONITOR_UNAVAILABLE",
+            `Critical resource sampling failed (daemonPrimary=${daemonPrimary}, freeDiskBytes=${freeDiskBytes}); fail-closed`
+          );
+          return;
+        }
+
+        const combinedMem = clientMem.rss + daemonPrimary;
         resourceSamples.push({
           tSec: Number((Number(process.hrtime.bigint() - wallStart) / 1e9).toFixed(3)),
           phase,
@@ -1035,8 +1206,15 @@ async function main() {
           daemon: daemonMem,
           combinedMemoryBytes: combinedMem,
           stateDirBytes: diskBytes,
+          freeDiskBytes,
         });
-        enforceRuntimeBudgets(diskBytes, combinedMem);
+        enforceRuntimeBudgets({
+          diskBytes,
+          freeDiskBytes,
+          combinedMemBytes: combinedMem,
+          daemonHandles: daemonMem?.handles ?? null,
+          daemonThreads: daemonMem?.threads ?? null,
+        });
       } finally {
         samplingInFlight = false;
       }
@@ -1273,8 +1451,10 @@ async function main() {
     await ensureCleanup();
   }
 
-  const cleanupVerified = !fs.existsSync(runDir);
-  const noOrphanDaemon = exitStopResult ? !exitStopResult.pidAliveAfterStop : true;
+  const cleanupVerified = !fs.existsSync(runDir) && cleanupErrors.length === 0;
+  const noOrphanDaemon = exitStopResult
+    ? exitStopResult.exitedCleanly && !exitStopResult.pidAliveAfterStop
+    : true;
   const totalWallSec = Number((Number(process.hrtime.bigint() - wallStart) / 1e9).toFixed(3));
 
   const clientRssSeries = resourceSamples.map((s) => s.clientRssBytes);
@@ -1378,6 +1558,9 @@ async function main() {
     },
     "P2-RPT-02_workload_and_budget": {
       profile: profile.name,
+      budgetApproval:
+        args.budgetApproved ??
+        "SMOKE_DEFAULT_LIGHTWEIGHT (self-check only; not a formal L1-L4 budget sign-off)",
       seed: profile.seed,
       control: profile.control,
       data: profile.data,
@@ -1411,6 +1594,7 @@ async function main() {
       stateDirPeakBytes: peakDiskBytes,
       stateDirEndBytes: endDiskBytes,
       netGrowthBytes: endDiskBytes - startDiskBytes,
+      minObservedFreeDiskBytes,
       forcedGcReclaimOverlap:
         "NOT MEASURED (BLOCKED: ABI 1.0 has no forced-GC route; real >=1h retention expiry requires dedicated L3/GC window)",
     },
@@ -1426,6 +1610,7 @@ async function main() {
       formalBaselineVerdict,
       stopReason: abortState.aborted ? abortState : null,
       unexpectedError,
+      cleanupErrors,
       integrityEvidence: integrityEvidenceAll,
       behavioralExitChecks: behavioralChecks,
       caseStatuses: {
