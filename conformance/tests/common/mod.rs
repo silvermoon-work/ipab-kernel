@@ -463,7 +463,12 @@ impl DaemonProcess {
             panic!("failed to spawn ipab-kernel at {}: {e}", bin.display());
         });
 
-        let deadline = Instant::now() + Duration::from_secs(10);
+        let start = Instant::now();
+        let deadline = start + Duration::from_secs(10);
+        let mut probe_count: u32 = 0;
+        let mut last_err = String::from("state_dir not yet created");
+        let ping_req = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+
         let socket_path = loop {
             if let Some(status) = child.try_wait().expect("poll ipab-kernel child") {
                 let mut stderr_buf = String::new();
@@ -477,6 +482,24 @@ impl DaemonProcess {
                 );
             }
 
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                let _ = child.kill();
+                let _ = child.wait();
+                let mut stderr_buf = String::new();
+                if let Some(mut err) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = err.read_to_string(&mut stderr_buf);
+                }
+                panic!(
+                    "timed out waiting for ipab-kernel readiness at {} (elapsed={:?}, probes={}, last_err={})\nstderr:\n{stderr_buf}",
+                    opts.state_dir.display(),
+                    start.elapsed(),
+                    probe_count,
+                    last_err
+                );
+            }
+
             if opts.state_dir.is_dir() {
                 let endpoint = derive_endpoint_path(&opts.state_dir);
                 #[cfg(unix)]
@@ -485,29 +508,46 @@ impl DaemonProcess {
                 let ready_to_probe = true;
 
                 if ready_to_probe {
-                    if let Ok(mut stream) = connect_ipc(&endpoint).await {
-                        let ping_req = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
-                        if stream.write_all(ping_req).await.is_ok() && stream.flush().await.is_ok()
-                        {
-                            if let Ok(resp) = try_read_http_response(&mut stream).await {
-                                if resp.status == 200 {
-                                    break endpoint;
-                                }
-                            }
+                    probe_count += 1;
+                    let probe_fut = async {
+                        let mut stream = connect_ipc(&endpoint)
+                            .await
+                            .map_err(|e| format!("connect error: {e}"))?;
+                        stream
+                            .write_all(ping_req)
+                            .await
+                            .map_err(|e| format!("write error: {e}"))?;
+                        stream
+                            .flush()
+                            .await
+                            .map_err(|e| format!("flush error: {e}"))?;
+                        let resp = try_read_http_response(&mut stream)
+                            .await
+                            .map_err(|e| format!("http read error: {e}"))?;
+                        if resp.status == 200 {
+                            Ok(())
+                        } else {
+                            Err(format!("unexpected HTTP status {}", resp.status))
+                        }
+                    };
+                    match tokio::time::timeout(remaining, probe_fut).await {
+                        Ok(Ok(())) => break endpoint,
+                        Ok(Err(err)) => last_err = err,
+                        Err(_) => {
+                            last_err =
+                                format!("probe timed out within remaining budget ({remaining:?})");
                         }
                     }
+                } else {
+                    last_err = format!("endpoint {} does not exist yet", endpoint.display());
                 }
             }
 
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!(
-                    "timed out waiting for ipab-kernel readiness at {}",
-                    opts.state_dir.display()
-                );
+            let sleep_for =
+                Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now()));
+            if !sleep_for.is_zero() {
+                tokio::time::sleep(sleep_for).await;
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
         };
 
         Self {

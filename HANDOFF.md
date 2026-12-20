@@ -15,6 +15,7 @@
   - Office PC PMO 接手规范与现状台账（2026-12-20）：[docs/handoffs/pmo-takeover-2026-12-20.md](./docs/handoffs/pmo-takeover-2026-12-20.md)
   - P1 App SDK ABI 1.0 草案深度架构评审：[docs/handoffs/p1-sdk-abi-draft-arch-review.md](./docs/handoffs/p1-sdk-abi-draft-arch-review.md)
   - Windows 11 x64 三仓独立基线 QA 实测报告（2026-12-20）：[docs/handoffs/windows-baseline-qa-2026-12-20.md](./docs/handoffs/windows-baseline-qa-2026-12-20.md)
+  - Windows 11 x64 E2E 排障裁决报告（2026-12-20）：[docs/handoffs/windows-e2e-root-cause-2026-12-20.md](./docs/handoffs/windows-e2e-root-cause-2026-12-20.md)
   - P0 Hardening 证据台账：[docs/handoffs/hardening-ledger.md](./docs/handoffs/hardening-ledger.md)
   - Owner 签字决策记录：[docs/decisions-for-owner-review.md](./docs/decisions-for-owner-review.md)
 - **已签发 Test Plans（APPROVED FOR TDD）**：
