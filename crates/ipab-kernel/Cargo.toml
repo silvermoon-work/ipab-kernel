@@ -6,6 +6,9 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+fault-injection = []
+
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
@@ -38,6 +41,7 @@ windows-sys.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+ipab-kernel = { path = ".", features = ["fault-injection"] }
 tempfile.workspace = true
 
 [lints]

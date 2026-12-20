@@ -624,6 +624,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ipab-kernel",
  "ipab-protocol",
  "ipab-session",
  "ipab-store",

@@ -22,6 +22,40 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::events::EventBus;
 
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustApplyFaultPoint {
+    /// Immediately before the durable `TrustStore::apply_with_outcome` SQLite transaction runs.
+    BeforeCommit,
+    /// Immediately after `TrustStore::apply_with_outcome` durably commits (`outcome.changed`),
+    /// before `EventBus::publish` appends `trust.changed`.
+    AfterCommitBeforePublish,
+}
+
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct TrustApplyFaultHook(Arc<dyn Fn(TrustApplyFaultPoint) + Send + Sync>);
+
+#[cfg(feature = "fault-injection")]
+impl TrustApplyFaultHook {
+    pub fn new(f: impl Fn(TrustApplyFaultPoint) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub(crate) fn fire(&self, point: TrustApplyFaultPoint) {
+        (self.0)(point);
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+impl std::fmt::Debug for TrustApplyFaultHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TrustApplyFaultHook(..)")
+    }
+}
+
 /// Serialized, fail-closed gate around the isolated [`TrustStore`].
 ///
 /// Serializes `trust.install`, `trust.apply`, and `session.start` final launch
@@ -34,6 +68,8 @@ pub struct TrustGate {
     store: Arc<AsyncMutex<Result<TrustStore, TrustError>>>,
     local_device_id: Id,
     events: Arc<EventBus>,
+    #[cfg(feature = "fault-injection")]
+    apply_fault_hook: Option<TrustApplyFaultHook>,
 }
 
 impl TrustGate {
@@ -47,7 +83,16 @@ impl TrustGate {
             store: Arc::new(AsyncMutex::new(store)),
             local_device_id,
             events,
+            #[cfg(feature = "fault-injection")]
+            apply_fault_hook: None,
         }
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn with_apply_fault_hook(mut self, hook: Option<TrustApplyFaultHook>) -> Self {
+        self.apply_fault_hook = hook;
+        self
     }
 
     pub fn inspect(&self) -> Result<Authority, TrustError> {
@@ -81,8 +126,16 @@ impl TrustGate {
     pub fn apply(&self, req: &TrustApplyRequest) -> Result<TrustApplyResponse, TrustError> {
         let guard = self.store.blocking_lock();
         let store = guard.as_ref().map_err(Clone::clone)?;
+        #[cfg(feature = "fault-injection")]
+        if let Some(hook) = &self.apply_fault_hook {
+            hook.fire(TrustApplyFaultPoint::BeforeCommit);
+        }
         let (resp, outcome) = store.apply_with_outcome(req)?;
         if outcome.changed {
+            #[cfg(feature = "fault-injection")]
+            if let Some(hook) = &self.apply_fault_hook {
+                hook.fire(TrustApplyFaultPoint::AfterCommitBeforePublish);
+            }
             self.events
                 .publish(EventPayload::TrustChanged(TrustChangedEvent {
                     revision: U64::new(outcome.revision),

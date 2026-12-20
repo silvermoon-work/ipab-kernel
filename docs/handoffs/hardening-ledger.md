@@ -1,0 +1,123 @@
+# PMO Hardening Ledger
+
+This ledger tracks **Kernel Hardening & Integration Readiness** against the frozen
+ABI: zero network, one content tree, no new kernel functionality. A closed round
+is acceptance of its stated invariant, not blanket hardening or release approval.
+
+## Iteration protocol
+
+Each round selects one falsifiable invariant and records its ABI clauses,
+pre-state, controlled fault points, expected observations, reproducible command
+and seeds. Independent testing preserves counterexamples before classifying them
+as implementation defects, test assumptions, upper-layer problems or specification
+gaps. Only confirmed defects receive an authorized minimal production fix;
+rerun the original counterexample before regression. Specification ambiguity goes
+to architecture review, never to weakened assertions. Independent QA records the
+commit baseline, platform, observed results, disposition and uncovered boundaries.
+Keep deterministic short regressions in daily CI; run long stress separately.
+Close on evidence when no defect is found, without manufacturing production changes.
+
+## Round 1 — P0-1a: `trust.changed` commit-boundary interruption
+
+### Identity and scope
+
+- **Date:** 2026-12-20.
+- **Baseline:** `v0.3.0`, commit `82f597b873fbd9896e6decb3c738e0dc4261b0e9`
+  (`82f597b`; the tag's peeled commit, not its annotated-tag object).
+- **Owners:** PMO records closure; implementation/fault-injection thread supplies
+  the harness; Chief Architect reviews validity; independent QA reruns acceptance.
+- **Closure commit subject:** `test(hardening): close Round 1 (P0-1a) trust.changed commit-boundary fault injection`.
+  The commit containing this entry identifies the accepted harness and evidence.
+- **Artifact:** `crates/ipab-kernel/tests/hardening_p0_1a.rs`.
+- **Platform tested:** macOS 27.0.1 (26A434), arm64 / `aarch64-apple-darwin`.
+- **Rust:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, LLVM 23.1.5;
+  separate all-target MSRV check with Rust 1.85.0.
+- **Node:** v26.15.1 for actual bundle/session launch checks.
+
+### Falsifiable invariant and specification
+
+At a quiescent approved state with revision **R = 2**, interrupt a fresh
+revocation at a controlled boundary. Caller loss cannot retract a durable mutation
+or suppress its publication in a surviving boot. A process crash after commit
+must preserve revision **R+1 = 3** and deny subsequent launch after restart, without
+promising old-boot event replay. A pre-commit crash must preserve **R**, the approval
+and successful launch, with no fictitious `trust.changed`.
+
+Applicable clauses in [ABI 1.0](../../spec/kernel-abi-1.0.md):
+§2 (caller cancellation cannot retract committed effects), §6 (durability before
+unified-ring publication, shared serialization lock, checkpoint watermarks,
+per-boot cursors and reconciliation), §7 (durable trust state and final launch
+authorization), and §8 (`403 trust.untrusted`, `409 events.invalidCursor`).
+Related [test-plan](../test-plans/trust-changed-sse.md) cases: TRU-06,
+KER-01/03/04/07 and CON-07, scoped to the observations below.
+
+### Pre-state, fault controls and observed results
+
+Each path uses an isolated state directory, a signed initial roster containing the
+local device, an uploaded Node bundle and a committed approval. Public trust
+queries establish R = 2 and a trusted verdict; a healthy SSE checkpoint establishes
+the old-boot watermark. Fixed signing seeds are **41 / 42 / 43** for A / B / C.
+Hooks pause immediately before `TrustStore::apply_with_outcome`, or immediately
+after its changed transaction returns and before `EventBus::publish`.
+
+| Path | Controlled fault and expected observation | Independently observed |
+| --- | --- | --- |
+| A (seed 41) | Drop caller HTTP/UDS connection at post-commit/pre-publish; resume surviving worker. | **PASS:** boundary hit once; paused fresh SSE checkpoint unchanged; exactly one `trust.changed` at next sequence, revision 3, epoch/generation 1; subsequent checkpoint fences that sequence; inspect/list/evaluate agree; launch denied with `403 trust.untrusted`. |
+| B (seed 42) | Real child-process SIGKILL at post-commit/pre-publish; restart exact same state directory. | **PASS:** signal confirmed SIGKILL; old SSE reaches EOF without trust event; durable revision 3 and revoked verdict survive; launch denied; boot changes; old cursor rejected with `409 events.invalidCursor`; fresh checkpoint has new boot, sequence 0, no cross-boot replay. |
+| C (seed 43, control) | Real child-process SIGKILL before the revocation transaction begins; restart same directory. | **PASS:** pre-commit boundary and unchanged live checkpoint observed; no trust event before EOF; revision remains 2, one approval record and trusted verdict survive; actual session launch succeeds. |
+
+**Exact reproduction command:**
+
+```sh
+cargo test -p ipab-kernel --test hardening_p0_1a -- --nocapture
+```
+
+Observed: **3 passed, 0 failed, 1 ignored**, in **0.77 s**; Paths A/B/C:
+**3/3 PASS**. The ignored entry is the child-daemon runner, explicitly invoked
+with `--ignored --exact` by B and C, not an unexecuted acceptance path.
+No failing counterexample was observed.
+
+### Independent acceptance gates
+
+All commands below exited **0** on the platform above:
+
+| Exact command | Observed result |
+| --- | --- |
+| `cargo test -p ipab-kernel --test hardening_p0_1a -- --nocapture` | 3 passed, 0 failed, 1 child helper ignored. |
+| `cargo fmt --all -- --check` | PASS. |
+| `cargo check --workspace` | PASS with default production features; no `fault-injection` flag. |
+| `cargo clippy --workspace --all-targets -- -D warnings` | PASS, no warnings. |
+| `cargo build -p ipab-kernel && cargo test --workspace` | Build PASS; **348 passed, 0 failed, 2 ignored**, including all seven native conformance suites (4/4/3/2/7/3/2). Ignored entries: the opt-in 10 GiB stress test and the spawned child helper. |
+| `cargo +1.85.0 check --workspace --all-targets` | PASS. |
+
+`git diff --check` also passed. The full workspace run independently repeated
+Paths A/B/C: 3 passed, 0 failed, 1 helper ignored, in 0.80 s.
+
+### Classification and disposition
+
+**CLOSED — NO PRODUCTION DEFECT.** No production fix or production behavior
+change was necessary: **zero production code changes** in the default-feature
+build. Source additions are feature-gated test instrumentation only;
+`fault-injection` is non-default and enabled by the self dev-dependency for tests.
+The manifest-coupled `Cargo.lock` update records that dev-dependency.
+The deterministic short regression is retained by the existing CI
+`cargo test --workspace` on Unix; no long stress test was added to daily CI.
+
+### Uncovered boundaries and queue
+
+- This QA evidence is **native macOS arm64 only**. New CI is triggered by the
+  closure push; Linux/Windows results are not claimed here.
+- `hardening_p0_1a.rs` is `#![cfg(unix)]`: native Windows `TerminateProcess`
+  commit-boundary fault injection remains an **explicit uncovered boundary**.
+  Windows CI compilation or a zero-test run does not close it.
+- Path A proves caller transport loss, **not forced cancellation of the handler
+  future**: the bounded HTTP reader masks post-body EOF and the independent
+  blocking worker resumes. The assertions are not weakened to claim cancellation.
+- Path C kills before transaction entry; it does not inject failure inside SQLite
+  commit, fsync, disk exhaustion, corruption, power loss or storage-controller loss.
+- This round covers `trust.apply` revocation, not matching `trust.install` roster
+  boundaries, all lock interleavings or sustained subscriber backpressure.
+- **Next queued P0 items:** **P0-1b** (deterministic revocation/roster-contraction
+  versus launch orderings), **P0-1c** (slow trust subscribers), then **P0-2**
+  (content/receipt multi-path CAS, crash and concurrent-GC closure preservation).
+  Dedicated 10 GiB stress remains separate and budget-dependent.
