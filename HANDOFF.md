@@ -14,6 +14,7 @@
 - **仓内最新 PMO 接手台账、评审与 QA 记录**：
   - Office PC PMO 接手规范与现状台账（2026-12-20）：[docs/handoffs/pmo-takeover-2026-12-20.md](./docs/handoffs/pmo-takeover-2026-12-20.md)
   - P1 App SDK ABI 1.0 草案深度架构评审：[docs/handoffs/p1-sdk-abi-draft-arch-review.md](./docs/handoffs/p1-sdk-abi-draft-arch-review.md)
+  - P1 SDK B-01 / B-02 独立 QA（2026-12-20，Windows x64 PASS，具备 READY FOR JOINT REVIEW 技术条件）：[docs/handoffs/p1-sdk-b01-b02-qa-2026-12-20.md](./docs/handoffs/p1-sdk-b01-b02-qa-2026-12-20.md)
   - Windows 11 x64 三仓独立基线 QA 实测报告（2026-12-20）：[docs/handoffs/windows-baseline-qa-2026-12-20.md](./docs/handoffs/windows-baseline-qa-2026-12-20.md)
   - Windows 11 x64 E2E 排障裁决报告（2026-12-20）：[docs/handoffs/windows-e2e-root-cause-2026-12-20.md](./docs/handoffs/windows-e2e-root-cause-2026-12-20.md)
   - P2 Baseline Collector 与 Windows 探针独立 QA（2026-12-20，指定范围 PASS，正式基线未运行）：[docs/handoffs/p2-baseline-and-win-probe-qa-2026-12-20.md](./docs/handoffs/p2-baseline-and-win-probe-qa-2026-12-20.md)
