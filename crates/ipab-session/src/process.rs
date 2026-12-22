@@ -371,6 +371,16 @@ fn terminate_and_reap_windows_process(
     Ok(())
 }
 
+/// Windows creation flags for supervised Node runtime child processes:
+/// - `CREATE_SUSPENDED`: prevents any code execution or descendant spawn before
+///   token restriction and Job Object containment are established (W01/W02).
+/// - `CREATE_NO_WINDOW`: suppresses console / Windows Terminal window popups.
+#[cfg(windows)]
+const WINDOWS_SUPERVISED_CREATION_FLAGS: u32 = {
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+    CREATE_SUSPENDED | CREATE_NO_WINDOW
+};
+
 /// Handle to a running supervised OS process tree.
 #[derive(Debug)]
 pub struct SupervisedProcess {
@@ -397,10 +407,11 @@ impl SupervisedProcess {
 
         #[cfg(windows)]
         {
-            use windows_sys::Win32::System::Threading::CREATE_SUSPENDED;
             // Start suspended so zero application instructions or descendant spawns
-            // can execute before Job Object containment is established (W01/W02).
-            cmd.creation_flags(CREATE_SUSPENDED).kill_on_drop(true);
+            // can execute before Job Object containment is established (W01/W02),
+            // and suppress console window creation (CREATE_NO_WINDOW).
+            cmd.creation_flags(WINDOWS_SUPERVISED_CREATION_FLAGS)
+                .kill_on_drop(true);
         }
 
         #[cfg(unix)]
@@ -560,4 +571,71 @@ fn map_exit_status(status: std::io::Result<ExitStatus>, forced_kill: bool) -> Ex
         }
     }
     Exit::Unknown
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    #[test]
+    fn windows_supervised_creation_flags_include_no_window_and_suspended() {
+        assert_eq!(CREATE_NO_WINDOW, 0x0800_0000);
+        assert_ne!(
+            WINDOWS_SUPERVISED_CREATION_FLAGS & CREATE_NO_WINDOW,
+            0,
+            "supervised Windows child processes must set CREATE_NO_WINDOW"
+        );
+        assert_ne!(
+            WINDOWS_SUPERVISED_CREATION_FLAGS & CREATE_SUSPENDED,
+            0,
+            "supervised Windows child processes must start CREATE_SUSPENDED for Job Object containment"
+        );
+        assert_eq!(
+            WINDOWS_SUPERVISED_CREATION_FLAGS,
+            CREATE_SUSPENDED | CREATE_NO_WINDOW
+        );
+    }
+
+    #[tokio::test]
+    async fn windows_supervised_spawn_preserves_pipes_and_job_kill_with_no_window() {
+        let runtime = crate::runtime::discover_and_validate_node(
+            &crate::runtime::NodeDiscoveryConfig::from_env(None, None),
+        )
+        .expect("Node >= 22 runtime required for Windows supervision regression test");
+
+        let tmp = tempfile::tempdir().expect("create tempdir");
+        let entry = tmp.path().join("index.mjs");
+        std::fs::write(
+            &entry,
+            "process.stdout.write('ready:' + Boolean(process.stdout.isTTY) + '\\n');\n\
+             setInterval(() => {}, 60000);\n",
+        )
+        .expect("write entry script");
+
+        let mut proc = SupervisedProcess::spawn(SpawnSpec {
+            node_path: runtime.path,
+            entry_path: entry,
+            workspace_dir: tmp.path().to_path_buf(),
+            argv: vec![],
+            instance_endpoint: r"\\.\pipe\ipab-test-no-window".to_string(),
+        })
+        .expect("spawn supervised Windows child process");
+
+        let stdout = proc.take_stdout().expect("stdout pipe");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line))
+            .await
+            .expect("timed out waiting for child stdout")
+            .expect("read child stdout");
+        assert_eq!(line, "ready:false\n");
+
+        proc.kill_tree().expect("terminate Job Object");
+        let exit = tokio::time::timeout(Duration::from_secs(5), proc.wait_exit(true))
+            .await
+            .expect("timed out waiting for child exit");
+        assert_eq!(exit, Exit::Killed);
+    }
 }

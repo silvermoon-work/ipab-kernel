@@ -1362,7 +1362,10 @@ async fn stop_and_await_session_exit(endpoint: &Endpoint, session_id: &Id) {
     )
     .await;
 
-    for _ in 0..80 {
+    // Default `SessionConfig::stop_grace` is 5s; allow 8s (160 × 50ms) so fast
+    // `CREATE_NO_WINDOW` child spawns on high-resolution Windows timers do not
+    // time out before the 5s grace deadline fires.
+    for _ in 0..160 {
         let snap: Snapshot = post_control(
             endpoint,
             "/v1/session/inspect",

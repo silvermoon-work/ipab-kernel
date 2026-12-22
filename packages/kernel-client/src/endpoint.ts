@@ -122,6 +122,7 @@ try {
     ["-NoProfile", "-NonInteractive", "-Command", psScript],
     {
       encoding: "utf8",
+      windowsHide: true,
       env: { ...process.env, IPAB_STATE_DIR_INPUT: stateDir },
     }
   ).trim();
