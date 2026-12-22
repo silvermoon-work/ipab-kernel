@@ -8,6 +8,7 @@ import {
   PLATFORM_PACKAGES,
   resolveKernelBinaryPath,
   resolvePlatformPackageName,
+  spawnKernel,
 } from "../dist/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -248,6 +249,24 @@ describe("@ipab/kernel platform resolution (P03, P04, P05)", () => {
         }),
       /@ipab\/kernel-darwin-arm64/
     );
+  });
+
+  it("spawns binary with piped stdio and default windowsHide without error", async () => {
+    const child = spawnKernel(["-e", "process.stdout.write('ok')"], {
+      binaryPath: process.execPath,
+      stdio: "pipe",
+    });
+    let stdout = "";
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    const code = await new Promise((resolve, reject) => {
+      child.on("error", reject);
+      child.on("exit", (exitCode) => resolve(exitCode));
+    });
+    assert.equal(code, 0);
+    assert.equal(stdout, "ok");
   });
 });
 

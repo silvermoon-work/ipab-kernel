@@ -201,13 +201,21 @@ fn check_executable_file(path: &Path, origin: NodeDiscoverySource) -> Result<(),
     Ok(())
 }
 
+/// Windows process creation flags for short-lived Node probes (`node --version`).
+#[cfg(windows)]
+const WINDOWS_NODE_CREATION_FLAGS: u32 = windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
 /// Keep the version probe and launched runtime on the same minimal OS environment.
 pub(crate) fn node_command(path: &Path) -> Command {
     let mut cmd = Command::new(path);
     cmd.env_clear();
     #[cfg(windows)]
-    if let Some(root) = std::env::var_os("SystemRoot") {
-        cmd.env("SystemRoot", root);
+    {
+        use std::os::windows::process::CommandExt;
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        cmd.creation_flags(WINDOWS_NODE_CREATION_FLAGS);
     }
     cmd
 }
@@ -561,6 +569,15 @@ mod tests {
         assert!(msg.contains("Node.js >= 22"));
         assert!(msg.contains("--node-bin"));
         assert!(msg.contains(ENV_IPAB_NODE_BIN));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_node_command_uses_create_no_window() {
+        assert_eq!(
+            WINDOWS_NODE_CREATION_FLAGS, 0x0800_0000,
+            "Windows node probes must set CREATE_NO_WINDOW (0x08000000)"
+        );
     }
 
     #[cfg(unix)]

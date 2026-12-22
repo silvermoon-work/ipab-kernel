@@ -206,6 +206,7 @@ export function spawnKernel(
   const resolved = binaryPath ?? resolveKernelBinaryPath({ env: spawnOptions.env ?? process.env });
   return spawn(resolved, [...args], {
     stdio: "inherit",
+    windowsHide: true,
     ...spawnOptions,
   });
 }
