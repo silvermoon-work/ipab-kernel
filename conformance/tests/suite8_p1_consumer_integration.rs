@@ -2221,10 +2221,8 @@ rl.on("line", (line) => {
             "content.headChanged" => {
                 content_count += 1;
             }
-            "events.checkpoint" => {
-                if cur.sequence().get() >= fence.cursor.sequence().get() {
-                    saw_covering_checkpoint = true;
-                }
+            "events.checkpoint" if cur.sequence().get() >= fence.cursor.sequence().get() => {
+                saw_covering_checkpoint = true;
             }
             _ => {}
         }
