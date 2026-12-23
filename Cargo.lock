@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-conformance"
-version = "0.3.0"
+version = "0.3.1-rc.0"
 dependencies = [
  "base64",
  "cid",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-kernel"
-version = "0.3.0"
+version = "0.3.1-rc.0"
 dependencies = [
  "base64",
  "bytes",
@@ -645,7 +645,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-protocol"
-version = "0.3.0"
+version = "0.3.1-rc.0"
 dependencies = [
  "base64",
  "cid",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-session"
-version = "0.3.0"
+version = "0.3.1-rc.0"
 dependencies = [
  "base64",
  "cid",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-store"
-version = "0.3.0"
+version = "0.3.1-rc.0"
 dependencies = [
  "cid",
  "hex",
@@ -699,7 +699,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-trust"
-version = "0.3.0"
+version = "0.3.1-rc.0"
 dependencies = [
  "base64",
  "cid",

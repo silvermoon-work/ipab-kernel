@@ -26,7 +26,7 @@ jobs:
         run: |
           test "$GITHUB_REF_TYPE" = tag
           test "$GITHUB_REF_NAME" = "v$(node -p 'require("./packages/kernel/package.json").version')"
-          npm ci
+          npm install --omit=optional --no-package-lock --no-audit --no-fund
           npm run build
           npm run typecheck
           npm run test:unit
@@ -146,8 +146,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          prerelease_args=()
+          if [[ "${GITHUB_REF_NAME#v}" == *-* ]]; then
+            prerelease_args=(--prerelease)
+          fi
           gh release create "${GITHUB_REF_NAME}" release-assets/* \
             --title "ipab-kernel ${GITHUB_REF_NAME}" \
+            "${prerelease_args[@]}" \
             --generate-notes
 
   publish-npm-platforms:
@@ -171,6 +176,10 @@ jobs:
       - name: Publish all 6 platform binary packages with OIDC provenance
         run: |
           ver="${GITHUB_REF_NAME#v}"
+          dist_tag="latest"
+          if [[ "$ver" == *-rc.* ]]; then
+            dist_tag="rc"
+          fi
           for suffix in darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc win32-arm64-msvc; do
             tgz="./npm-bins/npm-bin-${suffix}/ipab-kernel-${suffix}-${ver}.tgz"
             test -s "$tgz"
@@ -181,7 +190,7 @@ jobs:
             if npm view "${pkg_name}@${ver}" version >/dev/null 2>&1; then
               echo "Skipping ${pkg_name}@${ver}: already published"
             else
-              npm publish "$tgz" --provenance --access public
+              npm publish "$tgz" --tag "$dist_tag" --provenance --access public
             fi
           done
 
@@ -213,9 +222,13 @@ jobs:
           for dir in packages/kernel packages/kernel-client; do
             pkg_name="$(node -p "require('./${dir}/package.json').name")"
             pkg_ver="$(node -p "require('./${dir}/package.json').version")"
+            dist_tag="latest"
+            if [[ "$pkg_ver" == *-rc.* ]]; then
+              dist_tag="rc"
+            fi
             if npm view "${pkg_name}@${pkg_ver}" version >/dev/null 2>&1; then
               echo "Skipping ${pkg_name}@${pkg_ver}: already published"
             else
-              (cd "$dir" && npm publish --provenance --access public)
+              (cd "$dir" && npm publish --tag "$dist_tag" --provenance --access public)
             fi
           done
