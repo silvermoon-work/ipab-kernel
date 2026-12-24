@@ -1,0 +1,6 @@
+title: IPAB Agent Skill
+description:
+  Agent Skills metadata and Markdown instructions with optional bundled
+  resources.
+entry: SKILL.md
+type: .bundle-type.yaml

@@ -4,11 +4,13 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  collectInternalRuntimeDependencies,
   fetchRegistryVersions,
   REQUIRED_CI_JOB_NAME,
   resolveReleaseTag,
   validateManifest,
   validateRegistryVersions,
+  verifyInternalDependenciesOnRegistry,
   verifyTsCiRun,
 } from "../publish-ts-gate.mjs";
 
@@ -40,6 +42,24 @@ describe("resolveReleaseTag", () => {
     assert.equal(res.isRc, true);
     assert.equal(res.baseVersion, "0.3.0");
     assert.equal(res.rcNumber, 1);
+  });
+
+  it("maps bundle-v and bundle-builder-v tags uniquely without prefix collision", () => {
+    const bundleRc = resolveReleaseTag("bundle-v0.3.0-rc.0");
+    assert.equal(bundleRc.packageName, "@ipab/bundle");
+    assert.equal(bundleRc.packageDir, "packages/bundle");
+    assert.equal(bundleRc.version, "0.3.0-rc.0");
+    assert.equal(bundleRc.distTag, "rc");
+
+    const builderRc = resolveReleaseTag("bundle-builder-v0.3.0-rc.0");
+    assert.equal(builderRc.packageName, "@ipab/bundle-builder");
+    assert.equal(builderRc.packageDir, "packages/bundle-builder");
+    assert.equal(builderRc.version, "0.3.0-rc.0");
+    assert.equal(builderRc.distTag, "rc");
+
+    const builderStable = resolveReleaseTag("bundle-builder-v0.3.0");
+    assert.equal(builderStable.distTag, "latest");
+    assert.equal(builderStable.isRc, false);
   });
 
   it("rejects unknown prefixes and non-canonical semver", () => {
@@ -218,6 +238,68 @@ describe("verifyTsCiRun", () => {
   });
 });
 
+describe("verifyInternalDependenciesOnRegistry", () => {
+  it("detects internal @ipab/* runtime/peer dependencies", () => {
+    const deps = collectInternalRuntimeDependencies({
+      dependencies: {
+        "@ipab/bundle": "0.3.0-rc.0",
+        multiformats: "14.0.5",
+      },
+    });
+    assert.deepEqual(deps, [
+      { field: "dependencies", name: "@ipab/bundle", spec: "0.3.0-rc.0" },
+    ]);
+  });
+
+  it("passes when internal dependency version is published on npm", async () => {
+    await verifyInternalDependenciesOnRegistry(
+      { dependencies: { "@ipab/bundle": "0.3.0-rc.0" } },
+      {
+        fetchImpl: async () => ({
+          ok: true,
+          status: 200,
+          json: async () => ({ versions: { "0.3.0-rc.0": {} } }),
+        }),
+      },
+    );
+  });
+
+  it("fails closed when internal dependency version is missing or registry errors", async () => {
+    await assert.rejects(
+      () =>
+        verifyInternalDependenciesOnRegistry(
+          { dependencies: { "@ipab/bundle": "0.3.0-rc.0" } },
+          {
+            fetchImpl: async () => ({
+              ok: true,
+              status: 200,
+              json: async () => ({ versions: { "0.1.0-rc.9": {} } }),
+            }),
+          },
+        ),
+      /not yet published on npm/,
+    );
+
+    await assert.rejects(
+      () =>
+        verifyInternalDependenciesOnRegistry(
+          { dependencies: { "@ipab/bundle": "^0.3.0-rc.0" } },
+          { fetchImpl: async () => ({ ok: true, status: 200 }) },
+        ),
+      /must pin an exact canonical version/,
+    );
+
+    await assert.rejects(
+      () =>
+        verifyInternalDependenciesOnRegistry(
+          { dependencies: { "@ipab/bundle": "0.3.0-rc.0" } },
+          { fetchImpl: async () => ({ ok: false, status: 503 }) },
+        ),
+      /HTTP 503/,
+    );
+  });
+});
+
 describe("publish-ts.yaml workflow invariants", () => {
   const workflowText = readFileSync(publishWorkflowPath, "utf8").replaceAll(
     "\r\n",
@@ -261,5 +343,11 @@ describe("publish-ts.yaml workflow invariants", () => {
       ),
       "publish job must only run on tag push, never on workflow_dispatch",
     );
+  });
+
+  it("registers bundle-v* and bundle-builder-v* tag triggers alongside app-protocol-v*", () => {
+    assert.ok(workflowText.includes('- "app-protocol-v*"'));
+    assert.ok(workflowText.includes('- "bundle-v*"'));
+    assert.ok(workflowText.includes('- "bundle-builder-v*"'));
   });
 });

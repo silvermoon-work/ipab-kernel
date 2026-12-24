@@ -1,0 +1,54 @@
+{
+  "name": "@ipab/bundle-builder",
+  "version": "0.3.0-rc.0",
+  "description": "Pure TypeScript deterministic UnixFS CAR builder for IPAB Content Bundles",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/silvermoon-work/ipab-kernel.git",
+    "directory": "packages/bundle-builder"
+  },
+  "homepage": "https://github.com/silvermoon-work/ipab-kernel#readme",
+  "bugs": {
+    "url": "https://github.com/silvermoon-work/ipab-kernel/issues"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./node": {
+      "types": "./dist/node.d.ts",
+      "import": "./dist/node.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\" && tsc --project tsconfig.build.json",
+    "typecheck": "tsc --project tsconfig.json --noEmit",
+    "lint-package": "publint --strict",
+    "test": "vitest run --root . --config ../vitest.config.mjs",
+    "test-coverage": "vitest run --root . --config ../vitest.config.mjs --coverage"
+  },
+  "dependencies": {
+    "@ipab/bundle": "0.3.0-rc.0",
+    "@ipld/car": "5.4.6",
+    "@ipld/dag-pb": "4.2.0",
+    "ipfs-unixfs": "13.1.2",
+    "ipfs-unixfs-importer": "17.1.1",
+    "multiformats": "14.0.5"
+  }
+}

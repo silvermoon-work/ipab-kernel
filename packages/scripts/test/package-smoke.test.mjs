@@ -72,6 +72,37 @@ describe("validateInstalledManifest", () => {
     );
   });
 
+  it("allows declared runtime dependencies when expectZeroDeps is false while still rejecting workspace/file leakage", () => {
+    assert.doesNotThrow(() =>
+      validateInstalledManifest(
+        {
+          name: "@ipab/bundle-builder",
+          version: "0.3.0-rc.0",
+          type: "module",
+          dependencies: { "@ipab/bundle": "0.3.0-rc.0" },
+        },
+        "@ipab/bundle-builder",
+        "0.3.0-rc.0",
+        { expectZeroDeps: false },
+      ),
+    );
+    assert.throws(
+      () =>
+        validateInstalledManifest(
+          {
+            name: "@ipab/bundle-builder",
+            version: "0.3.0-rc.0",
+            type: "module",
+            dependencies: { "@ipab/bundle": "file:../bundle" },
+          },
+          "@ipab/bundle-builder",
+          "0.3.0-rc.0",
+          { expectZeroDeps: false },
+        ),
+      /Workspace protocol leakage/,
+    );
+  });
+
   it("rejects workspace: protocol leakage", () => {
     assert.throws(
       () =>

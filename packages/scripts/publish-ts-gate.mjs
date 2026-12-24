@@ -9,6 +9,16 @@ export const PACKAGE_TAG_MAP = Object.freeze([
     packageDir: "packages/app-protocol",
     packageName: "@ipab/app-protocol",
   }),
+  Object.freeze({
+    prefix: "bundle-v",
+    packageDir: "packages/bundle",
+    packageName: "@ipab/bundle",
+  }),
+  Object.freeze({
+    prefix: "bundle-builder-v",
+    packageDir: "packages/bundle-builder",
+    packageName: "@ipab/bundle-builder",
+  }),
 ]);
 
 export const REQUIRED_CI_WORKFLOW = "ts-ci.yml";
@@ -261,6 +271,47 @@ export function verifyMainAncestry(
   }
 }
 
+export function collectInternalRuntimeDependencies(pkg) {
+  const internalNames = new Set(PACKAGE_TAG_MAP.map((e) => e.packageName));
+  const internalDeps = [];
+  for (const field of ["dependencies", "peerDependencies"]) {
+    const deps = pkg?.[field];
+    if (!deps || typeof deps !== "object") continue;
+    for (const [depName, spec] of Object.entries(deps)) {
+      if (internalNames.has(depName)) {
+        internalDeps.push({ field, name: depName, spec });
+      }
+    }
+  }
+  return internalDeps;
+}
+
+export async function verifyInternalDependenciesOnRegistry(
+  pkg,
+  { fetchImpl = fetch, registryUrl = "https://registry.npmjs.org" } = {},
+) {
+  const internalDeps = collectInternalRuntimeDependencies(pkg);
+  for (const dep of internalDeps) {
+    if (
+      typeof dep.spec !== "string" ||
+      (!STABLE_SEMVER_RE.test(dep.spec) && !RC_SEMVER_RE.test(dep.spec))
+    ) {
+      throw new Error(
+        `Internal ${dep.field}["${dep.name}"] must pin an exact canonical version (x.y.z or x.y.z-rc.n), got "${String(dep.spec)}".`,
+      );
+    }
+    const published = await fetchRegistryVersions(dep.name, {
+      fetchImpl,
+      registryUrl,
+    });
+    if (!published.includes(dep.spec)) {
+      throw new Error(
+        `Internal ${dep.field} "${dep.name}@${dep.spec}" is not yet published on npm; publish ${dep.name}@${dep.spec} first.`,
+      );
+    }
+  }
+}
+
 export async function runPublishGate({
   repoRoot,
   tag,
@@ -289,6 +340,8 @@ export async function runPublishGate({
     fetchImpl,
   });
   validateRegistryVersions(existingVersions, release);
+
+  await verifyInternalDependenciesOnRegistry(pkg, { fetchImpl });
 
   return {
     ...release,
