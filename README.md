@@ -42,3 +42,30 @@ Prebuilt single binaries are designed to be distributed via platform-scoped npm 
 cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
+
+## TypeScript Packages Workspace (`packages/`)
+
+This repository maintains **two independent npm dependency graphs**:
+
+- **Outer kernel workspace** (`package.json` + `package-lock.json`): owns `@ipab/kernel` and `@ipab/kernel-client` (`ci.yml`, `publish-npm.yaml`).
+- **Inner TS packages workspace** (`packages/package.json` + `packages/package-lock.json`, pinned to `packages/.node-version` and `npm@11.21.3`): owns pure-TypeScript protocol/library packages starting with `@ipab/app-protocol` (`ts-ci.yml`, `publish-ts.yaml`).
+
+Run all inner TS workspace checks from `packages/`:
+
+```bash
+cd packages
+npm ci
+npm run check
+```
+
+### Hard Dependency Boundaries
+
+`crates/*` (Rust microkernel) and `packages/kernel-client` must never depend on or import `@ipab/app-protocol`, `@ipab/bundle`, `@ipab/bundle-*`, or the inner TS workspace (`packages/package.json` / `packages/node_modules`). This boundary is enforced automatically by `npm run boundary-check` inside `ts-ci.yml`.
+
+### Independent TS Package Releases (`publish-ts.yaml`)
+
+Each inner TS package releases independently via npm OIDC Trusted Publishing (`environment: npm`, `id-token: write`, no stored `NPM_TOKEN`):
+
+- Tag pattern for `@ipab/app-protocol`: `app-protocol-v<x.y.z>` (dist-tag `latest`) or `app-protocol-v<x.y.z-rc.n>` (sequential from `rc.0`, dist-tag `rc`).
+- Manual `workflow_dispatch` on `publish-ts.yaml` is dry-run only and never publishes.
+- Before publishing the first `@ipab/app-protocol` release from this repository, the npm package owner must configure npm Trusted Publishing for `@ipab/app-protocol` pointing to `silvermoon-work/ipab-kernel`, workflow `publish-ts.yaml`, environment `npm`, and retire the legacy `silvermoon-work/ipab` publisher binding.

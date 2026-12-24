@@ -1,0 +1,42 @@
+{
+  "name": "@ipab/app-protocol",
+  "version": "0.3.0-rc.0",
+  "description": "Shared wire contracts, validation, strict JSON parsing, and limits for the IPAB Node App IPC protocol",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/silvermoon-work/ipab-kernel.git",
+    "directory": "packages/app-protocol"
+  },
+  "homepage": "https://github.com/silvermoon-work/ipab-kernel#readme",
+  "bugs": {
+    "url": "https://github.com/silvermoon-work/ipab-kernel/issues"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\" && tsc --project tsconfig.build.json",
+    "typecheck": "tsc --project tsconfig.json --noEmit",
+    "lint-package": "publint --strict",
+    "test": "vitest run --root . --config ../vitest.config.mjs",
+    "test-coverage": "vitest run --root . --config ../vitest.config.mjs --coverage"
+  }
+}

@@ -6,5 +6,7 @@
 .env.*
 node_modules/
 packages/*/dist/
+packages/*/coverage/
+packages/.cache/
 *.tsbuildinfo
 .test-tmp/
