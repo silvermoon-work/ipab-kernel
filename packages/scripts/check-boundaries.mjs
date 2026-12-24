@@ -116,15 +116,181 @@ function parseNpmAliasTarget(spec) {
   return atIdx === -1 ? rest : rest.slice(0, atIdx);
 }
 
+const TS_SOURCE_EXT_FALLBACKS = new Map([
+  [".js", [".ts", ".tsx", ".d.ts"]],
+  [".jsx", [".tsx", ".ts"]],
+  [".mjs", [".mts", ".d.mts"]],
+  [".cjs", [".cts", ".d.cts"]],
+]);
+
+const EXTENSION_RESOLUTION_ORDER = [
+  ".ts",
+  ".tsx",
+  ".mts",
+  ".cts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+];
+
 function parseLocalNpmSpec(spec, fromDir) {
   if (typeof spec !== "string") return null;
-  if (spec.startsWith("file:")) {
-    return path.resolve(fromDir, spec.slice(5));
+  const trimmed = spec.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("file://")) {
+    try {
+      return path.resolve(fileURLToPath(trimmed));
+    } catch {
+      return null;
+    }
   }
-  if (spec.startsWith("link:")) {
-    return path.resolve(fromDir, spec.slice(5));
+  if (trimmed.startsWith("file:")) {
+    return path.resolve(fromDir, trimmed.slice(5));
+  }
+  if (trimmed.startsWith("link:")) {
+    return path.resolve(fromDir, trimmed.slice(5));
+  }
+  if (
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
+    trimmed.startsWith(".\\") ||
+    trimmed.startsWith("..\\") ||
+    trimmed.startsWith("/") ||
+    /^[a-zA-Z]:[/\\]/.test(trimmed)
+  ) {
+    return path.resolve(fromDir, trimmed);
   }
   return null;
+}
+
+function stripSpecifierQueryAndHash(specifier) {
+  const queryIdx = specifier.indexOf("?");
+  const hashIdx = specifier.indexOf("#");
+  let end = specifier.length;
+  if (queryIdx !== -1 && queryIdx < end) end = queryIdx;
+  if (hashIdx !== -1 && hashIdx < end) end = hashIdx;
+  return specifier.slice(0, end);
+}
+
+function parseLocalModuleSpecifier(specifier, sourceDir) {
+  if (typeof specifier !== "string") return null;
+  const clean = stripSpecifierQueryAndHash(specifier.trim());
+  if (!clean) return null;
+  if (clean.startsWith("file://")) {
+    try {
+      return path.resolve(fileURLToPath(clean));
+    } catch {
+      return null;
+    }
+  }
+  if (clean.startsWith(".") || clean.startsWith("/")) {
+    return path.resolve(sourceDir, clean);
+  }
+  return null;
+}
+
+function isExistingFile(filePath) {
+  try {
+    return existsSync(filePath) && statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isExistingDirectory(dirPath) {
+  try {
+    return existsSync(dirPath) && statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function collectPackageExportStrings(exportsField, out) {
+  if (typeof exportsField === "string") {
+    out.push(exportsField);
+    return;
+  }
+  if (Array.isArray(exportsField)) {
+    for (const item of exportsField) {
+      collectPackageExportStrings(item, out);
+    }
+    return;
+  }
+  if (exportsField && typeof exportsField === "object") {
+    for (const value of Object.values(exportsField)) {
+      collectPackageExportStrings(value, out);
+    }
+  }
+}
+
+function resolveSingleFileTarget(candidatePath) {
+  if (isExistingFile(candidatePath)) return candidatePath;
+  const ext = path.extname(candidatePath).toLowerCase();
+  const fallbacks = TS_SOURCE_EXT_FALLBACKS.get(ext);
+  if (fallbacks) {
+    const stem = candidatePath.slice(0, -ext.length);
+    for (const altExt of fallbacks) {
+      const candidate = `${stem}${altExt}`;
+      if (isExistingFile(candidate)) return candidate;
+    }
+  }
+  for (const candidateExt of EXTENSION_RESOLUTION_ORDER) {
+    const candidate = `${candidatePath}${candidateExt}`;
+    if (isExistingFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+function resolveLocalModuleTargets(resolvedTarget) {
+  const directFile = resolveSingleFileTarget(resolvedTarget);
+  if (directFile) return [directFile];
+
+  if (!isExistingDirectory(resolvedTarget)) return [];
+
+  const targets = [];
+  const seen = new Set();
+  const addTarget = (targetPath) => {
+    const key = normalizeForCompare(targetPath);
+    if (!seen.has(key)) {
+      seen.add(key);
+      targets.push(targetPath);
+    }
+  };
+
+  const pkgJsonPath = path.join(resolvedTarget, "package.json");
+  if (isExistingFile(pkgJsonPath)) {
+    try {
+      const pkg = JSON.parse(readFileSync(pkgJsonPath, "utf8"));
+      const entrySpecs = [];
+      if (typeof pkg.main === "string") entrySpecs.push(pkg.main);
+      if (typeof pkg.module === "string") entrySpecs.push(pkg.module);
+      if (pkg.exports !== undefined) {
+        collectPackageExportStrings(pkg.exports, entrySpecs);
+      }
+      for (const entrySpec of entrySpecs) {
+        const clean = stripSpecifierQueryAndHash(entrySpec.trim());
+        if (!clean || clean.includes("*")) continue;
+        const resolvedEntry = path.resolve(resolvedTarget, clean);
+        const resolvedFile = resolveSingleFileTarget(resolvedEntry);
+        addTarget(resolvedFile ?? resolvedEntry);
+      }
+    } catch {
+      // Malformed package.json is handled separately by manifest checks.
+    }
+  }
+
+  for (const candidateExt of EXTENSION_RESOLUTION_ORDER) {
+    const indexFile = path.join(resolvedTarget, `index${candidateExt}`);
+    if (isExistingFile(indexFile)) {
+      addTarget(indexFile);
+      break;
+    }
+  }
+
+  return targets;
 }
 
 function collectFilesRecursive(dir, predicate, results = []) {
@@ -712,6 +878,7 @@ function checkNpmManifestRecursive(
   repoRoot,
   forbiddenDirs,
   visited,
+  visitedSources,
   violations,
   chain,
 ) {
@@ -765,6 +932,7 @@ function checkNpmManifestRecursive(
           );
           continue;
         }
+        const nextChain = [...chain, `${relManifest}(${depName})`];
         const childManifest =
           existsSync(localPath) && statSync(localPath).isDirectory()
             ? path.join(localPath, "package.json")
@@ -778,9 +946,31 @@ function checkNpmManifestRecursive(
             repoRoot,
             forbiddenDirs,
             visited,
+            visitedSources,
             violations,
-            [...chain, `${relManifest}(${depName})`],
+            nextChain,
           );
+        }
+        for (const entryFile of resolveLocalModuleTargets(localPath)) {
+          if (isForbiddenLocalPath(entryFile, repoRoot, forbiddenDirs)) {
+            violations.push(
+              `[npm] ${relManifest} [${section}]: local dependency "${depName}" -> "${spec}" entrypoint resolves to forbidden path`,
+            );
+            continue;
+          }
+          if (JS_TS_EXTENSIONS.has(path.extname(entryFile).toLowerCase())) {
+            const relEntry = path
+              .relative(repoRoot, entryFile)
+              .replaceAll("\\", "/");
+            checkSourceFileRecursive(
+              entryFile,
+              repoRoot,
+              forbiddenDirs,
+              visitedSources,
+              violations,
+              [...nextChain, relEntry],
+            );
+          }
         }
       }
     }
@@ -944,10 +1134,72 @@ function checkTsConfigFile(tsconfigPath, repoRoot, forbiddenDirs, violations) {
   }
 }
 
+function checkSourceFileRecursive(
+  sourcePath,
+  repoRoot,
+  forbiddenDirs,
+  visitedSources,
+  violations,
+  chain,
+) {
+  const canonical = normalizeForCompare(sourcePath);
+  if (visitedSources.has(canonical) || !isExistingFile(sourcePath)) return;
+  visitedSources.add(canonical);
+
+  const relSource = path.relative(repoRoot, sourcePath).replaceAll("\\", "/");
+  const content = readFileSync(sourcePath, "utf8");
+  const specifiers = extractModuleSpecifiers(sourcePath, content);
+  const sourceDir = path.dirname(sourcePath);
+  const viaSuffix =
+    chain.length > 1 ? ` (reachable via ${chain.join(" -> ")})` : "";
+
+  for (const specifier of specifiers) {
+    if (isForbiddenNpmPackage(specifier)) {
+      violations.push(
+        `[source] ${relSource}: forbidden import/require "${specifier}"${viaSuffix}`,
+      );
+      continue;
+    }
+    const resolvedTarget = parseLocalModuleSpecifier(specifier, sourceDir);
+    if (!resolvedTarget) continue;
+
+    if (isForbiddenLocalPath(resolvedTarget, repoRoot, forbiddenDirs)) {
+      violations.push(
+        `[source] ${relSource}: relative import "${specifier}" resolves into forbidden path${viaSuffix}`,
+      );
+      continue;
+    }
+
+    const targetFiles = resolveLocalModuleTargets(resolvedTarget);
+    for (const targetFile of targetFiles) {
+      if (isForbiddenLocalPath(targetFile, repoRoot, forbiddenDirs)) {
+        violations.push(
+          `[source] ${relSource}: relative import "${specifier}" resolves into forbidden path${viaSuffix}`,
+        );
+        continue;
+      }
+      if (JS_TS_EXTENSIONS.has(path.extname(targetFile).toLowerCase())) {
+        const relTarget = path
+          .relative(repoRoot, targetFile)
+          .replaceAll("\\", "/");
+        checkSourceFileRecursive(
+          targetFile,
+          repoRoot,
+          forbiddenDirs,
+          visitedSources,
+          violations,
+          [...chain, relTarget],
+        );
+      }
+    }
+  }
+}
+
 export function checkBoundaries(repoRoot) {
   const resolvedRoot = path.resolve(repoRoot);
   const forbiddenDirs = getForbiddenDirectories(resolvedRoot);
   const violations = [];
+  const visitedSources = new Set();
 
   // 1. Guard outer root package.json workspaces and dependencies
   const outerRootManifest = path.join(resolvedRoot, "package.json");
@@ -981,6 +1233,7 @@ export function checkBoundaries(repoRoot) {
       resolvedRoot,
       forbiddenDirs,
       new Set(),
+      visitedSources,
       violations,
       ["package.json"],
     );
@@ -1050,6 +1303,7 @@ export function checkBoundaries(repoRoot) {
         resolvedRoot,
         forbiddenDirs,
         npmVisited,
+        visitedSources,
         violations,
         [path.relative(resolvedRoot, pkgJson).replaceAll("\\", "/")],
       );
@@ -1069,28 +1323,14 @@ export function checkBoundaries(repoRoot) {
       const relSource = path
         .relative(resolvedRoot, sourcePath)
         .replaceAll("\\", "/");
-      const content = readFileSync(sourcePath, "utf8");
-      const specifiers = extractModuleSpecifiers(sourcePath, content);
-      const sourceDir = path.dirname(sourcePath);
-
-      for (const specifier of specifiers) {
-        if (isForbiddenNpmPackage(specifier)) {
-          violations.push(
-            `[source] ${relSource}: forbidden import/require "${specifier}"`,
-          );
-          continue;
-        }
-        if (specifier.startsWith(".") || specifier.startsWith("/")) {
-          const resolvedTarget = path.resolve(sourceDir, specifier);
-          if (
-            isForbiddenLocalPath(resolvedTarget, resolvedRoot, forbiddenDirs)
-          ) {
-            violations.push(
-              `[source] ${relSource}: relative import "${specifier}" resolves into forbidden path`,
-            );
-          }
-        }
-      }
+      checkSourceFileRecursive(
+        sourcePath,
+        resolvedRoot,
+        forbiddenDirs,
+        visitedSources,
+        violations,
+        [relSource],
+      );
     }
   }
 

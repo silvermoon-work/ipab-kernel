@@ -297,4 +297,180 @@ describe("checkBoundaries", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects bare npm directory dependency spec pointing to app-protocol", () => {
+    const dir = createCleanFixture();
+    try {
+      writeFileSync(
+        path.join(dir, "packages", "kernel-client", "package.json"),
+        JSON.stringify({
+          name: "@ipab/kernel-client",
+          devDependencies: {
+            protocol: "../app-protocol",
+          },
+        }),
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.violations.some(
+          (v) =>
+            v.includes("local dependency") && v.includes("../app-protocol"),
+        ),
+        result.violations.join("\n"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects transitive bare npm directory spec via local helper package", () => {
+    const dir = createCleanFixture();
+    try {
+      mkdirSync(path.join(dir, "packages", "helper"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "packages", "helper", "package.json"),
+        JSON.stringify({
+          name: "local-helper",
+          dependencies: {
+            protocol: "../app-protocol",
+          },
+        }),
+      );
+      writeFileSync(
+        path.join(dir, "packages", "kernel-client", "package.json"),
+        JSON.stringify({
+          name: "@ipab/kernel-client",
+          devDependencies: {
+            "local-helper": "../helper",
+          },
+        }),
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.violations.some((v) => v.includes("../app-protocol")),
+        result.violations.join("\n"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects transitive relative import/re-export through shared helper into app-protocol", () => {
+    const dir = createCleanFixture();
+    try {
+      mkdirSync(path.join(dir, "packages", "kernel-client", "test"), {
+        recursive: true,
+      });
+      mkdirSync(path.join(dir, "shared"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "shared", "protocol.mjs"),
+        `export { default } from "../packages/app-protocol/package.json" with { type: "json" };\n`,
+      );
+      writeFileSync(
+        path.join(dir, "packages", "kernel-client", "test", "leak.test.mjs"),
+        `import protocolPkg from "../../../shared/protocol.mjs";\nexport const NAME = protocolPkg.name;\n`,
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.violations.some(
+          (v) =>
+            v.includes("shared/protocol.mjs") &&
+            v.includes("reachable via") &&
+            v.includes("packages/kernel-client/test/leak.test.mjs"),
+        ),
+        result.violations.join("\n"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles cyclic local imports without looping and still catches reachable violations", () => {
+    const dir = createCleanFixture();
+    try {
+      mkdirSync(path.join(dir, "packages", "kernel-client", "test"), {
+        recursive: true,
+      });
+      mkdirSync(path.join(dir, "shared"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "shared", "a.mjs"),
+        `import { B } from "./b.mjs";\nexport const A = B;\n`,
+      );
+      writeFileSync(
+        path.join(dir, "shared", "b.mjs"),
+        `import { A } from "./a.mjs";\nexport { default as pkg } from "../packages/app-protocol/package.json" with { type: "json" };\nexport const B = A;\n`,
+      );
+      writeFileSync(
+        path.join(dir, "packages", "kernel-client", "test", "cycle.test.mjs"),
+        `import { A } from "../../../shared/a.mjs";\nexport const VALUE = A;\n`,
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.violations.some(
+          (v) =>
+            v.includes("shared/b.mjs") &&
+            v.includes("shared/a.mjs") &&
+            v.includes("packages/kernel-client/test/cycle.test.mjs"),
+        ),
+        result.violations.join("\n"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("allows benign local helper imports (including cycles) and benign bare directory deps", () => {
+    const dir = createCleanFixture();
+    try {
+      mkdirSync(path.join(dir, "packages", "kernel-client", "test"), {
+        recursive: true,
+      });
+      mkdirSync(path.join(dir, "shared"), { recursive: true });
+      mkdirSync(path.join(dir, "packages", "allowed-helper"), {
+        recursive: true,
+      });
+      writeFileSync(
+        path.join(dir, "packages", "allowed-helper", "package.json"),
+        JSON.stringify({
+          name: "allowed-helper",
+          version: "1.0.0",
+          main: "./index.mjs",
+        }),
+      );
+      writeFileSync(
+        path.join(dir, "packages", "allowed-helper", "index.mjs"),
+        `export const HELPER_OK = true;\n`,
+      );
+      writeFileSync(
+        path.join(dir, "packages", "kernel-client", "package.json"),
+        JSON.stringify({
+          name: "@ipab/kernel-client",
+          type: "module",
+          devDependencies: {
+            "allowed-helper": "../allowed-helper",
+          },
+        }),
+      );
+      writeFileSync(
+        path.join(dir, "shared", "allowed.mjs"),
+        `import { UTIL } from "./allowed-util.mjs";\nexport const ALLOWED = UTIL;\n`,
+      );
+      writeFileSync(
+        path.join(dir, "shared", "allowed-util.mjs"),
+        `import { ALLOWED } from "./allowed.mjs";\nexport const UTIL = true;\nexport const REF = ALLOWED;\n`,
+      );
+      writeFileSync(
+        path.join(dir, "packages", "kernel-client", "test", "ok.test.mjs"),
+        `import { ALLOWED } from "../../../shared/allowed.mjs";\nexport const OK = ALLOWED;\n`,
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, true, result.violations.join("\n"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
