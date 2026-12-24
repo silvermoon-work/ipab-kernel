@@ -26,7 +26,7 @@ use ipab_protocol::{
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
 #[cfg(unix)]
@@ -702,17 +702,54 @@ impl RawHttpResponse {
     }
 }
 
+fn is_early_peer_close(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
+/// Write raw HTTP/1.1 bytes over an already-connected stream and read the complete response.
+///
+/// When the server rejects a large request early (e.g. 413 Payload Too Large or
+/// 431 Request Header Fields Too Large) and closes the stream without draining
+/// the remaining request bytes, `write_all`/`flush` can fail with a peer-close
+/// error (on macOS UDS, notably `NotConnected` / `ENOTCONN` (57) in addition to
+/// `BrokenPipe` / `ConnectionReset`). If the server already sent a valid HTTP
+/// response before closing, we read and return it; otherwise we panic with both
+/// the write and read errors.
+pub async fn send_raw_http_over_stream<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    raw_request: &[u8],
+) -> RawHttpResponse {
+    let write_err = match stream.write_all(raw_request).await {
+        Ok(()) => stream.flush().await.err(),
+        Err(err) => Some(err),
+    };
+    if let Some(err) = write_err {
+        if !is_early_peer_close(&err) {
+            panic!("write raw HTTP request: {err:?}");
+        }
+        return try_read_http_response(stream)
+            .await
+            .unwrap_or_else(|read_err| {
+                panic!(
+                    "write raw HTTP request failed with early peer close ({err:?}) and no HTTP response was readable ({read_err})"
+                )
+            });
+    }
+    read_http_response(stream).await
+}
+
 /// Send raw HTTP/1.1 bytes over local IPC and read the complete response.
 pub async fn send_raw_http(socket: &Path, raw_request: &[u8]) -> RawHttpResponse {
     let mut stream = connect_ipc(socket)
         .await
         .unwrap_or_else(|e| panic!("connect to IPC {}: {e}", socket.display()));
-    stream
-        .write_all(raw_request)
-        .await
-        .expect("write raw HTTP request");
-    stream.flush().await.expect("flush request");
-    read_http_response(&mut stream).await
+    send_raw_http_over_stream(&mut stream, raw_request).await
 }
 
 /// Send raw HTTP/1.1 bytes and tolerate either an HTTP error response or immediate connection close.
@@ -725,7 +762,9 @@ pub async fn try_send_raw_http(socket: &Path, raw_request: &[u8]) -> Option<RawH
     try_read_http_response(&mut stream).await.ok()
 }
 
-pub async fn try_read_http_response(stream: &mut IpcStream) -> Result<RawHttpResponse, String> {
+pub async fn try_read_http_response<S: AsyncRead + Unpin>(
+    stream: &mut S,
+) -> Result<RawHttpResponse, String> {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     let n = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut status_line))
@@ -815,7 +854,7 @@ pub async fn try_read_http_response(stream: &mut IpcStream) -> Result<RawHttpRes
     })
 }
 
-pub async fn read_http_response(stream: &mut IpcStream) -> RawHttpResponse {
+pub async fn read_http_response<S: AsyncRead + Unpin>(stream: &mut S) -> RawHttpResponse {
     try_read_http_response(stream)
         .await
         .expect("read valid HTTP/1.1 response")
