@@ -50,17 +50,43 @@ impl RawHttpResponse {
     }
 }
 
+#[cfg(unix)]
+fn is_early_peer_close(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::NotConnected
+    )
+}
+
 /// Send raw HTTP/1.1 bytes over a real Unix Domain Socket and read the full response.
+///
+/// Tolerates peer-close write errors (including macOS `ENOTCONN` / 57) when the
+/// server rejected a large request early (e.g. 413/431) and closed the socket
+/// after queuing the HTTP error response.
 #[cfg(unix)]
 pub async fn send_raw_http(endpoint: &Endpoint, raw_request: &[u8]) -> RawHttpResponse {
     let mut stream = UnixStream::connect(endpoint.path())
         .await
         .expect("connect to kernel UDS");
-    stream
-        .write_all(raw_request)
-        .await
-        .expect("write raw HTTP request");
-    stream.flush().await.expect("flush request");
+    let write_err = match stream.write_all(raw_request).await {
+        Ok(()) => stream.flush().await.err(),
+        Err(err) => Some(err),
+    };
+    if let Some(err) = write_err {
+        if !is_early_peer_close(&err) {
+            panic!("write raw HTTP request: {err:?}");
+        }
+        return try_read_http_response(&mut stream)
+            .await
+            .unwrap_or_else(|read_err| {
+                panic!(
+                    "write raw HTTP request failed with early peer close ({err:?}) and no HTTP response was readable ({read_err})"
+                )
+            });
+    }
 
     read_http_response(&mut stream).await
 }
@@ -113,21 +139,23 @@ pub async fn try_send_raw_http(endpoint: &Endpoint, raw_request: &[u8]) -> Optio
 }
 
 #[cfg(unix)]
-pub async fn read_http_response(stream: &mut UnixStream) -> RawHttpResponse {
+pub async fn try_read_http_response(stream: &mut UnixStream) -> Result<RawHttpResponse, String> {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
     let n = tokio::time::timeout(Duration::from_secs(15), reader.read_line(&mut status_line))
         .await
-        .expect("timed out reading HTTP status line")
-        .expect("read HTTP status line");
-    assert!(n > 0, "server closed connection without HTTP status line");
+        .map_err(|_| "timed out reading HTTP status line".to_string())?
+        .map_err(|e| format!("read HTTP status line: {e}"))?;
+    if n == 0 {
+        return Err("server closed connection without HTTP status line".to_string());
+    }
 
     let status: u16 = status_line
         .split_whitespace()
         .nth(1)
-        .expect("HTTP status code")
+        .ok_or_else(|| format!("missing HTTP status code in {status_line:?}"))?
         .parse()
-        .expect("numeric HTTP status code");
+        .map_err(|e| format!("invalid HTTP status code: {e}"))?;
 
     let mut headers = Vec::new();
     loop {
@@ -135,7 +163,7 @@ pub async fn read_http_response(stream: &mut UnixStream) -> RawHttpResponse {
         reader
             .read_line(&mut line)
             .await
-            .expect("read HTTP header line");
+            .map_err(|e| format!("read HTTP header line: {e}"))?;
         if line == "\r\n" || line == "\n" || line.is_empty() {
             break;
         }
@@ -160,35 +188,52 @@ pub async fn read_http_response(stream: &mut UnixStream) -> RawHttpResponse {
             reader
                 .read_line(&mut size_line)
                 .await
-                .expect("read chunk size");
+                .map_err(|e| format!("read chunk size: {e}"))?;
             let size_hex = size_line.trim().split(';').next().unwrap_or("");
-            let chunk_len = usize::from_str_radix(size_hex, 16).expect("valid hex chunk size");
+            let chunk_len = usize::from_str_radix(size_hex, 16)
+                .map_err(|e| format!("invalid hex chunk size {size_hex:?}: {e}"))?;
             if chunk_len == 0 {
                 let mut trailing = String::new();
                 let _ = reader.read_line(&mut trailing).await;
                 break;
             }
             let mut buf = vec![0u8; chunk_len];
-            reader.read_exact(&mut buf).await.expect("read chunk bytes");
+            reader
+                .read_exact(&mut buf)
+                .await
+                .map_err(|e| format!("read chunk bytes: {e}"))?;
             body.extend_from_slice(&buf);
             let mut crlf = [0u8; 2];
-            reader.read_exact(&mut crlf).await.expect("read chunk CRLF");
+            reader
+                .read_exact(&mut crlf)
+                .await
+                .map_err(|e| format!("read chunk CRLF: {e}"))?;
         }
     } else if let Some(len) = content_length {
         body.resize(len, 0);
-        reader.read_exact(&mut body).await.expect("read exact body");
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(|e| format!("read exact body: {e}"))?;
     } else if !(100..200).contains(&status) {
         reader
             .read_to_end(&mut body)
             .await
-            .expect("read body to EOF");
+            .map_err(|e| format!("read body to EOF: {e}"))?;
     }
 
-    RawHttpResponse {
+    Ok(RawHttpResponse {
         status,
         headers,
         body,
-    }
+    })
+}
+
+#[cfg(unix)]
+pub async fn read_http_response(stream: &mut UnixStream) -> RawHttpResponse {
+    try_read_http_response(stream)
+        .await
+        .expect("read valid HTTP/1.1 response")
 }
 
 /// POST a raw body with an explicit `Content-Type` to `path`.

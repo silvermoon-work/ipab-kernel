@@ -294,6 +294,96 @@ async fn ipc_10_bounded_memory_multi_mib_streaming_upload_and_download() {
     assert_eq!(download_sha256, upload_sha256);
 }
 
+struct EarlyCloseMockStream {
+    write_limit: usize,
+    written: usize,
+    write_err_kind: std::io::ErrorKind,
+    response: Vec<u8>,
+    read_pos: usize,
+}
+
+impl tokio::io::AsyncRead for EarlyCloseMockStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let remaining = &self.response[self.read_pos..];
+        let n = remaining.len().min(buf.remaining());
+        buf.put_slice(&remaining[..n]);
+        self.read_pos += n;
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for EarlyCloseMockStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.written >= self.write_limit {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                self.write_err_kind,
+                "peer closed socket after sending early HTTP error",
+            )));
+        }
+        let n = (self.write_limit - self.written).min(buf.len());
+        self.written += n;
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn send_raw_http_reads_early_error_response_on_not_connected_write() {
+    let body = r#"{"error":{"code":"protocol.tooLarge","message":"too large","detail":null}}"#;
+    let raw_response = format!(
+        "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let mut stream = EarlyCloseMockStream {
+        write_limit: 8192,
+        written: 0,
+        write_err_kind: std::io::ErrorKind::NotConnected,
+        response: raw_response.into_bytes(),
+        read_pos: 0,
+    };
+
+    let big_req = vec![b'X'; 64 * 1024];
+    let resp = common::send_raw_http_over_stream(&mut stream, &big_req).await;
+    assert_eq!(resp.status, 413);
+    assert_eq!(resp.failure().error.code, ErrorCode::ProtocolTooLarge);
+}
+
+#[tokio::test]
+#[should_panic(expected = "no HTTP response was readable")]
+async fn send_raw_http_still_panics_on_not_connected_without_response() {
+    let mut stream = EarlyCloseMockStream {
+        write_limit: 16,
+        written: 0,
+        write_err_kind: std::io::ErrorKind::NotConnected,
+        response: Vec::new(),
+        read_pos: 0,
+    };
+
+    let big_req = vec![b'X'; 1024];
+    let _ = common::send_raw_http_over_stream(&mut stream, &big_req).await;
+}
+
 #[tokio::test]
 #[ignore = "Opt-in 10 GiB ABI §9.1 stress profile (requires >= 12 GiB free disk); run with --ignored"]
 async fn ipc_10_opt_in_10_gib_stress_transfer() {
