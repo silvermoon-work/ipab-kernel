@@ -1,0 +1,35 @@
+name: TS Workspace CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ts-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ts-check:
+    name: TS Workspace Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: packages
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: packages/.node-version
+          cache: npm
+          cache-dependency-path: packages/package-lock.json
+
+      - name: Install inner TS workspace dependencies
+        run: npm ci
+
+      - name: Run inner TS workspace check suite
+        run: npm run check
