@@ -2,7 +2,11 @@ import eslint from "@eslint/js";
 import globals from "globals";
 import tseslint from "typescript-eslint";
 
-const INNER_TS_FILES = ["app-protocol/**/*.{ts,tsx}"];
+const INNER_TS_FILES = [
+  "app-protocol/**/*.{ts,tsx}",
+  "bundle/**/*.{ts,tsx}",
+  "bundle-builder/**/*.{ts,tsx}",
+];
 const INNER_JS_FILES = [
   "eslint.config.mjs",
   "prettier.config.mjs",

@@ -1,0 +1,54 @@
+{
+  "name": "@ipab/bundle",
+  "version": "0.3.0-rc.0",
+  "description": "Pure TypeScript runtime for IPAB Content Bundles and schemas",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.20.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/silvermoon-work/ipab-kernel.git",
+    "directory": "packages/bundle"
+  },
+  "homepage": "https://github.com/silvermoon-work/ipab-kernel#readme",
+  "bugs": {
+    "url": "https://github.com/silvermoon-work/ipab-kernel/issues"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node -e \"import('node:fs').then((fs) => fs.rmSync('dist', { recursive: true, force: true }))\" && tsc --project tsconfig.build.json",
+    "typecheck": "tsc --project tsconfig.json --noEmit",
+    "lint-package": "publint --strict",
+    "test": "vitest run --root . --config ../vitest.config.mjs",
+    "test-coverage": "vitest run --root . --config ../vitest.config.mjs --coverage"
+  },
+  "dependencies": {
+    "@ipld/dag-cbor": "10.0.2",
+    "@ipld/dag-pb": "4.2.0",
+    "ajv": "8.20.0",
+    "ipfs-unixfs-exporter": "16.2.3",
+    "multiformats": "14.0.5",
+    "typebox": "1.4.7",
+    "yaml": "2.9.1"
+  },
+  "devDependencies": {
+    "ipfs-unixfs-importer": "17.1.1"
+  }
+}

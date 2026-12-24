@@ -8,21 +8,23 @@
     "node": ">=22.20.0"
   },
   "workspaces": [
-    "app-protocol"
+    "app-protocol",
+    "bundle",
+    "bundle-builder"
   ],
   "scripts": {
     "boundary-check": "node scripts/check-boundaries.mjs",
     "test-tooling": "node --test scripts/test/check-boundaries.test.mjs scripts/test/publish-ts-gate.test.mjs scripts/test/package-smoke.test.mjs",
-    "format-check": "prettier --check package.json eslint.config.mjs prettier.config.mjs vitest.config.mjs app-protocol scripts",
-    "format": "prettier --write package.json eslint.config.mjs prettier.config.mjs vitest.config.mjs app-protocol scripts",
+    "format-check": "prettier --check package.json eslint.config.mjs prettier.config.mjs vitest.config.mjs app-protocol bundle bundle-builder scripts",
+    "format": "prettier --write package.json eslint.config.mjs prettier.config.mjs vitest.config.mjs app-protocol bundle bundle-builder scripts",
     "typecheck": "npm run typecheck --workspaces",
-    "lint": "eslint --max-warnings=0 eslint.config.mjs prettier.config.mjs vitest.config.mjs app-protocol scripts",
+    "lint": "eslint --max-warnings=0 eslint.config.mjs prettier.config.mjs vitest.config.mjs app-protocol bundle bundle-builder scripts",
     "test": "npm run test --workspaces",
     "test-coverage": "npm run test-coverage --workspaces",
-    "build": "npm run build --workspaces",
+    "build": "npm run build --workspace=@ipab/app-protocol && npm run build --workspace=@ipab/bundle && npm run build --workspace=@ipab/bundle-builder",
     "lint-package": "npm run lint-package --workspaces",
     "test-package-smoke": "node scripts/package-smoke.mjs",
-    "check": "npm run boundary-check && npm run test-tooling && npm run format-check && npm run typecheck && npm run lint && npm run test-coverage && npm run build && npm run lint-package && npm run test-package-smoke"
+    "check": "npm run boundary-check && npm run test-tooling && npm run format-check && npm run build && npm run typecheck && npm run lint && npm run test-coverage && npm run lint-package && npm run test-package-smoke"
   },
   "devDependencies": {
     "@eslint/js": "10.0.1",
