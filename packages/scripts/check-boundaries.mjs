@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parse as parseToml } from "smol-toml";
 import ts from "typescript";
 
 const FORBIDDEN_NPM_PACKAGES = new Set(["@ipab/app-protocol", "@ipab/bundle"]);
@@ -140,179 +141,487 @@ function collectFilesRecursive(dir, predicate, results = []) {
   return results;
 }
 
-function stripTomlComment(line) {
-  let inSingle = false;
-  let inDouble = false;
-  let escaped = false;
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (inDouble && ch === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (!inSingle && ch === '"') {
-      inDouble = !inDouble;
-      continue;
-    }
-    if (!inDouble && ch === "'") {
-      inSingle = !inSingle;
-      continue;
-    }
-    if (!inSingle && !inDouble && ch === "#") {
-      return line.slice(0, i);
-    }
-  }
-  return line;
-}
-
-function unquoteTomlString(raw) {
-  const s = raw.trim();
-  if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
-    return s.slice(1, -1).replaceAll('\\"', '"').replaceAll("\\\\", "\\");
-  }
-  if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
-    return s.slice(1, -1);
-  }
-  return s;
-}
-
-function parseInlineTableFields(rawValue) {
-  const trimmed = rawValue.trim();
-  if (!trimmed.startsWith("{") || !trimmed.endsWith("}")) return null;
-  const inner = trimmed.slice(1, -1);
-  const fields = {};
-  const regex =
-    /([A-Za-z0-9_-]+)\s*=\s*("(?:\\.|[^"\\])*"|'[^']*'|true|false|[A-Za-z0-9_.-]+)/g;
-  let match;
-  while ((match = regex.exec(inner)) !== null) {
-    const key = match[1];
-    const val = match[2];
-    if (val === "true") fields[key] = true;
-    else if (val === "false") fields[key] = false;
-    else fields[key] = unquoteTomlString(val);
-  }
-  return fields;
-}
-
-function isCargoDepSection(sectionName) {
-  if (
-    sectionName === "dependencies" ||
-    sectionName === "dev-dependencies" ||
-    sectionName === "build-dependencies" ||
-    sectionName === "workspace.dependencies"
-  ) {
-    return {
-      isDep: true,
-      subKey: null,
-      isWorkspaceDeps: sectionName === "workspace.dependencies",
-    };
-  }
-  const directSub = sectionName.match(
-    /^(dependencies|dev-dependencies|build-dependencies|workspace\.dependencies)\.([^.]+)$/,
-  );
-  if (directSub) {
-    return {
-      isDep: true,
-      subKey: unquoteTomlString(directSub[2]),
-      isWorkspaceDeps: directSub[1] === "workspace.dependencies",
-    };
-  }
-  const targetMatch = sectionName.match(
-    /^target\..+\.(dependencies|dev-dependencies|build-dependencies)(?:\.([^.]+))?$/,
-  );
-  if (targetMatch) {
-    return {
-      isDep: true,
-      subKey: targetMatch[2] ? unquoteTomlString(targetMatch[2]) : null,
-      isWorkspaceDeps: false,
-    };
-  }
-  return { isDep: false, subKey: null, isWorkspaceDeps: false };
-}
-
-function parseCargoDependencies(tomlText) {
-  const entries = [];
-  const subTables = new Map();
-  let currentSection = "";
-  const lines = tomlText.split(/\r?\n/);
-
-  for (const rawLine of lines) {
-    const line = stripTomlComment(rawLine).trim();
-    if (!line) continue;
-
-    if (line.startsWith("[") && line.endsWith("]") && !line.startsWith("[[")) {
-      currentSection = line.slice(1, -1).trim();
-      const info = isCargoDepSection(currentSection);
-      if (info.isDep && info.subKey) {
-        if (!subTables.has(currentSection)) {
-          subTables.set(currentSection, {
-            key: info.subKey,
-            section: currentSection,
-            isWorkspaceDeps: info.isWorkspaceDeps,
-            packageName: null,
-            path: null,
-            workspace: false,
-          });
-        }
-      }
-      continue;
-    }
-
-    const eqIdx = line.indexOf("=");
-    if (eqIdx === -1) continue;
-    const key = unquoteTomlString(line.slice(0, eqIdx));
-    const value = line.slice(eqIdx + 1).trim();
-
-    const info = isCargoDepSection(currentSection);
-    if (!info.isDep) continue;
-
-    if (info.subKey) {
-      const entry = subTables.get(currentSection);
-      if (!entry) continue;
-      if (key === "package") entry.packageName = unquoteTomlString(value);
-      if (key === "path") entry.path = unquoteTomlString(value);
-      if (key === "workspace") entry.workspace = value === "true";
-    } else {
-      const inline = parseInlineTableFields(value);
-      entries.push({
+function collectDepTable(table, section, isWorkspaceDeps, out) {
+  if (!table || typeof table !== "object" || Array.isArray(table)) return;
+  for (const [key, value] of Object.entries(table)) {
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      out.push({
         key,
-        section: currentSection,
-        isWorkspaceDeps: info.isWorkspaceDeps,
-        packageName:
-          inline && typeof inline.package === "string" ? inline.package : null,
-        path: inline && typeof inline.path === "string" ? inline.path : null,
-        workspace: Boolean(inline && inline.workspace === true),
+        section,
+        isWorkspaceDeps,
+        packageName: typeof value.package === "string" ? value.package : null,
+        path: typeof value.path === "string" ? value.path : null,
+        workspace: value.workspace === true,
+      });
+    } else {
+      out.push({
+        key,
+        section,
+        isWorkspaceDeps,
+        packageName: null,
+        path: null,
+        workspace: false,
       });
     }
   }
-
-  for (const entry of subTables.values()) {
-    entries.push(entry);
-  }
-  return entries;
 }
 
-function parseCargoPackageName(tomlText) {
-  let inPackage = false;
-  for (const rawLine of tomlText.split(/\r?\n/)) {
-    const line = stripTomlComment(rawLine).trim();
-    if (!line) continue;
-    if (line.startsWith("[") && line.endsWith("]")) {
-      inPackage = line.slice(1, -1).trim() === "package";
-      continue;
-    }
-    if (inPackage) {
-      const match = line.match(/^name\s*=\s*(.+)$/);
-      if (match) {
-        return unquoteTomlString(match[1]);
+function parseCargoManifest(tomlText, relManifest, violations) {
+  let doc;
+  try {
+    doc = parseToml(tomlText);
+  } catch (err) {
+    violations.push(
+      `[cargo] ${relManifest}: invalid TOML (${err instanceof Error ? err.message : String(err)})`,
+    );
+    return { packageName: null, buildScript: null, deps: [] };
+  }
+
+  const deps = [];
+  for (const section of [
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+  ]) {
+    collectDepTable(doc[section], section, false, deps);
+  }
+  if (doc.workspace && typeof doc.workspace === "object") {
+    collectDepTable(
+      doc.workspace.dependencies,
+      "workspace.dependencies",
+      true,
+      deps,
+    );
+  }
+  if (doc.target && typeof doc.target === "object") {
+    for (const [targetKey, targetTable] of Object.entries(doc.target)) {
+      if (!targetTable || typeof targetTable !== "object") continue;
+      for (const section of [
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+      ]) {
+        collectDepTable(
+          targetTable[section],
+          `target.${targetKey}.${section}`,
+          false,
+          deps,
+        );
       }
     }
   }
-  return null;
+  if (doc.patch && typeof doc.patch === "object") {
+    for (const [patchSource, patchTable] of Object.entries(doc.patch)) {
+      collectDepTable(patchTable, `patch.${patchSource}`, false, deps);
+    }
+  }
+
+  const packageName =
+    doc.package && typeof doc.package.name === "string"
+      ? doc.package.name
+      : null;
+  const buildScript =
+    doc.package && typeof doc.package.build === "string"
+      ? doc.package.build
+      : doc.package && doc.package.build === false
+        ? false
+        : null;
+
+  return { packageName, buildScript, deps };
+}
+
+function decodeRustStringEscapes(raw) {
+  return raw
+    .replaceAll('\\"', '"')
+    .replaceAll("\\\\", "\\")
+    .replaceAll("\\n", "\n")
+    .replaceAll("\\r", "\r")
+    .replaceAll("\\t", "\t");
+}
+
+function matchRustRawString(source, start) {
+  let idx = start;
+  if (source[idx] === "b" || source[idx] === "c") {
+    idx += 1;
+  }
+  if (source[idx] !== "r") return null;
+  idx += 1;
+  let hashes = 0;
+  while (source[idx] === "#") {
+    hashes += 1;
+    idx += 1;
+  }
+  if (source[idx] !== '"') return null;
+  const contentStart = idx + 1;
+  const closing = `"${"#".repeat(hashes)}`;
+  const closeIdx = source.indexOf(closing, contentStart);
+  if (closeIdx === -1) return null;
+  return {
+    value: source.slice(contentStart, closeIdx),
+    end: closeIdx + closing.length,
+  };
+}
+
+function stripRustComments(source) {
+  let out = "";
+  let i = 0;
+  while (i < source.length) {
+    const ch = source[i];
+    const next = source[i + 1];
+
+    // Raw string literals: r"...", r#"..."#, br#"..."#, cr#"..."#
+    if (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) {
+      const prev = i > 0 ? source[i - 1] : "";
+      if (!/[A-Za-z0-9_]/.test(prev)) {
+        const raw = matchRustRawString(source, i);
+        if (raw) {
+          out += source.slice(i, raw.end);
+          i = raw.end;
+          continue;
+        }
+      }
+    }
+
+    // Regular string literals: "...", b"...", c"..."
+    if (
+      ch === '"' ||
+      ((ch === "b" || ch === "c") &&
+        next === '"' &&
+        !(i > 0 && /[A-Za-z0-9_]/.test(source[i - 1])))
+    ) {
+      const quoteStart = ch === '"' ? i : i + 1;
+      let j = quoteStart + 1;
+      while (j < source.length) {
+        if (source[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (source[j] === '"') {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += source.slice(i, j);
+      i = j;
+      continue;
+    }
+
+    // Line comments
+    if (ch === "/" && next === "/") {
+      let j = i + 2;
+      while (j < source.length && source[j] !== "\n") {
+        j += 1;
+      }
+      out += " ";
+      i = j;
+      continue;
+    }
+
+    // Nested block comments
+    if (ch === "/" && next === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < source.length && depth > 0) {
+        if (source[j] === "/" && source[j + 1] === "*") {
+          depth += 1;
+          j += 2;
+        } else if (source[j] === "*" && source[j + 1] === "/") {
+          depth -= 1;
+          j += 2;
+        } else {
+          j += 1;
+        }
+      }
+      out += " ";
+      i = j;
+      continue;
+    }
+
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function extractRustStringLiterals(code) {
+  const literals = [];
+  let i = 0;
+  while (i < code.length) {
+    const ch = code[i];
+    const next = code[i + 1];
+
+    if (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) {
+      const prev = i > 0 ? code[i - 1] : "";
+      if (!/[A-Za-z0-9_]/.test(prev)) {
+        const raw = matchRustRawString(code, i);
+        if (raw) {
+          literals.push(raw.value);
+          i = raw.end;
+          continue;
+        }
+      }
+    }
+
+    if (
+      ch === '"' ||
+      ((ch === "b" || ch === "c") &&
+        next === '"' &&
+        !(i > 0 && /[A-Za-z0-9_]/.test(code[i - 1])))
+    ) {
+      const quoteStart = ch === '"' ? i : i + 1;
+      let j = quoteStart + 1;
+      while (j < code.length) {
+        if (code[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (code[j] === '"') {
+          break;
+        }
+        j += 1;
+      }
+      literals.push(decodeRustStringEscapes(code.slice(quoteStart + 1, j)));
+      i = j + 1;
+      continue;
+    }
+
+    i += 1;
+  }
+  return literals;
+}
+
+function readBalancedGroup(code, openIdx) {
+  const openCh = code[openIdx];
+  const closeCh =
+    openCh === "(" ? ")" : openCh === "[" ? "]" : openCh === "{" ? "}" : null;
+  if (!closeCh) return null;
+  let depth = 1;
+  let i = openIdx + 1;
+  while (i < code.length && depth > 0) {
+    const ch = code[i];
+    const next = code[i + 1];
+    if (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) {
+      const prev = i > 0 ? code[i - 1] : "";
+      if (!/[A-Za-z0-9_]/.test(prev)) {
+        const raw = matchRustRawString(code, i);
+        if (raw) {
+          i = raw.end;
+          continue;
+        }
+      }
+    }
+    if (ch === '"') {
+      i += 1;
+      while (i < code.length) {
+        if (code[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (code[i] === '"') {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) depth -= 1;
+    i += 1;
+  }
+  if (depth !== 0) return null;
+  return { inner: code.slice(openIdx + 1, i - 1), end: i };
+}
+
+function candidateResolvesToForbidden(
+  candidate,
+  fileDir,
+  crateDir,
+  repoRoot,
+  forbiddenDirs,
+) {
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  const bases = [fileDir, crateDir, repoRoot];
+  const variants = [trimmed];
+  if (trimmed.startsWith("/") || trimmed.startsWith("\\")) {
+    variants.push(trimmed.replace(/^[/\\]+/, ""));
+  }
+  for (const variant of variants) {
+    for (const base of bases) {
+      const resolved = path.resolve(base, variant);
+      if (isForbiddenLocalPath(resolved, repoRoot, forbiddenDirs)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function checkRustSourceFile(
+  rsFilePath,
+  crateDir,
+  isBuildScript,
+  repoRoot,
+  forbiddenDirs,
+  violations,
+) {
+  const relFile = path.relative(repoRoot, rsFilePath).replaceAll("\\", "/");
+  const fileDir = path.dirname(rsFilePath);
+  const stripped = stripRustComments(readFileSync(rsFilePath, "utf8"));
+
+  // 1. Check compile-time file-inclusion macros: include_str!, include_bytes!, include!
+  const macroRegex = /\b(include_str|include_bytes|include)\s*!\s*([([{])/g;
+  let match;
+  while ((match = macroRegex.exec(stripped)) !== null) {
+    const macroName = match[1];
+    const openIdx = match.index + match[0].length - 1;
+    const group = readBalancedGroup(stripped, openIdx);
+    if (!group) continue;
+    const literals = extractRustStringLiterals(group.inner);
+    const candidates = [...literals];
+    const nonEnvLiterals = literals.filter(
+      (lit) => lit !== "CARGO_MANIFEST_DIR" && lit !== "CARGO_MANIFEST_PATH",
+    );
+    if (nonEnvLiterals.length > 1) {
+      candidates.push(nonEnvLiterals.join(""));
+    }
+    for (const cand of candidates) {
+      if (
+        candidateResolvesToForbidden(
+          cand,
+          fileDir,
+          crateDir,
+          repoRoot,
+          forbiddenDirs,
+        )
+      ) {
+        violations.push(
+          `[rust-build] ${relFile}: ${macroName}! references forbidden path "${cand}"`,
+        );
+        break;
+      }
+    }
+  }
+
+  // 2. Check #[path = "..."] attributes
+  const pathAttrRegex = /#\s*\[\s*path\s*=\s*/g;
+  while ((match = pathAttrRegex.exec(stripped)) !== null) {
+    const restStart = match.index + match[0].length;
+    const closeBracket = stripped.indexOf("]", restStart);
+    if (closeBracket === -1) continue;
+    const literals = extractRustStringLiterals(
+      stripped.slice(restStart, closeBracket),
+    );
+    for (const cand of literals) {
+      if (
+        candidateResolvesToForbidden(
+          cand,
+          fileDir,
+          crateDir,
+          repoRoot,
+          forbiddenDirs,
+        )
+      ) {
+        violations.push(
+          `[rust-build] ${relFile}: #[path = ...] references forbidden path "${cand}"`,
+        );
+        break;
+      }
+    }
+  }
+
+  // 3. For build scripts (build.rs or custom package.build), also check rerun-if-changed and path literals
+  if (isBuildScript) {
+    const allLiterals = extractRustStringLiterals(stripped);
+    for (const lit of allLiterals) {
+      const rerunMatch = lit.match(/^cargo::?rerun-if-changed=(.+)$/);
+      if (rerunMatch) {
+        const watchedPath = rerunMatch[1].trim();
+        if (
+          candidateResolvesToForbidden(
+            watchedPath,
+            fileDir,
+            crateDir,
+            repoRoot,
+            forbiddenDirs,
+          )
+        ) {
+          violations.push(
+            `[rust-build] ${relFile}: cargo:rerun-if-changed references forbidden path "${watchedPath}"`,
+          );
+        }
+        continue;
+      }
+
+      if (
+        (lit.includes("/") || lit.includes("\\") || lit.includes("..")) &&
+        candidateResolvesToForbidden(
+          lit,
+          fileDir,
+          crateDir,
+          repoRoot,
+          forbiddenDirs,
+        )
+      ) {
+        violations.push(
+          `[rust-build] ${relFile}: build script references forbidden path "${lit}"`,
+        );
+      }
+    }
+  }
+}
+
+function checkRustCrateSources(
+  crateDir,
+  customBuildScript,
+  repoRoot,
+  forbiddenDirs,
+  visitedRustFiles,
+  violations,
+) {
+  const buildScriptCandidates = new Set();
+  if (typeof customBuildScript === "string") {
+    buildScriptCandidates.add(
+      normalizeForCompare(path.resolve(crateDir, customBuildScript)),
+    );
+  } else if (customBuildScript !== false) {
+    buildScriptCandidates.add(
+      normalizeForCompare(path.join(crateDir, "build.rs")),
+    );
+  }
+
+  const rsFiles = collectFilesRecursive(crateDir, (_full, name) =>
+    name.endsWith(".rs"),
+  );
+  if (typeof customBuildScript === "string") {
+    const customFull = path.resolve(crateDir, customBuildScript);
+    if (existsSync(customFull)) {
+      if (isForbiddenLocalPath(customFull, repoRoot, forbiddenDirs)) {
+        violations.push(
+          `[rust-build] ${path.relative(repoRoot, crateDir).replaceAll("\\", "/")}/Cargo.toml: package.build "${customBuildScript}" points into forbidden path`,
+        );
+      } else if (!rsFiles.includes(customFull)) {
+        rsFiles.push(customFull);
+      }
+    }
+  }
+
+  for (const rsFile of rsFiles) {
+    const canonical = normalizeForCompare(rsFile);
+    if (visitedRustFiles.has(canonical)) continue;
+    visitedRustFiles.add(canonical);
+    const isBuildScript = buildScriptCandidates.has(canonical);
+    checkRustSourceFile(
+      rsFile,
+      crateDir,
+      isBuildScript,
+      repoRoot,
+      forbiddenDirs,
+      violations,
+    );
+  }
 }
 
 function checkCargoManifestRecursive(
@@ -321,6 +630,7 @@ function checkCargoManifestRecursive(
   forbiddenDirs,
   workspaceForbiddenKeys,
   visited,
+  visitedRustFiles,
   violations,
   chain,
 ) {
@@ -332,15 +642,28 @@ function checkCargoManifestRecursive(
     .relative(repoRoot, manifestPath)
     .replaceAll("\\", "/");
   const content = readFileSync(manifestPath, "utf8");
-  const pkgName = parseCargoPackageName(content);
+  const {
+    packageName: pkgName,
+    buildScript,
+    deps,
+  } = parseCargoManifest(content, relManifest, violations);
   if (pkgName && isForbiddenCargoPackage(pkgName)) {
     violations.push(
       `[cargo] ${relManifest}: forbidden crate name "${pkgName}" reachable via ${chain.join(" -> ")}`,
     );
   }
 
-  const deps = parseCargoDependencies(content);
   const manifestDir = path.dirname(manifestPath);
+  if (pkgName !== null) {
+    checkRustCrateSources(
+      manifestDir,
+      buildScript,
+      repoRoot,
+      forbiddenDirs,
+      visitedRustFiles,
+      violations,
+    );
+  }
 
   for (const dep of deps) {
     const effectiveName = dep.packageName ?? dep.key;
@@ -375,6 +698,7 @@ function checkCargoManifestRecursive(
           forbiddenDirs,
           workspaceForbiddenKeys,
           visited,
+          visitedRustFiles,
           violations,
           [...chain, `${relManifest}(${dep.key})`],
         );
@@ -662,12 +986,13 @@ export function checkBoundaries(repoRoot) {
     );
   }
 
-  // 2. Guard Rust / Cargo manifests (root Cargo.toml, crates/**, conformance/**)
+  // 2. Guard Rust / Cargo manifests and build inputs (root Cargo.toml, crates/**, conformance/**)
   const workspaceForbiddenKeys = new Set();
   const rootCargoPath = path.join(resolvedRoot, "Cargo.toml");
   if (existsSync(rootCargoPath)) {
     const rootCargoText = readFileSync(rootCargoPath, "utf8");
-    for (const dep of parseCargoDependencies(rootCargoText)) {
+    const rootParsed = parseCargoManifest(rootCargoText, "Cargo.toml", []);
+    for (const dep of rootParsed.deps) {
       if (!dep.isWorkspaceDeps) continue;
       const effective = dep.packageName ?? dep.key;
       if (
@@ -696,6 +1021,7 @@ export function checkBoundaries(repoRoot) {
   }
 
   const cargoVisited = new Set();
+  const visitedRustFiles = new Set();
   for (const manifest of cargoManifests) {
     checkCargoManifestRecursive(
       manifest,
@@ -703,6 +1029,7 @@ export function checkBoundaries(repoRoot) {
       forbiddenDirs,
       workspaceForbiddenKeys,
       cargoVisited,
+      visitedRustFiles,
       violations,
       [path.relative(resolvedRoot, manifest).replaceAll("\\", "/")],
     );

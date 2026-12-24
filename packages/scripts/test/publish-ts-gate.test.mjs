@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { describe, it } from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   fetchRegistryVersions,
   REQUIRED_CI_JOB_NAME,
@@ -8,6 +11,15 @@ import {
   validateRegistryVersions,
   verifyTsCiRun,
 } from "../publish-ts-gate.mjs";
+
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(scriptDir, "..", "..", "..");
+const publishWorkflowPath = path.join(
+  repoRoot,
+  ".github",
+  "workflows",
+  "publish-ts.yaml",
+);
 
 const SAMPLE_SHA = "1529125abcdef0123456789abcdef0123456789a";
 
@@ -202,6 +214,52 @@ describe("verifyTsCiRun", () => {
         githubToken: "test-token",
         fetchImpl,
       }),
+    );
+  });
+});
+
+describe("publish-ts.yaml workflow invariants", () => {
+  const workflowText = readFileSync(publishWorkflowPath, "utf8").replaceAll(
+    "\r\n",
+    "\n",
+  );
+  const publishJobStart = workflowText.indexOf("\n  publish:\n");
+  const publishJobText =
+    publishJobStart === -1 ? "" : workflowText.slice(publishJobStart);
+
+  it("configures tokenless setup-node in publish job without registry-url auth placeholder", () => {
+    assert.ok(publishJobText.length > 0, "publish job must exist");
+    assert.ok(
+      publishJobText.includes("uses: actions/setup-node@v4"),
+      "publish job must use actions/setup-node@v4",
+    );
+    assert.equal(
+      /^\s*registry-url\s*:/m.test(publishJobText),
+      false,
+      "publish job setup-node must not set registry-url (which exports NODE_AUTH_TOKEN placeholder)",
+    );
+    assert.ok(
+      publishJobText.includes("--registry https://registry.npmjs.org"),
+      "npm publish must pass --registry https://registry.npmjs.org explicitly",
+    );
+  });
+
+  it("retains stored-token rejection and OIDC Trusted Publishing settings", () => {
+    assert.ok(publishJobText.includes("Reject stored npm tokens"));
+    assert.ok(publishJobText.includes("NODE_AUTH_TOKEN"));
+    assert.ok(publishJobText.includes("NPM_TOKEN"));
+    assert.ok(publishJobText.includes("id-token: write"));
+    assert.ok(publishJobText.includes("environment: npm"));
+    assert.ok(publishJobText.includes("--provenance"));
+  });
+
+  it("keeps workflow_dispatch strictly dry-run-only (cannot enter publish job)", () => {
+    assert.ok(workflowText.includes("workflow_dispatch:"));
+    assert.ok(
+      publishJobText.includes(
+        "if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}",
+      ),
+      "publish job must only run on tag push, never on workflow_dispatch",
     );
   });
 });

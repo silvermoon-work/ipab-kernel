@@ -135,7 +135,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version-file: packages/.node-version
-          registry-url: https://registry.npmjs.org
 
       - name: Reject stored npm tokens
         shell: bash
@@ -166,4 +165,8 @@ jobs:
             echo "ERROR: Tarball digest mismatch (expected ${EXPECTED_SHA256}, got ${ACTUAL_SHA256})." >&2
             exit 1
           fi
-          npm publish "$TARBALL_PATH" --tag "$DIST_TAG" --provenance --access public
+          npm publish "$TARBALL_PATH" \
+            --registry https://registry.npmjs.org \
+            --tag "$DIST_TAG" \
+            --provenance \
+            --access public

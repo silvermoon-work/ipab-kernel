@@ -201,4 +201,100 @@ describe("checkBoundaries", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("rejects Cargo dotted-key dependency alias (alias.package = ...)", () => {
+    const dir = createCleanFixture();
+    try {
+      writeFileSync(
+        path.join(dir, "crates", "ipab-kernel", "Cargo.toml"),
+        [
+          "[package]",
+          'name = "ipab-kernel"',
+          'version = "0.1.0"',
+          "[dependencies]",
+          'alias.package = "ipab-bundle-core"',
+          'alias.version = "0.1.0"',
+          "",
+        ].join("\n"),
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.violations.some(
+          (v) => v.includes("alias") && v.includes("ipab-bundle-core"),
+        ),
+        result.violations.join("\n"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects Rust build.rs include_str! of packages/app-protocol/package.json", () => {
+    const dir = createCleanFixture();
+    try {
+      writeFileSync(
+        path.join(dir, "crates", "ipab-kernel", "build.rs"),
+        `fn main() {\n    let _meta = include_str!("../../packages/app-protocol/package.json");\n}\n`,
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.violations.some((v) => v.includes("include_str!")),
+        result.violations.join("\n"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects Rust src include_str!(concat!(env!(CARGO_MANIFEST_DIR), ...)) and rerun-if-changed", () => {
+    const dir = createCleanFixture();
+    try {
+      mkdirSync(path.join(dir, "crates", "ipab-kernel", "src"), {
+        recursive: true,
+      });
+      writeFileSync(
+        path.join(dir, "crates", "ipab-kernel", "src", "lib.rs"),
+        `pub const META: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/app-protocol/package.json"));\n`,
+      );
+      writeFileSync(
+        path.join(dir, "crates", "ipab-kernel", "build.rs"),
+        `fn main() {\n    println!("cargo:rerun-if-changed=../../packages/app-protocol/package.json");\n}\n`,
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, false);
+      assert.ok(
+        result.violations.some((v) => v.includes("include_str!")),
+        result.violations.join("\n"),
+      );
+      assert.ok(
+        result.violations.some((v) => v.includes("cargo:rerun-if-changed")),
+        result.violations.join("\n"),
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not false-positive on Rust comments mentioning packages/app-protocol", () => {
+    const dir = createCleanFixture();
+    try {
+      mkdirSync(path.join(dir, "crates", "ipab-kernel", "src"), {
+        recursive: true,
+      });
+      writeFileSync(
+        path.join(dir, "crates", "ipab-kernel", "build.rs"),
+        `// ABI compatible with ../../packages/app-protocol/package.json\n/* include_str!("../../packages/app-protocol/package.json") */\nfn main() {}\n`,
+      );
+      writeFileSync(
+        path.join(dir, "crates", "ipab-kernel", "src", "lib.rs"),
+        `/// Wire format mirrors ../../packages/app-protocol/src/frames.ts\npub fn ok() -> bool { true }\n`,
+      );
+      const result = checkBoundaries(dir);
+      assert.equal(result.ok, true, result.violations.join("\n"));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
