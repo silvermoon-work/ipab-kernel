@@ -36,7 +36,7 @@ Node 可用 `http.request` 的 `socketPath`，Go 替换 `DialContext`，Python �
 
 ### 2.2 HTTP/1.1 线缆子集
 
-采用 RFC 9110、9112。`Host: localhost` 仅是语法占位符。请求目标为大小写敏感的 origin-form。控制方法 `域.动作` 唯一映射到 `POST /v1/域/动作`，参数和成功结果直接为 UTF-8 `application/json`，没有 RPC 外壳、批请求或请求 ID。空对象也发 `{}`。
+采用 RFC 9110、9112。`Host: localhost` 仅是语法占位符。请求目标为大小写敏感的 origin-form，不允许原文 `#` 片段。控制方法 `域.动作` 唯一映射到 `POST /v1/域/动作`，参数和成功结果直接为 UTF-8 `application/json`，没有 RPC 外壳、批请求或请求 ID。空对象也发 `{}`。
 
 | 路由 | 请求体 | 成功响应 |
 |---|---|---|
@@ -104,7 +104,7 @@ kernel.inspect({}): KernelInfo
 | `type` | 必填，安全相对路径 | 包内纯类型定义文件路径 |
 | `preview` | 可省略，出现时为非空白安全相对路径 | 预览清单文件路径，缺省 `null` |
 
-路径必须解析到包内已有文件，满足 §3 加前导 `/` 后的段规则，长度不超过 1024 个 UTF-16 码元；另禁 `: % * ? " < > | #` 这些字符及段尾的点或空格。上述文件名与 `.bundle.yaml`、`.bundle-ignore` 进行小写比较，不得重名或互为路径祖先。清单及类型源文件另允许格式标记 `version: 0`，只校验不进入五字段视图或类型哈希；拒绝其他未声明字段。
+路径必须解析到包内已有文件，满足 §3 加前导 `/` 后的段规则，长度不超过 1024 个 UTF-16 码元；另禁 `: * ? " < > |` 这些字符及段尾的点或空格。路径是原文；`#` 和 `%` 是普通文件名字符，不进行 URI 解码。上述文件名与 `.bundle.yaml`、`.bundle-ignore` 进行小写比较，不得重名或互为路径祖先。清单及类型源文件另允许格式标记 `version: 0`，只校验不进入五字段视图或类型哈希；拒绝其他未声明字段。
 
 **类型标识**：按 `@ipab/bundle` 的 `normalizeBundleType` 与 `encodeSchema` 语义解析 `type` 指向的文件。纯类型仅含必需的有效 MIME 字符串 `contentType` 和可选的 `schema`（JSON Schema Draft 2020-12 对象或布尔值）。保留原 MIME 拼写和参数，不展开引用、不联网。`schema` 缺失时只编码 `{contentType}`，不得补 `null`、`true` 或 `{}`；显式 `false` 也必须保留。检查 Schema 合法性及数据限制（深度 64、节点 100000、规范块至多 1 MiB），按 canonical DAG-CBOR 编码**整个规范化纯类型对象**，取 `CIDv1(dag-cbor=0x71, sha2-256(bytes))` 为 `tid`。既不是类型文件的 UnixFS CID，也不是仅对 `schema` 字段求哈希。
 

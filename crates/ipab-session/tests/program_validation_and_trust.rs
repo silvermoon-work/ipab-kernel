@@ -11,10 +11,9 @@ use ipab_protocol::{
     from_slice_strict, Detail, ErrorCode, SessionRequestParams, SessionStartRequest,
     SessionStopRequest, State, UInt,
 };
-#[cfg(unix)]
-use ipab_session::materialize_readonly;
 use ipab_session::{
-    validate_entry_path, validate_program_entries, ProgramEntry, ProgramEntryKind, SessionError,
+    materialize_readonly, validate_entry_path, validate_program_entries, ProgramEntry,
+    ProgramEntryKind, SessionError,
 };
 use tokio::sync::Notify;
 
@@ -471,6 +470,49 @@ fn pv05_unsafe_materialization_paths_and_collisions_rejected() {
             kind: ProgramEntryKind::File(b"export {}".to_vec()),
         }];
         assert!(materialize_readonly(&link_base, "index.mjs", &valid_entries).is_err());
+    }
+}
+
+#[test]
+fn materialization_preserves_literal_hash_and_percent_but_rejects_device_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let entry = "main #1%.mjs";
+    let mut entries: Vec<_> = [
+        entry,
+        "issue #37.md",
+        "100% complete.txt",
+        "C#/%20literal.txt",
+        "C#/ literal.txt",
+    ]
+    .into_iter()
+    .map(|rel_path| ProgramEntry {
+        rel_path: rel_path.into(),
+        kind: ProgramEntryKind::File(rel_path.as_bytes().to_vec()),
+    })
+    .collect();
+    let workspace = materialize_readonly(tmp.path(), entry, &entries).unwrap();
+    assert_eq!(workspace.entry_file(), workspace.root_dir().join(entry));
+    for file in &entries {
+        assert_eq!(
+            std::fs::read(workspace.root_dir().join(&file.rel_path)).unwrap(),
+            file.rel_path.as_bytes()
+        );
+    }
+    workspace.cleanup().unwrap();
+
+    for forbidden in ["C#/NUL.txt", "100%/con.md", "#1/COM1", "notes%/LPT9.txt"] {
+        entries.push(ProgramEntry {
+            rel_path: forbidden.into(),
+            kind: ProgramEntryKind::File(vec![]),
+        });
+        assert_eq!(
+            materialize_readonly(tmp.path(), entry, &entries)
+                .unwrap_err()
+                .code(),
+            ErrorCode::SessionInvalidProgram
+        );
+        entries.pop();
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 }
 

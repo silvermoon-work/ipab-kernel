@@ -22,6 +22,8 @@ import {
   validateSchemaValue,
   schemaDialect,
 } from "../src/index.js";
+import { assertJson, normalizeBundleManifest } from "../src/parsing.js";
+import { isSafeRelativePath } from "../src/safe-path.js";
 import { decodeSchema } from "../src/schema.js";
 import type { BundleLimits, JsonSchema } from "../src/index.js";
 
@@ -1220,10 +1222,8 @@ describe("closed schema profile and safe parsing", { tags: ["unit"] }, () => {
     "../x",
     "x//y",
     "x\\y",
-    "x%20",
     "x:y",
     "x?y",
-    "x#y",
     "x*y",
     'x"y',
     "x<y",
@@ -1236,9 +1236,70 @@ describe("closed schema profile and safe parsing", { tags: ["unit"] }, () => {
     "x\u0000y",
     "x\u007fy",
     "\uD800",
+    "C#//file.txt",
+    "C#/../escape.txt",
+    "100%/./file.txt",
+    "C#\\file.txt",
+    "C#:bad.txt",
+    "100%?.txt",
+    "issue #37.",
+    "100% ",
+    "issue #\u001f.md",
     "x".repeat(1025),
   ])("rejects unsafe paths", (path) => {
     expect(() => safePath(path)).toThrow();
+  });
+  it("keeps literal hash and percent paths, including at the raw length limit", () => {
+    const limit = [
+      ...Array<string>(4).fill("#%".repeat(125)),
+      "%".repeat(20),
+    ].join("/");
+    expect(limit).toHaveLength(1024);
+    for (const path of [
+      "issue #37.md",
+      "100% complete.txt",
+      "C#/%20literal.txt",
+      "C#/ literal.txt",
+      "C#.md",
+      "100%.txt",
+      "notes/a%GGb.txt",
+      "notes/%2520.txt",
+      "notes/a+b#1.md",
+      "notes/%2e%2e",
+      limit,
+    ]) {
+      expect(isSafeRelativePath(path)).toBe(true);
+      expect(safePath(path)).toBe(path);
+    }
+    expect(() => safePath(`${limit}x`)).toThrow();
+    for (const path of ["issue #\uD800.md", "100%\uDC00.txt"]) {
+      expect(isSafeRelativePath(path)).toBe(false);
+      expect(() => safePath(path)).toThrow();
+      expect(() => assertJson({ path })).toThrow("surrogate");
+    }
+  });
+  it("preserves manifest names without weakening collision checks", () => {
+    const paths = {
+      entry: "issue #37.md",
+      type: "100% complete.txt",
+      preview: "C#/%20literal.txt",
+    };
+    expect(normalizeBundleManifest({ ...manifest(), ...paths })).toMatchObject(
+      paths,
+    );
+    for (const overlap of [
+      { entry: "A%.md", type: "a%.md" },
+      { entry: "C#/a.md", preview: "c#/A.md" },
+      { entry: "C#", type: "c#/%20literal.txt" },
+      { preview: "ISSUE #37.MD/child.txt" },
+      { entry: ".BUNDLE.YAML" },
+      { entry: ".bundle.yaml/sub.txt" },
+      { type: ".Bundle-Ignore" },
+    ]) {
+      expect(() =>
+        normalizeBundleManifest({ ...manifest(), ...paths, ...overlap }),
+      ).toThrow();
+    }
   });
   it("rejects schema directory manifests, builtin keys, invalid schema codecs and invalid entry fields", async () => {
     const schema = await encodeSchema(definition({}));

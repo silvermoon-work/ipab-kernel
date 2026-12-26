@@ -227,7 +227,6 @@ describe(
         "preview\\cover.png",
         "preview/.hidden/cover.png",
         ".hidden.png",
-        "preview/%2e%2e/cover.png",
         ".bundle-type.yaml",
         "meta/preview.yaml",
         "meta/preview.yaml/sub.png",
@@ -241,6 +240,9 @@ describe(
           ContentBundleError,
         );
       }
+      const literal = "preview/%2e%2e/cover #1%.png";
+      expect(validateBundleThumbnailPath(literal, manifest)).toBe(literal);
+      expect(validateBundleSnapshotPath(literal, manifest)).toBe(literal);
     });
 
     it("enforces exact raster and SVG snapshot byte limits independently", () => {

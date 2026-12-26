@@ -246,15 +246,22 @@
       }
     },
     {
-      "id": "reject-percent",
-      "description": "Reject manifest: percent.",
+      "id": "manifest-literal-percent",
+      "description": "Preserve the literal percent in an entry path.",
       "input": {
         "kind": "manifest",
         "yaml": "title: ' Demo '\nentry: 'a%b'\ntype: type.yaml\n"
       },
       "expected": {
-        "valid": false,
-        "errorCode": "session.invalidProgram"
+        "valid": true,
+        "normalized": {
+          "title": " Demo ",
+          "description": "",
+          "entry": "a%b",
+          "type": "type.yaml",
+          "preview": null
+        },
+        "manifestCid": "bafybeigexsgio6mc2yh62reknfwspxasz5pjchikycvyh6g6rqzvzheupq"
       }
     },
     {
@@ -330,15 +337,22 @@
       }
     },
     {
-      "id": "reject-hash",
-      "description": "Reject manifest: hash.",
+      "id": "manifest-literal-hash",
+      "description": "Preserve the literal hash in an entry path.",
       "input": {
         "kind": "manifest",
         "yaml": "title: ' Demo '\nentry: 'a#b'\ntype: type.yaml\n"
       },
       "expected": {
-        "valid": false,
-        "errorCode": "session.invalidProgram"
+        "valid": true,
+        "normalized": {
+          "title": " Demo ",
+          "description": "",
+          "entry": "a#b",
+          "type": "type.yaml",
+          "preview": null
+        },
+        "manifestCid": "bafybeihtrt73vjl2m7iqricee2ncixy67wavlz5krm5sy36rtn3rl4wgzu"
       }
     },
     {

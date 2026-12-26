@@ -392,6 +392,25 @@ fn p16_path_nfc_case_and_literal_percent() {
 
     let p = Path::parse("/a+b/%2F/col:on").unwrap();
     assert_eq!(p.segments(), vec!["a+b", "%2F", "col:on"]);
+    for path in [
+        "/issue #37.md",
+        "/100% complete.txt",
+        "/C#/%20literal.txt",
+        "/C#/ literal.txt",
+        "/a%GGb",
+        "/%2520",
+        "/a?b",
+        "/foo.",
+        "/bar ",
+    ] {
+        assert_eq!(Path::parse(path).unwrap().as_str(), path);
+    }
+    for json in [
+        r##"{"root":null,"path":"/issue #\uD800.md"}"##,
+        r#"{"root":null,"path":"/100%\uDC00.txt"}"#,
+    ] {
+        assert!(serde_json::from_str::<Target>(json).is_err());
+    }
 }
 
 #[test]
@@ -581,17 +600,33 @@ fn p20_range_resolution() {
 
 #[test]
 fn p21_bundle_relative_paths_and_collisions() {
-    let entry = BundleRelativePath::parse("src/index.mjs").unwrap();
-    let ty = BundleRelativePath::parse("type.yaml").unwrap();
-    let preview = BundleRelativePath::parse("images/view.yaml").unwrap();
+    let entry = BundleRelativePath::parse("issue #37.md").unwrap();
+    let ty = BundleRelativePath::parse("100% complete.txt").unwrap();
+    let preview = BundleRelativePath::parse("C#/%20literal.txt").unwrap();
     assert!(validate_bundle_path_set(&entry, &ty, Some(&preview)).is_ok());
+    for path in [
+        entry.as_str(),
+        ty.as_str(),
+        preview.as_str(),
+        "C#/ literal.txt",
+        "C#.md",
+        "100%.txt",
+        "notes/a%GGb.txt",
+        "notes/%2520.txt",
+        "notes/a+b#1%.md",
+        "notes/%2e%2e",
+        "a%20b",
+        "a#b",
+    ] {
+        assert_eq!(BundleRelativePath::parse(path).unwrap().as_str(), path);
+    }
 
     let seg60 = "😀".repeat(60);
     let mut p1024 = Vec::new();
     for _ in 0..8 {
         p1024.push(seg60.clone());
     }
-    p1024.push("a".repeat(56));
+    p1024.push("#%".repeat(28));
     let s1024 = p1024.join("/");
     assert_eq!(s1024.encode_utf16().count(), 1024);
     assert!(BundleRelativePath::parse(&s1024).is_ok());
@@ -604,18 +639,26 @@ fn p21_bundle_relative_paths_and_collisions() {
         "/leading",
         "trailing/",
         "a:b",
-        "a%20b",
         "a*b",
         "a?b",
         "a\"b",
         "a<b",
         "a>b",
         "a|b",
-        "a#b",
         "dir./file",
         "file.",
         "dir /file",
         "file ",
+        "C#//file.txt",
+        "C#/../escape.txt",
+        "100%/./file.txt",
+        "C#\\file.txt",
+        "C#:bad.txt",
+        "100%?.txt",
+        "issue #37.",
+        "100% ",
+        "issue #\x1f.md",
+        "100%\x7f.txt",
     ] {
         assert!(
             BundleRelativePath::parse(bad).is_err(),
@@ -623,11 +666,11 @@ fn p21_bundle_relative_paths_and_collisions() {
         );
     }
 
-    let entry_upper = BundleRelativePath::parse("Type.YAML").unwrap();
+    let entry_upper = BundleRelativePath::parse("100% COMPLETE.TXT").unwrap();
     assert!(validate_bundle_path_set(&entry_upper, &ty, None).is_err());
 
-    let ancestor = BundleRelativePath::parse("src").unwrap();
-    assert!(validate_bundle_path_set(&ancestor, &entry, None).is_err());
+    let ancestor = BundleRelativePath::parse("c#").unwrap();
+    assert!(validate_bundle_path_set(&ancestor, &ty, Some(&preview)).is_err());
 
     let reserved1 = BundleRelativePath::parse(".BUNDLE.YAML").unwrap();
     assert!(validate_bundle_path_set(&reserved1, &ty, None).is_err());

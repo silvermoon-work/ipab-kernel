@@ -1,0 +1,16 @@
+{
+  "files": {
+    "issue #37.md": "A\n",
+    "100% complete.txt": "B\n",
+    "C#/%20literal.txt": "C\n",
+    "C#/ literal.txt": "D\n",
+    "notes/a%GGb.txt": "E\n",
+    "notes/a+b.txt": "F\n",
+    "notes/a b.txt": "G\n"
+  },
+  "bundleFiles": {
+    ".bundle.yaml": "title: Literal paths\nentry: 'issue #37.md'\ntype: 'type%.yaml'\npreview: 'C#/%20preview.yaml'\n",
+    "type%.yaml": "contentType: text/markdown\n",
+    "C#/%20preview.yaml": "version: 0\n"
+  }
+}

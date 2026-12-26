@@ -199,6 +199,62 @@ async function directory() {
 }
 describe("deterministic bounded UnixFS CAR construction", () => {
   it(
+    "builds a disk tree with literal hash and percent names without rewriting its links",
+    { tags: ["unit"] },
+    async () => {
+      const fixture: {
+        files: Record<string, string>;
+        bundleFiles: Record<string, string>;
+      } = JSON.parse(
+        await readFile(
+          new URL(
+            "../../../spec/golden-vectors/literal-paths.json",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      );
+      const dir = await directory();
+      const original = Object.entries({
+        ...fixture.files,
+        ...fixture.bundleFiles,
+      });
+      await Promise.all(
+        original.map(async ([name, value]) => {
+          const file = join(dir, name);
+          await mkdir(resolve(file, ".."), { recursive: true });
+          await writeFile(file, value);
+        }),
+      );
+      const car = await encodeBundleCar(await filesystemTree(dir));
+      try {
+        const decoded = await decode(await consume(car.stream));
+        expect(decoded.root).toEqual(car.cid);
+        const bundle = await openBundle(decoded.root, decoded);
+        expect(bundle.manifest).toMatchObject({
+          entry: "issue #37.md",
+          type: "type%.yaml",
+          preview: "C#/%20preview.yaml",
+        });
+        const recovered = new Map<string, Uint8Array>();
+        for (const [name, value] of original) {
+          const bytes = await consume(await bundle.readFile(name));
+          expect(bytes).toEqual(text(value));
+          recovered.set(name, bytes);
+        }
+        const rebuilt = await encodeBundleCar(memoryTree(recovered));
+        try {
+          expect(rebuilt.cid.toString()).toBe(car.cid.toString());
+        } finally {
+          await rebuilt.close();
+        }
+      } finally {
+        await car.close();
+      }
+    },
+  );
+
+  it(
     "streams an opaque entry larger than 64 MiB through a validated CAR",
     { tags: ["unit"], timeout: 60000 },
     async () => {

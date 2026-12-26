@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
 import { getEventListeners } from "node:events";
 import fs from "node:fs";
+import http from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { after, before, describe, it } from "node:test";
@@ -128,12 +129,20 @@ describe("@ipab/kernel-client real-binary E2E", () => {
       // Provision only the private fixture directories checked by the daemon.
       const runtime = path.join(stateDir, "runtime");
       fs.mkdirSync(runtime);
-      const sid = execFileSync("powershell.exe", [
+      const [sid, ...owners] = execFileSync("powershell.exe", [
         "-NoProfile", "-NonInteractive", "-Command",
-        "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value",
-      ], { encoding: "utf8" }).trim();
-      for (const dir of [stateDir, runtime]) {
-        execFileSync("icacls.exe", [dir, "/setowner", `*${sid}`]);
+        "$ErrorActionPreference = 'Stop'; " +
+          "[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value; " +
+          "foreach ($dir in @($env:IPAB_TEST_STATE_DIR, (Join-Path $env:IPAB_TEST_STATE_DIR 'runtime'))) { " +
+          "([System.IO.DirectoryInfo]::new($dir)).GetAccessControl().GetOwner([System.Security.Principal.SecurityIdentifier]).Value }",
+      ], {
+        encoding: "utf8",
+        env: { ...process.env, IPAB_TEST_STATE_DIR: stateDir },
+      }).trim().split(/\r?\n/);
+      for (const [index, dir] of [stateDir, runtime].entries()) {
+        if (owners[index] !== sid) {
+          execFileSync("icacls.exe", [dir, "/setowner", `*${sid}`]);
+        }
       }
     }
     fs.writeFileSync(trustRootPath, JSON.stringify(ownerRoot.publicJwk), "utf8");
@@ -306,6 +315,106 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     assert.ok(carBytes.length > 0);
     const carReceipt = await client.uploadCar(Readable.from([carBytes]));
     assert.equal(carReceipt.cid, carDownload.nodeCid);
+  });
+
+  it("preserves literal hash and percent through JSON, HTTP file and CAR round trips", async () => {
+    const fixture = JSON.parse(fs.readFileSync(
+      new URL("../../../spec/golden-vectors/literal-paths.json", import.meta.url),
+      "utf8",
+    ));
+    for (const [mount, kind, files] of [
+      ["/literal-tree", "directory", fixture.files],
+      ["/literal-bundle", "bundle", { ...fixture.files, ...fixture.bundleFiles }],
+    ]) {
+      const incoming = await Promise.all(Object.entries(files).map(async ([name, value]) => {
+        const bytes = Buffer.from(value);
+        const { cid } = await client.uploadFile(bytes);
+        return { name, bytes, cid };
+      }));
+      await client.content.commit({
+        expectedHead: null,
+        changes: incoming.map(({ name, cid }) => ({
+          kind: "bind", path: `${mount}/${name}`, cid, expect: { kind: "absent" },
+        })),
+      });
+      const target = { root: null, path: mount };
+      const original = await client.content.inspect({ target });
+      assert.equal(original.node.kind, kind);
+      if (kind === "bundle") {
+        const { entry, type, preview } = original.node.manifest;
+        assert.deepEqual([entry, type, preview], [
+          "issue #37.md", "type%.yaml", "C#/%20preview.yaml",
+        ]);
+        if (process.env.IPAB_TEST_BUILDER_CAR) {
+          const built = await client.uploadCar(fs.createReadStream(process.env.IPAB_TEST_BUILDER_CAR));
+          assert.equal(built.cid, original.cid);
+          const builtBundle = await client.content.inspect({ target: { root: built.cid, path: "/" } });
+          assert.deepEqual(builtBundle.node, original.node);
+        }
+      }
+
+      const exported = await client.downloadCar({ target });
+      assert.equal(exported.nodeCid, original.cid);
+      const imported = await client.uploadCar(exported.stream);
+      assert.equal(imported.cid, original.cid);
+      const rebound = `${mount}-rebound`;
+      await client.content.commit({
+        expectedHead: null,
+        changes: [{ kind: "bind", path: rebound, cid: imported.cid, expect: { kind: "absent" } }],
+      });
+      const reboundTarget = { root: null, path: rebound };
+      assert.equal((await client.content.inspect({ target: reboundTarget })).cid, original.cid);
+
+      const dirNames = new Map();
+      for (const { name, bytes, cid } of incoming) {
+        const parts = name.split("/");
+        for (let i = 0; i < parts.length; i++) {
+          const dir = parts.slice(0, i).join("/");
+          if (!dirNames.has(dir)) dirNames.set(dir, new Set());
+          dirNames.get(dir).add(parts[i]);
+        }
+        const file = { root: null, path: `${rebound}/${name}` };
+        assert.equal((await client.content.inspect({ target: file })).cid, cid);
+        const downloaded = await client.downloadFile({ target: file });
+        assert.equal(downloaded.nodeCid, cid);
+        assert.deepEqual(await readStreamToBuffer(downloaded.stream), bytes);
+        const fileCar = await client.downloadCar({ target: { root: imported.cid, path: `/${name}` } });
+        assert.equal(fileCar.nodeCid, cid);
+        assert.equal((await client.uploadCar(fileCar.stream)).cid, cid);
+      }
+      for (const [dir, names] of dirNames) {
+        const listing = await client.content.list({
+          target: { root: imported.cid, path: dir ? `/${dir}` : "/" },
+          after: null,
+          limit: 32,
+        });
+        assert.equal(listing.next, null);
+        assert.deepEqual(new Set(listing.entries.map(({ name }) => name)), names);
+      }
+      console.log(`${kind} round-trip root: ${original.cid}`);
+    }
+
+    const socketPath = deriveEndpoint(stateDir);
+    for (const endpoint of ["file", "car"]) {
+      for (const query of [
+        "root=head&path=%2F%GG",
+        "root=head&path=%2F%FF",
+        "root=head&path=%2F%00",
+        "root=head&path=%2F%2E%2E%2Fa",
+        "root=head&path=%2Fliteral-tree%2Fissue%20%2337.md#fragment",
+        "root=head&path=%2F&path=%2F",
+        "root=head&root=head&path=%2F",
+        "path=%2F",
+      ]) {
+        const response = await new Promise((resolve, reject) => {
+          http.get({ socketPath, path: `/v1/content/${endpoint}?${query}` }, resolve)
+            .on("error", reject);
+        });
+        const body = await readStreamToBuffer(response);
+        assert.equal(response.statusCode, 400, query);
+        assert.equal(JSON.parse(body.toString()).error.code, "protocol.invalidRequest", query);
+      }
+    }
   });
 
   it("cancels a paused download after response headers without affecting ping", async () => {

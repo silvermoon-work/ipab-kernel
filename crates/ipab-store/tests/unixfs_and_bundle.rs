@@ -955,6 +955,44 @@ fn b11_bundle_source_retention_across_car_roundtrip_and_gc() {
 }
 
 #[test]
+fn bundle_car_import_preserves_literal_manifest_paths_in_a_fresh_store() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../spec/golden-vectors/literal-paths.json"
+    ))
+    .unwrap();
+    let source = TestHarness::new();
+    let mut changes = Vec::new();
+    for section in ["files", "bundleFiles"] {
+        for (name, value) in fixture[section].as_object().unwrap() {
+            let bytes = value.as_str().unwrap().as_bytes();
+            let cid = source.store.upload_file(bytes).unwrap().cid;
+            changes.push(bind_change(&format!("/pkg/{name}"), cid, Condition::Absent));
+        }
+    }
+    source.store.commit(&commit_req(None, changes)).unwrap();
+    let original = source.store.inspect(&inspect_req(None, "/pkg")).unwrap();
+    let exported = source.store.export_car(&target(None, "/pkg")).unwrap();
+
+    let dest = TestHarness::new();
+    let receipt = dest.store.upload_car(&exported.bytes[..]).unwrap();
+    assert_eq!(receipt.cid, original.cid);
+    dest.store
+        .commit(&commit_req(
+            None,
+            vec![bind_change("/pkg", receipt.cid, Condition::Absent)],
+        ))
+        .unwrap();
+    let rebound = dest.store.inspect(&inspect_req(None, "/pkg")).unwrap();
+    assert_eq!(rebound.cid, original.cid);
+    let Node::Bundle { manifest, .. } = rebound.node else {
+        panic!("expected a recognized Bundle after CAR import");
+    };
+    assert_eq!(manifest.entry.as_str(), "issue #37.md");
+    assert_eq!(manifest.r#type.as_str(), "type%.yaml");
+    assert_eq!(manifest.preview.unwrap().as_str(), "C#/%20preview.yaml");
+}
+
+#[test]
 fn u1_multilevel_file_175_chunks_smoke() {
     // Ensure PatternReader streams cleanly for 175 chunks (45,875,200 bytes).
     let graph = encode_file(PatternReader::new(175 * CHUNK_SIZE as u64)).unwrap();

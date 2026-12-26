@@ -821,8 +821,6 @@ describe(
         "https://evil.example/cover.png",
         "data:image/png;base64,iVBOR",
         "preview/a?b.png",
-        "preview/a#b.png",
-        "preview/a%2fb.png",
         "preview/a\u0000b.png",
         "a".repeat(1025),
         ".bundle.yaml",
@@ -854,6 +852,9 @@ describe(
       expect(() =>
         validateBundleThumbnailPath(null as unknown as string, manifest),
       ).toThrow(expect.objectContaining({ code: "PATH_INVALID" }));
+      for (const name of ["preview/a#b.png", "preview/a%2fb.png"]) {
+        expect(validateBundleThumbnailPath(name, manifest)).toBe(name);
+      }
 
       for (const badPath of [
         "../escape.png",

@@ -134,12 +134,10 @@ impl BundleRelativePath {
                     "bundle-relative path segment must not end with '.' or space",
                 ));
             }
-            if seg.bytes().any(|b| {
-                matches!(
-                    b,
-                    b':' | b'%' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|' | b'#'
-                )
-            }) {
+            if seg
+                .bytes()
+                .any(|b| matches!(b, b':' | b'*' | b'?' | b'"' | b'<' | b'>' | b'|'))
+            {
                 return Err(invalid_path(
                     "forbidden character in bundle-relative path segment",
                 ));

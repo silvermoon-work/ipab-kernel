@@ -472,6 +472,14 @@ fn validate_raw_header_block(header_block: &[u8]) -> Result<u64, Failure> {
             None,
         ));
     }
+    // The HTTP URI parser drops fragments before routing sees the target.
+    if target.contains('#') {
+        return Err(Failure::new(
+            ErrorCode::ProtocolInvalidRequest,
+            "HTTP request target must not contain a fragment",
+            None,
+        ));
+    }
 
     let mut cl_count = 0usize;
     let mut body_len = 0;

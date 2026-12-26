@@ -107,7 +107,8 @@ UTF-8 YAML bytes, including final LF, remain significant to source file CIDs.
 | `type-version-zero` | Validated `version: 0` excluded; same bytes/TID as `type-json` |
 | `manifest-defaults`, `manifest-full`, `manifest-reordered` | Exact five-field view and original manifest UnixFS CID; defaults and version exclusion; equal views can have different source CIDs |
 | `reject-duplicate`, `reject-undeclared`, `reject-preview-null` | Strict duplicate-key, undeclared-field and explicit-null preview rejection |
-| `reject-colon`, `reject-percent`, `reject-asterisk`, `reject-question`, `reject-quote`, `reject-less`, `reject-greater`, `reject-pipe`, `reject-hash` | Each prohibited relative-path character independently rejected |
+| `reject-colon`, `reject-asterisk`, `reject-question`, `reject-quote`, `reject-less`, `reject-greater`, `reject-pipe` | Each prohibited relative-path character independently rejected |
+| `manifest-literal-percent`, `manifest-literal-hash` | Preserve literal characters in normalized entry paths and original manifest CIDs |
 | `reject-trailing-dot`, `reject-trailing-space` | Forbidden segment endings rejected |
 | `reject-manifest-collision`, `reject-ignore-collision`, `reject-ancestor` | Case-insensitive reserved-name collision and path-ancestor rejection |
 

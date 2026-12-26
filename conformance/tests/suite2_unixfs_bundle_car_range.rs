@@ -244,6 +244,8 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
             .json();
 
             let mount = format!("/manifests/{id}");
+            let normalized = &v["expected"]["normalized"];
+            let entry = normalized["entry"].as_str().unwrap_or("index.json");
             let mut changes = vec![
                 Change::Bind {
                     path: IpabPath::parse(&format!("{mount}/.bundle.yaml")).unwrap(),
@@ -256,14 +258,14 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
                     expect: Condition::Any,
                 },
                 Change::Bind {
-                    path: IpabPath::parse(&format!("{mount}/index.json")).unwrap(),
+                    path: IpabPath::parse(&format!("{mount}/{entry}")).unwrap(),
                     cid: entry_receipt.cid.clone(),
                     expect: Condition::Any,
                 },
             ];
-            if id == "manifest-full" {
+            if let Some(preview) = normalized["preview"].as_str() {
                 changes.push(Change::Bind {
-                    path: IpabPath::parse(&format!("{mount}/images/view.yaml")).unwrap(),
+                    path: IpabPath::parse(&format!("{mount}/{preview}")).unwrap(),
                     cid: entry_receipt.cid.clone(),
                     expect: Condition::Any,
                 });
