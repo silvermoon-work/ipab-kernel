@@ -1,6 +1,6 @@
 {
   "name": "@ipab/bundle",
-  "version": "0.3.0-rc.0",
+  "version": "0.3.0-rc.1",
   "description": "Pure TypeScript runtime for IPAB Content Bundles and schemas",
   "license": "MIT",
   "type": "module",

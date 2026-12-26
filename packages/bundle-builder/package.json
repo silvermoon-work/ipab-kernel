@@ -1,6 +1,6 @@
 {
   "name": "@ipab/bundle-builder",
-  "version": "0.3.0-rc.0",
+  "version": "0.3.0-rc.1",
   "description": "Pure TypeScript deterministic UnixFS CAR builder for IPAB Content Bundles",
   "license": "MIT",
   "type": "module",
@@ -44,7 +44,7 @@
     "test-coverage": "vitest run --root . --config ../vitest.config.mjs --coverage"
   },
   "dependencies": {
-    "@ipab/bundle": "0.3.0-rc.0",
+    "@ipab/bundle": "0.3.0-rc.1",
     "@ipld/car": "5.4.6",
     "@ipld/dag-pb": "4.2.0",
     "ipfs-unixfs": "13.1.2",

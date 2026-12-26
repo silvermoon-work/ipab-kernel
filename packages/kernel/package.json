@@ -1,6 +1,6 @@
 {
   "name": "@ipab/kernel",
-  "version": "0.3.1-rc.0",
+  "version": "0.3.1-rc.1",
   "description": "IPAB 0.3.0 local microkernel launcher and platform binary resolver",
   "license": "MIT",
   "type": "module",
@@ -27,12 +27,12 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "optionalDependencies": {
-    "@ipab/kernel-darwin-arm64": "0.3.1-rc.0",
-    "@ipab/kernel-darwin-x64": "0.3.1-rc.0",
-    "@ipab/kernel-linux-x64-gnu": "0.3.1-rc.0",
-    "@ipab/kernel-linux-arm64-gnu": "0.3.1-rc.0",
-    "@ipab/kernel-win32-x64-msvc": "0.3.1-rc.0",
-    "@ipab/kernel-win32-arm64-msvc": "0.3.1-rc.0"
+    "@ipab/kernel-darwin-arm64": "0.3.1-rc.1",
+    "@ipab/kernel-darwin-x64": "0.3.1-rc.1",
+    "@ipab/kernel-linux-x64-gnu": "0.3.1-rc.1",
+    "@ipab/kernel-linux-arm64-gnu": "0.3.1-rc.1",
+    "@ipab/kernel-win32-x64-msvc": "0.3.1-rc.1",
+    "@ipab/kernel-win32-arm64-msvc": "0.3.1-rc.1"
   },
   "repository": {
     "type": "git",

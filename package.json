@@ -1,7 +1,7 @@
 {
   "name": "ipab-kernel-workspace",
   "private": true,
-  "version": "0.3.1-rc.0",
+  "version": "0.3.1-rc.1",
   "license": "MIT",
   "engines": {
     "node": ">=22.0.0"
