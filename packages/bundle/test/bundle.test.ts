@@ -1275,7 +1275,9 @@ describe("closed schema profile and safe parsing", { tags: ["unit"] }, () => {
     for (const path of ["issue #\uD800.md", "100%\uDC00.txt"]) {
       expect(isSafeRelativePath(path)).toBe(false);
       expect(() => safePath(path)).toThrow();
-      expect(() => assertJson({ path })).toThrow("surrogate");
+      expect(() => {
+        assertJson({ path });
+      }).toThrow("surrogate");
     }
   });
   it("preserves manifest names without weakening collision checks", () => {

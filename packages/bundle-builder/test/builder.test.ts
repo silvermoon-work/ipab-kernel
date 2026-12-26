@@ -202,10 +202,7 @@ describe("deterministic bounded UnixFS CAR construction", () => {
     "builds a disk tree with literal hash and percent names without rewriting its links",
     { tags: ["unit"] },
     async () => {
-      const fixture: {
-        files: Record<string, string>;
-        bundleFiles: Record<string, string>;
-      } = JSON.parse(
+      const fixture = JSON.parse(
         await readFile(
           new URL(
             "../../../spec/golden-vectors/literal-paths.json",
@@ -213,7 +210,10 @@ describe("deterministic bounded UnixFS CAR construction", () => {
           ),
           "utf8",
         ),
-      );
+      ) as {
+        files: Record<string, string>;
+        bundleFiles: Record<string, string>;
+      };
       const dir = await directory();
       const original = Object.entries({
         ...fixture.files,

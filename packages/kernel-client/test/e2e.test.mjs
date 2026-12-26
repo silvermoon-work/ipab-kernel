@@ -326,6 +326,9 @@ describe("@ipab/kernel-client real-binary E2E", () => {
       ["/literal-tree", "directory", fixture.files],
       ["/literal-bundle", "bundle", { ...fixture.files, ...fixture.bundleFiles }],
     ]) {
+      // Builder's local CAR includes a type sidecar. This fixture contains only the UnixFS closure sent to L0.
+      const builderCar = kind === "bundle" && process.env.IPAB_TEST_BUILDER_CONTENT_CAR;
+      const built = builderCar && await client.uploadCar(fs.createReadStream(builderCar));
       const incoming = await Promise.all(Object.entries(files).map(async ([name, value]) => {
         const bytes = Buffer.from(value);
         const { cid } = await client.uploadFile(bytes);
@@ -345,8 +348,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
         assert.deepEqual([entry, type, preview], [
           "issue #37.md", "type%.yaml", "C#/%20preview.yaml",
         ]);
-        if (process.env.IPAB_TEST_BUILDER_CAR) {
-          const built = await client.uploadCar(fs.createReadStream(process.env.IPAB_TEST_BUILDER_CAR));
+        if (built) {
           assert.equal(built.cid, original.cid);
           const builtBundle = await client.content.inspect({ target: { root: built.cid, path: "/" } });
           assert.deepEqual(builtBundle.node, original.node);
