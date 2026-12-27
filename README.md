@@ -48,7 +48,7 @@ cargo clippy --workspace --all-targets
 This repository maintains **two independent npm dependency graphs**:
 
 - **Outer kernel workspace** (`package.json` + `package-lock.json`): owns `@ipab/kernel` and `@ipab/kernel-client` (`ci.yml`, `publish-npm.yaml`).
-- **Inner TS packages workspace** (`packages/package.json` + `packages/package-lock.json`, pinned to `packages/.node-version` and `npm@11.21.3`): owns pure-TypeScript protocol/library packages (`@ipab/app-protocol`, `@ipab/bundle`, `@ipab/bundle-builder`) verified against `spec/golden-vectors/` (`ts-ci.yml`, `publish-ts.yaml`).
+- **Inner TS packages workspace** (`packages/package.json` + `packages/package-lock.json`, pinned to `packages/.node-version` and `npm@11.21.3`): owns pure-TypeScript protocol/library packages (`@ipab/app-protocol`, `@ipab/bundle`, `@ipab/bundle-builder`) verified against `spec/golden-vectors/` (`ts-ci.yml`, `publish-npm.yaml`).
 
 Run all inner TS workspace checks from `packages/`:
 
@@ -62,7 +62,7 @@ npm run check
 
 `crates/*` (Rust microkernel) and `packages/kernel-client` must never depend on or import `@ipab/app-protocol`, `@ipab/bundle`, `@ipab/bundle-*`, or the inner TS workspace (`packages/package.json` / `packages/node_modules`). This boundary is enforced automatically by `npm run boundary-check` inside `ts-ci.yml`.
 
-### Independent TS Package Releases (`publish-ts.yaml`)
+### Independent TS Package Releases (`publish-npm.yaml`)
 
 Each inner TS package releases independently via npm OIDC Trusted Publishing (`environment: npm`, `id-token: write`, no stored `NPM_TOKEN`):
 
@@ -70,5 +70,5 @@ Each inner TS package releases independently via npm OIDC Trusted Publishing (`e
   - `@ipab/app-protocol`: `app-protocol-v<x.y.z[-rc.n]>`
   - `@ipab/bundle`: `bundle-v<x.y.z[-rc.n]>`
   - `@ipab/bundle-builder`: `bundle-builder-v<x.y.z[-rc.n]>` (requires its pinned `@ipab/bundle` version to already be published on npm)
-- Manual `workflow_dispatch` on `publish-ts.yaml` is dry-run only and never publishes.
-- Before publishing the first release of a migrated package from this repository, the npm package owner must configure npm Trusted Publishing pointing to `silvermoon-work/ipab-kernel`, workflow `publish-ts.yaml`, environment `npm`, and retire any legacy `silvermoon-work/ipab` publisher binding.
+- Manual `workflow_dispatch` with `tag` on `publish-npm.yaml` is dry-run only and never publishes.
+- Before publishing the first release of a migrated package from this repository, the npm package owner must configure npm Trusted Publishing pointing to `silvermoon-work/ipab-kernel`, workflow `publish-npm.yaml`, environment `npm`, and retire any legacy `silvermoon-work/ipab` publisher binding.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,12 @@ import {
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, "..", "..", "..");
 const publishWorkflowPath = path.join(
+  repoRoot,
+  ".github",
+  "workflows",
+  "publish-npm.yaml",
+);
+const legacyTsPublishWorkflowPath = path.join(
   repoRoot,
   ".github",
   "workflows",
@@ -300,25 +306,33 @@ describe("verifyInternalDependenciesOnRegistry", () => {
   });
 });
 
-describe("publish-ts.yaml workflow invariants", () => {
+describe("publish-npm.yaml TS release workflow invariants", () => {
   const workflowText = readFileSync(publishWorkflowPath, "utf8").replaceAll(
     "\r\n",
     "\n",
   );
-  const publishJobStart = workflowText.indexOf("\n  publish:\n");
+  const publishJobStart = workflowText.indexOf("\n  ts-publish:\n");
   const publishJobText =
     publishJobStart === -1 ? "" : workflowText.slice(publishJobStart);
 
-  it("configures tokenless setup-node in publish job without registry-url auth placeholder", () => {
-    assert.ok(publishJobText.length > 0, "publish job must exist");
+  it("removes legacy publish-ts.yaml in favor of unified publish-npm.yaml", () => {
+    assert.equal(
+      existsSync(legacyTsPublishWorkflowPath),
+      false,
+      "legacy .github/workflows/publish-ts.yaml must not exist",
+    );
+  });
+
+  it("configures tokenless setup-node in ts-publish job without registry-url auth placeholder", () => {
+    assert.ok(publishJobText.length > 0, "ts-publish job must exist");
     assert.ok(
       publishJobText.includes("uses: actions/setup-node@v4"),
-      "publish job must use actions/setup-node@v4",
+      "ts-publish job must use actions/setup-node@v4",
     );
     assert.equal(
       /^\s*registry-url\s*:/m.test(publishJobText),
       false,
-      "publish job setup-node must not set registry-url (which exports NODE_AUTH_TOKEN placeholder)",
+      "ts-publish job setup-node must not set registry-url (which exports NODE_AUTH_TOKEN placeholder)",
     );
     assert.ok(
       publishJobText.includes("--registry https://registry.npmjs.org"),
@@ -335,13 +349,13 @@ describe("publish-ts.yaml workflow invariants", () => {
     assert.ok(publishJobText.includes("--provenance"));
   });
 
-  it("keeps workflow_dispatch strictly dry-run-only (cannot enter publish job)", () => {
+  it("keeps workflow_dispatch strictly dry-run-only (cannot enter ts-publish job)", () => {
     assert.ok(workflowText.includes("workflow_dispatch:"));
     assert.ok(
       publishJobText.includes(
-        "if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/') }}",
+        "if: ${{ github.event_name == 'push' && (startsWith(github.ref, 'refs/tags/app-protocol-v') || startsWith(github.ref, 'refs/tags/bundle-v') || startsWith(github.ref, 'refs/tags/bundle-builder-v')) }}",
       ),
-      "publish job must only run on tag push, never on workflow_dispatch",
+      "ts-publish job must only run on TS tag push, never on workflow_dispatch",
     );
   });
 

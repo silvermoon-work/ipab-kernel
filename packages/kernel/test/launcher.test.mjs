@@ -279,17 +279,31 @@ describe("release workflow npm OIDC Trusted Publishing alignment", () => {
       false,
       "legacy .github/workflows/release.yml must not exist"
     );
+    assert.equal(
+      fs.existsSync(path.join(REPO_ROOT, ".github/workflows/publish-ts.yaml")),
+      false,
+      "legacy .github/workflows/publish-ts.yaml must not exist"
+    );
 
     const yaml = fs.readFileSync(workflowPath, "utf8").replace(/\r\n/g, "\n");
-    assert.equal(
-      yaml.includes("NODE_AUTH_TOKEN"),
-      false,
+    assert.doesNotMatch(
+      yaml,
+      /^\s*NODE_AUTH_TOKEN\s*:/m,
       "publish-npm.yaml must not set NODE_AUTH_TOKEN when using OIDC Trusted Publishing"
+    );
+    assert.doesNotMatch(
+      yaml,
+      /^\s*registry-url\s*:/m,
+      "publish-npm.yaml must not set setup-node registry-url when using OIDC Trusted Publishing"
     );
 
     const jobBlocks = yaml.split(/\n(?=  [a-z0-9-]+:\n)/);
     const preflight = jobBlocks.find((block) => block.startsWith("  preflight:\n"));
-    assert.doesNotMatch(preflight, /^    if:/m, "resume must also run version preflight");
+    assert.match(
+      preflight,
+      /startsWith\(github\.ref, 'refs\/tags\/v'\)[\s\S]*github\.event_name == 'workflow_dispatch' && inputs\.tag == ''/,
+      "kernel preflight must run on v* tags and kernel workflow_dispatch (including resume)"
+    );
     assert.match(preflight, /test "\$GITHUB_REF_TYPE" = tag/);
     assert.match(preflight, /test "\$GITHUB_REF_NAME" = "v.*packages\/kernel\/package\.json/);
     const resume = jobBlocks.find((block) => block.startsWith("  publish-npm-meta-and-client:\n"));
