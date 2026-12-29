@@ -254,7 +254,7 @@ describe("@ipab/kernel platform resolution (P03, P04, P05)", () => {
   });
 
   it("throws actionable error naming expected optional platform package when uninstalled", () => {
-    const { name, os: [platform], cpu: [arch] } = EXPECTED_PLATFORMS.find(
+    const { name, os: [platform], cpu: [arch], libc } = EXPECTED_PLATFORMS.find(
       ({ os }) => !os.includes(process.platform)
     );
     assert.throws(
@@ -263,6 +263,7 @@ describe("@ipab/kernel platform resolution (P03, P04, P05)", () => {
           env: {},
           platform,
           arch,
+          libc: libc?.[0],
         }),
       (error) => error.message.includes(`Could not locate platform binary package "${name}"`)
     );
