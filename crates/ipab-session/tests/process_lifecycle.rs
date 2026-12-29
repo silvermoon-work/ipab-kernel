@@ -15,7 +15,7 @@ use ipab_protocol::{
     SessionNotifyRequest, SessionReadLogsRequest, SessionRequestParams, SessionStartRequest,
     SessionStopRequest, State, UInt,
 };
-use ipab_session::SessionEvent;
+use ipab_session::{SessionConfig, SessionEvent};
 
 /// PL-01: Repeated/simultaneous starts with identical CID & argv produce distinct UUIDv4 IDs.
 #[tokio::test]
@@ -459,21 +459,24 @@ async fn pl08_descendant_processes_reaped_on_kill_and_exit() {
     );
 }
 
-/// PL-09: Main process exits while descendant holds pipes open -> bounded 1s drain, waiters settled.
+/// PL-09: Exercise the OS exit/reap path; the supervisor unit test forces both
+/// pipes to stay open through the shared drain deadline independently of reaping.
 #[tokio::test]
 async fn pl09_main_exit_with_open_inherited_pipes_drains_boundedly() {
-    let h = TestHarness::new("unix:///tmp/ipab-test-pl09.sock");
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    let cfg = SessionConfig::new(
+        PathBuf::from(env!("CARGO_BIN_EXE_ipab-session-pl09-fixture")),
+        ws.clone(),
+        "unix:///tmp/ipab-test-pl09.sock",
+    );
+    let h = TestHarness::with_config(tmp, ws, cfg);
     let cid = make_cid("pl09-open-pipe");
     h.authorizer.approve(cid.clone()).await;
-    let src = r#"
-import { spawn } from 'node:child_process';
-spawn(process.execPath, ['-e', 'setInterval(() => {}, 60000);'], { stdio: 'inherit' });
-process.stderr.write('final-stderr');
-setTimeout(() => process.exit(0), 30);
-"#;
-    h.materializer.insert_mjs(cid.clone(), "index.mjs", src);
+    h.materializer.insert_mjs(cid.clone(), "index.mjs", "");
 
-    let t0 = tokio::time::Instant::now();
+    let started = std::time::Instant::now();
     let snap = h
         .manager
         .start(SessionStartRequest {
@@ -482,13 +485,69 @@ setTimeout(() => process.exit(0), 30);
         })
         .await
         .unwrap();
+    eprintln!("PL-09 start returned: {:?}", started.elapsed());
 
-    let (_, exited) = h
-        .events
-        .wait_exited(&snap.process.session_id, Duration::from_secs(3))
-        .await;
+    let sid = &snap.process.session_id;
+    let watchdog = Duration::from_secs(15);
+    let ((observed, descendant), (exited_cursor, exited), waiter) = tokio::join!(
+        async {
+            let (cursor, event) = h
+                .events
+                .wait_for(
+                    watchdog,
+                    |(_, ev)| matches!(ev, SessionEvent::Message(msg) if msg.session_id == *sid),
+                )
+                .await;
+            let SessionEvent::Message(msg) = event else {
+                unreachable!()
+            };
+            let pid = u32::from_le_bytes(msg.payload.data.as_slice().try_into().unwrap());
+            eprintln!(
+                "PL-09 pre-exit marker for inherited-pipe holder {pid} received: {:?}",
+                started.elapsed()
+            );
+            (cursor, pid)
+        },
+        async {
+            let event = h.events.wait_exited(sid, watchdog).await;
+            eprintln!("PL-09 exited received: {:?}", started.elapsed());
+            event
+        },
+        async {
+            let waiter = tokio::time::timeout(
+                watchdog,
+                h.manager.request(SessionRequestParams {
+                    session_id: sid.clone(),
+                    payload: text_payload("leave this request unanswered"),
+                    timeout_milliseconds: UInt::new(120_000),
+                }),
+            )
+            .await
+            .expect("PL-09 request waiter did not settle during exit");
+            eprintln!("PL-09 request waiter returned: {:?}", started.elapsed());
+            waiter
+        },
+    );
+    assert!(snap.cursor.sequence() < observed.sequence());
+    assert!(observed.sequence() < exited_cursor.sequence());
     assert_exit_code(&exited.state, 0);
-    assert!(t0.elapsed() < Duration::from_secs(2));
+    assert_eq!(waiter.unwrap_err().code(), ErrorCode::SessionChannelFailed);
+    eprintln!(
+        "PL-09 published order: running #{}, pre-exit marker #{}, exited #{}",
+        snap.cursor.sequence(),
+        observed.sequence(),
+        exited_cursor.sequence()
+    );
+    #[cfg(windows)]
+    {
+        assert!(
+            !is_pid_alive(descendant),
+            "descendant {descendant} still alive at terminal receipt"
+        );
+        eprintln!("PL-09 descendant {descendant} no longer active at terminal receipt");
+    }
+    #[cfg(not(windows))]
+    assert_ne!(descendant, 0);
 }
 
 /// PL-10: Closed `Exit` variants: normal code, Unix signal (e.g. SIGTERM), forced kill.

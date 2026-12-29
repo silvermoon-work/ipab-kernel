@@ -650,7 +650,7 @@ impl SessionManager {
 
 async fn run_stderr_reader(
     session_id: Id,
-    mut stderr: tokio::process::ChildStderr,
+    mut stderr: impl tokio::io::AsyncRead + Unpin,
     log_ring: Arc<Mutex<LogRing>>,
     events: Arc<dyn SessionEventSink>,
 ) {
@@ -697,8 +697,8 @@ async fn run_supervisor(args: SupervisorArgs) {
         session_id,
         mut proc,
         channel,
-        mut stdout_task,
-        mut stderr_task,
+        stdout_task,
+        stderr_task,
         mut control_rx,
         mut failure_rx,
         workspace,
@@ -767,25 +767,7 @@ async fn run_supervisor(args: SupervisorArgs) {
     // Reap any remaining descendants in the process tree (PL-08, PL-09).
     let exit = proc.finalize_exit(status, forced_kill).await;
 
-    // Drain stdout and stderr bounded by `pipe_drain_timeout` (1s default, PL-09).
-    let drain_deadline = tokio::time::Instant::now() + pipe_drain_timeout;
-    if tokio::time::timeout_at(drain_deadline, &mut stdout_task)
-        .await
-        .is_err()
-    {
-        stdout_task.abort();
-        let _ = stdout_task.await;
-    }
-    if tokio::time::timeout_at(drain_deadline, &mut stderr_task)
-        .await
-        .is_err()
-    {
-        stderr_task.abort();
-        let _ = stderr_task.await;
-    }
-
-    // Settle any remaining pending request waiters (CH-10).
-    channel.close("session exited").await;
+    drain_pipes_and_settle_waiters(&channel, stdout_task, stderr_task, pipe_drain_timeout).await;
 
     // Clean up materialized read-only workspace and release closure pin BEFORE publishing `exited`
     // (PV-04, LG-10, CR-06).
@@ -823,6 +805,32 @@ async fn run_supervisor(args: SupervisorArgs) {
     let _ = done_tx.send(true);
 }
 
+async fn drain_pipes_and_settle_waiters(
+    channel: &ChannelHandle,
+    mut stdout_task: tokio::task::JoinHandle<()>,
+    mut stderr_task: tokio::task::JoinHandle<()>,
+    pipe_drain_timeout: Duration,
+) {
+    // Both readers share one drain budget (PL-09).
+    let drain_deadline = tokio::time::Instant::now() + pipe_drain_timeout;
+    if tokio::time::timeout_at(drain_deadline, &mut stdout_task)
+        .await
+        .is_err()
+    {
+        stdout_task.abort();
+        let _ = stdout_task.await;
+    }
+    if tokio::time::timeout_at(drain_deadline, &mut stderr_task)
+        .await
+        .is_err()
+    {
+        stderr_task.abort();
+        let _ = stderr_task.await;
+    }
+
+    channel.close("session exited").await;
+}
+
 /// Format current UTC wall-clock time as strict ABI §3 `YYYY-MM-DDTHH:mm:ss.sssZ`.
 fn now_time() -> Time {
     let dur = SystemTime::now()
@@ -852,4 +860,101 @@ fn now_time() -> Time {
     let formatted =
         format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z");
     Time::parse(&formatted).expect("generated UTC timestamp is always valid ABI Time")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ipab_protocol::{parse_down_frame, Bytes, Cursor, Down, U64};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use tokio::time::Instant;
+
+    struct NoEvents;
+
+    impl SessionEventSink for NoEvents {
+        fn publish(&self, event: SessionEvent) -> Cursor {
+            panic!("unexpected event from silent pipes: {event:?}")
+        }
+
+        fn current_cursor(&self) -> Cursor {
+            Cursor::new("93aaddbe-cd94-45ca-9bb2-b25d13b792b9", U64::new(0)).unwrap()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pl09_open_pipes_share_one_drain_deadline_and_settle_waiter() {
+        let sid = Id::parse("93aaddbe-cd94-45ca-9bb2-b25d13b792b9").unwrap();
+        let events: Arc<dyn SessionEventSink> = Arc::new(NoEvents);
+        let (stdin, child_stdin) = tokio::io::duplex(1024);
+        let (stdout, inherited_stdout) = tokio::io::duplex(1024);
+        let (stderr, inherited_stderr) = tokio::io::duplex(1024);
+        let (failure_tx, _failure_rx) = oneshot::channel();
+        let (channel, stdout_task) = ChannelHandle::start_managed(
+            sid.clone(),
+            stdin,
+            stdout,
+            ChannelConfig::default(),
+            GlobalWaiterBudget::new(1),
+            Arc::clone(&events),
+            failure_tx,
+        );
+        let stderr_task = tokio::spawn(run_stderr_reader(
+            sid,
+            stderr,
+            Arc::new(Mutex::new(LogRing::with_capacity(1024, 1024))),
+            events,
+        ));
+        let stdout_done = stdout_task.abort_handle();
+        let stderr_done = stderr_task.abort_handle();
+        let requester = channel.clone();
+        let waiter = tokio::spawn(async move {
+            requester
+                .request(
+                    Payload {
+                        data: Bytes::new(b"unanswered".to_vec()),
+                    },
+                    Duration::from_secs(10),
+                )
+                .await
+        });
+        let mut line = String::new();
+        let mut child_stdin = BufReader::new(child_stdin);
+        tokio::time::timeout(Duration::from_secs(1), child_stdin.read_line(&mut line))
+            .await
+            .expect("request must reach the child before drain starts")
+            .unwrap();
+        assert!(matches!(
+            parse_down_frame(line.as_bytes()).unwrap(),
+            Down::Request { .. }
+        ));
+        assert!(!waiter.is_finished());
+
+        let config = SessionConfig::new(PathBuf::new(), PathBuf::new(), "");
+        let budget = config.pipe_drain_timeout;
+        let drain_started = Instant::now();
+        eprintln!("PL-09 drain start: request pending and both inherited writers held open");
+        let late_eof = tokio::spawn(async move {
+            // A broken drain can still finish, but only after its deadline.
+            tokio::time::sleep_until(drain_started + 3 * budget).await;
+            drop((inherited_stdout, inherited_stderr));
+        });
+
+        drain_pipes_and_settle_waiters(&channel, stdout_task, stderr_task, budget).await;
+        let elapsed = drain_started.elapsed();
+        eprintln!("PL-09 drain returned at {elapsed:?}; configured budget {budget:?}");
+        assert!(
+            (budget..=budget + Duration::from_millis(1)).contains(&elapsed),
+            "PL-09 drain duration {elapsed:?} did not honor the shared {budget:?} deadline"
+        );
+        assert!(stdout_done.is_finished() && stderr_done.is_finished());
+        assert!(!late_eof.is_finished(), "drain must not wait for EOF");
+        late_eof.abort();
+        assert!(late_eof.await.unwrap_err().is_cancelled());
+
+        let result = waiter.await.unwrap();
+        assert!(
+            matches!(result, Err(SessionError::ChannelFailed(reason)) if reason == "session exited")
+        );
+        eprintln!("PL-09 pending request settled by session exit, not by request timeout");
+    }
 }
