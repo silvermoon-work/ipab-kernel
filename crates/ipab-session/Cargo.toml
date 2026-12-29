@@ -6,6 +6,13 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[[bin]]
+name = "ipab-session-pl09-fixture"
+path = "tests/fixtures/pl09.rs"
+test = false
+bench = false
+doc = false
+
 [dependencies]
 base64.workspace = true
 ipab-protocol = { path = "../ipab-protocol" }
@@ -27,6 +34,7 @@ cid.workspace = true
 multihash.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true
