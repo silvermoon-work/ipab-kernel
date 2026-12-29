@@ -101,6 +101,20 @@ describe("@ipab/kernel distribution manifests (P01, P02)", () => {
     for (const [, name, version] of versions) assert.equal(version, expectedVersion, name);
   });
 
+  it("locks all 6 optional platform packages with their install constraints", () => {
+    const lock = readJson("package-lock.json");
+    const { optionalDependencies } = readJson("packages/kernel/package.json");
+    for (const { name, os, cpu, libc } of EXPECTED_PLATFORMS) {
+      const entry = lock.packages[`node_modules/${name}`];
+      assert.ok(entry, `missing lock entry for ${name}`);
+      assert.equal(entry.version, optionalDependencies[name], name);
+      assert.equal(entry.optional, true, name);
+      assert.deepEqual(entry.os, os, name);
+      assert.deepEqual(entry.cpu, cpu, name);
+      assert.deepEqual(entry.libc, libc, name);
+    }
+  });
+
   it("all 6 platform packages match exact metadata contract and have zero lifecycle scripts", () => {
     for (const spec of EXPECTED_PLATFORMS) {
       const manifest = readJson(`packages/${spec.dir}/package.json`);
@@ -240,14 +254,17 @@ describe("@ipab/kernel platform resolution (P03, P04, P05)", () => {
   });
 
   it("throws actionable error naming expected optional platform package when uninstalled", () => {
+    const { name, os: [platform], cpu: [arch] } = EXPECTED_PLATFORMS.find(
+      ({ os }) => !os.includes(process.platform)
+    );
     assert.throws(
       () =>
         resolveKernelBinaryPath({
           env: {},
-          platform: "darwin",
-          arch: "arm64",
+          platform,
+          arch,
         }),
-      /@ipab\/kernel-darwin-arm64/
+      (error) => error.message.includes(`Could not locate platform binary package "${name}"`)
     );
   });
 
