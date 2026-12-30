@@ -10,6 +10,7 @@ pub mod commit;
 pub mod error;
 pub mod gc;
 pub mod probe;
+mod queue;
 pub mod roots;
 mod schema;
 pub mod unixfs;
@@ -19,15 +20,15 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 pub use ipab_protocol::ABI_VERSION;
 use ipab_protocol::{
     resolve_range, Availability, ByteRange, Change, Cid, Condition, ContentCommitRequest,
     ContentInspectRequest, ContentListRequest, ContentProbeRequest, Cursor, Detail, Entry,
-    ErrorCode, Head, Inspection, Node, NodeKind, Page, Presence, RangeResolution, Receipt,
-    Resolved, Target, Time, U64,
+    ErrorCode, Head, Inspection, Node, Page, Presence, RangeResolution, Receipt, Resolved, Target,
+    Time, UInt, U64,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -38,6 +39,8 @@ use crate::blockstore::{
 use crate::budget::{BlockBudget, DEFAULT_BLOCK_BUDGET_BYTES};
 use crate::bundle::{parse_and_encode_bundle_type, parse_bundle_manifest, MAX_MANIFEST_BYTES};
 use crate::car::{encode_car_v1_header, read_car_v1_header, read_car_v1_next_block};
+#[cfg(feature = "fault-injection")]
+use crate::commit::CommitCheckpoint;
 use crate::commit::{CommitOutcome, EventPublisher, FaultPoint};
 use crate::error::StoreError;
 use crate::gc::{
@@ -53,22 +56,184 @@ use crate::unixfs::proto::{
 use crate::unixfs::validate::validate_graph;
 use crate::unixfs::{CHUNK_SIZE, MAX_CHILDREN_PER_NODE};
 
-const DEFAULT_BOOT_ID: &str = "00000000-0000-0000-0000-000000000000";
+#[cfg(feature = "fault-injection")]
+type CommitHook = dyn Fn(&str, CommitCheckpoint) + Send + Sync;
 
-#[derive(Debug, Default)]
+use ipab_protocol::v2::Target as RootTarget;
+pub use roots::RootOpError;
+
+/// Borrowed Store request for a commit to a single live root.
+pub struct RootCommit<'a> {
+    pub root_id: &'a str,
+    pub expected_head: Option<&'a Cid>,
+    pub changes: &'a [Change],
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootCommitOutcome {
+    pub root_id: String,
+    pub previous_head: Cid,
+    pub head_cid: Cid,
+    pub cursor: Cursor,
+}
+
+/// A resolved immutable view; dropping it releases protection of the starting closure.
+pub struct Captured {
+    pub root_cid: Cid,
+    pub cid: Cid,
+    _pin: ProtectionHandle,
+    store: ContentStore,
+}
+
+impl Captured {
+    /// Stream this captured node without resolving the root a second time.
+    pub fn download_to_writer<W: Write>(
+        self,
+        range: Option<&ByteRange>,
+        writer: W,
+    ) -> Result<FileDownloadMeta, StoreError> {
+        self.store.clone().download_captured(self, range, writer)
+    }
+
+    /// Export this captured node without resolving the root a second time.
+    pub fn export_to_writer<W: Write>(self, writer: W) -> Result<Resolved, StoreError> {
+        self.store.clone().export_captured(self, writer)
+    }
+}
+
+impl std::fmt::Debug for Captured {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Captured")
+            .field("root_cid", &self.root_cid)
+            .field("cid", &self.cid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ContentStore {
+    /// Capture and pin the starting CID before resolving paths outside the publication gate.
+    pub fn capture(&self, target: &RootTarget) -> Result<Captured, RootOpError> {
+        let ((root_cid, _pin), path) = match target {
+            RootTarget::Root { root_id, path } => {
+                let pinned = self.pin_root(root_id)?;
+                #[cfg(feature = "fault-injection")]
+                self.commit_checkpoint(root_id, CommitCheckpoint::Captured);
+                (pinned, path)
+            }
+            RootTarget::Cid { cid, path } => {
+                check_content_cid(cid)?;
+                ((cid.clone(), self.inner.pin_existing(cid)?), path)
+            }
+        };
+        let cid = self.inner.resolve_target(&root_cid, path)?;
+        Ok(Captured {
+            root_cid,
+            cid,
+            _pin,
+            store: self.clone(),
+        })
+    }
+
+    pub fn inspect_target(&self, target: &RootTarget) -> Result<Inspection, RootOpError> {
+        let captured = self.capture(target)?;
+        let node = self.inner.inspect_node(&captured.cid)?;
+        Ok(Inspection {
+            root_cid: captured.root_cid,
+            cid: captured.cid,
+            node,
+        })
+    }
+}
+
+fn legacy_target(target: &Target) -> RootTarget {
+    match &target.root {
+        Some(cid) => RootTarget::Cid {
+            cid: cid.clone(),
+            path: target.path.clone(),
+        },
+        None => RootTarget::Root {
+            root_id: "main".into(),
+            path: target.path.clone(),
+        },
+    }
+}
+
+fn legacy_error(error: RootOpError) -> StoreError {
+    match error {
+        RootOpError::Store(e) => e,
+        RootOpError::Root(e) if e == ipab_protocol::v2::ROOT_BUSY => {
+            StoreError::new(ErrorCode::KernelBusy, "main root queue is full")
+        }
+        RootOpError::Root(e) => StoreError::storage_failure(format!("main root: {}", e.code)),
+    }
+}
+
+fn check_content_cid(cid: &Cid) -> Result<(), StoreError> {
+    if matches!(cid.codec(), CODEC_RAW | CODEC_DAG_PB) {
+        Ok(())
+    } else {
+        Err(StoreError::invalid_request("expected a content CID"))
+    }
+}
+
+fn head_conflict(actual: &Cid) -> StoreError {
+    StoreError::with_detail(
+        ErrorCode::ContentHeadConflict,
+        "HEAD does not match expectedHead",
+        Detail::Head {
+            actual: actual.clone(),
+        },
+    )
+}
+
+fn missing_link(cid: &Cid) -> StoreError {
+    StoreError::with_detail(
+        ErrorCode::ContentIncomplete,
+        "missing descendant block",
+        Detail::Missing {
+            cids: vec![cid.clone()],
+        },
+    )
+}
+
+struct BuildSlot<'a>(&'a StoreInner);
+
+impl Drop for BuildSlot<'_> {
+    fn drop(&mut self) {
+        *self.0.build_slots.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        self.0.build_ready.notify_one();
+    }
+}
+
+#[derive(Debug)]
 struct LocalEventPublisher {
+    boot: String,
     seq: AtomicU64,
+}
+
+impl Default for LocalEventPublisher {
+    fn default() -> Self {
+        Self {
+            boot: uuid::Uuid::new_v4().to_string(),
+            seq: AtomicU64::default(),
+        }
+    }
 }
 
 impl EventPublisher for LocalEventPublisher {
     fn current_cursor(&self) -> Cursor {
         let s = self.seq.load(Ordering::SeqCst);
-        Cursor::new(DEFAULT_BOOT_ID, U64::new(s)).expect("valid default cursor")
+        Cursor::new(&self.boot, U64::new(s)).expect("valid default cursor")
     }
 
-    fn publish_head_changed(&self, _previous_head: &Cid, _head_cid: &Cid) -> Cursor {
+    fn publish_head_changed(
+        &self,
+        _root_id: &str,
+        _previous_head: &Cid,
+        _head_cid: &Cid,
+    ) -> Cursor {
         let s = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        Cursor::new(DEFAULT_BOOT_ID, U64::new(s)).expect("valid default cursor")
+        Cursor::new(&self.boot, U64::new(s)).expect("valid default cursor")
     }
 }
 
@@ -151,9 +316,13 @@ struct StoreInner {
     budget: Arc<BlockBudget>,
     events: Arc<dyn EventPublisher>,
     db: Mutex<Connection>,
-    commit_lock: Mutex<()>,
+    root_queues: queue::RootQueues,
+    build_slots: Mutex<usize>,
+    build_ready: Condvar,
     #[cfg(feature = "fault-injection")]
     before_commit_lock: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    #[cfg(feature = "fault-injection")]
+    commit_hook: std::sync::OnceLock<Box<CommitHook>>,
     gc_lock: Mutex<()>,
     gc_generation: AtomicU64,
     next_storage_version: AtomicU64,
@@ -168,6 +337,7 @@ struct StoreInner {
 }
 
 /// Persistent content store facade. Existing content operations default to `main`.
+#[derive(Clone)]
 pub struct ContentStore {
     inner: Arc<StoreInner>,
 }
@@ -400,11 +570,16 @@ impl StoreInner {
     }
 
     /// Durably install a verified block (external CAS file fsynced BEFORE SQLite metadata insert).
-    fn put_verified_block(&self, cid: &Cid, data: &[u8]) -> Result<(), StoreError> {
+    fn put_verified_block(self: &Arc<Self>, cid: &Cid, data: &[u8]) -> Result<(), StoreError> {
         self.install_block(cid, data, None)
     }
 
-    fn install_block(&self, cid: &Cid, data: &[u8], upload: Option<u64>) -> Result<(), StoreError> {
+    fn install_block(
+        self: &Arc<Self>,
+        cid: &Cid,
+        data: &[u8],
+        upload: Option<u64>,
+    ) -> Result<(), StoreError> {
         verify_content_block(cid, data)?;
         let links = extract_dag_pb_links(cid, data)?;
         let register = |conn: &Connection| -> Result<(), StoreError> {
@@ -417,26 +592,37 @@ impl StoreInner {
             }
             Ok(())
         };
+        let version = |conn: &Connection| -> Result<Option<u64>, StoreError> {
+            conn.query_row(
+                "SELECT storage_version FROM blocks WHERE cid = ?1",
+                [cid.as_str()],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(map_sqlite_err)
+        };
+        let reuse = |ver, _pin: ProtectionHandle| {
+            let mut bytes = Vec::new();
+            fs::File::open(block_file_path(&self.blocks_dir, cid, ver))?
+                .take(MAX_BLOCK_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)?;
+            verify_content_block(cid, &bytes)?;
+            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            if version(&conn)? != Some(ver) {
+                return Err(StoreError::storage_failure(
+                    "pinned block changed storage version",
+                ));
+            }
+            register(&conn)
+        };
 
         // Fast check if already present and quota check.
         let storage_version = {
             let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-            let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT storage_version FROM blocks WHERE cid = ?1",
-                    params![cid.as_str()],
-                    |r| r.get(0),
-                )
-                .optional()
-                .map_err(map_sqlite_err)?;
-            if let Some(ver) = exists {
-                let path = block_file_path(&self.blocks_dir, cid, ver as u64);
-                let mut bytes = Vec::new();
-                fs::File::open(path)?
-                    .take(MAX_BLOCK_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                verify_content_block(cid, &bytes)?;
-                return register(&conn);
+            if let Some(ver) = version(&conn)? {
+                let pin = self.register_pin(cid);
+                drop(conn);
+                return reuse(ver, pin);
             } else {
                 if let Some(limit) = self.config.max_storage_bytes {
                     let current = Self::total_stored_bytes(&conn)?;
@@ -463,18 +649,12 @@ impl StoreInner {
         let tx = conn.transaction().map_err(map_sqlite_err)?;
 
         // Re-check existence inside transaction to handle concurrent identical uploads.
-        let existing: Option<i64> = tx
-            .query_row(
-                "SELECT storage_version FROM blocks WHERE cid = ?1",
-                params![cid.as_str()],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(map_sqlite_err)?;
-        if existing.is_some() {
-            let _ = fs::remove_file(block_file_path(&self.blocks_dir, cid, storage_version));
-            register(&tx)?;
-            return tx.commit().map_err(map_sqlite_err);
+        if let Some(ver) = version(&tx)? {
+            let pin = self.register_pin(cid);
+            drop(tx);
+            drop(conn);
+            fs::remove_file(block_file_path(&self.blocks_dir, cid, storage_version))?;
+            return reuse(ver, pin);
         }
 
         if let Some(limit) = self.config.max_storage_bytes {
@@ -651,25 +831,29 @@ impl StoreInner {
         )
     }
 
-    fn pin_snapshot_inner(
+    fn pin_indexed(
         self: &Arc<Self>,
-        root: Option<&Cid>,
-    ) -> Result<(Cid, ProtectionHandle), StoreError> {
-        let cid = match root {
-            Some(c) => c.clone(),
-            None => {
-                // Capture HEAD and register pin atomically against sweep by holding db lock briefly.
-                let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-                let c = Self::read_head(&conn)?;
-                let handle = self.register_pin(&c);
-                return Ok((c, handle));
-            }
-        };
-        let handle = self.pin_cid(&cid);
-        if self.read_verified_block(&cid)?.is_none() {
-            return Err(StoreError::not_found("snapshot root not found"));
+        conn: &Connection,
+        cid: &Cid,
+    ) -> Result<ProtectionHandle, StoreError> {
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM blocks WHERE cid=?1)",
+                [cid.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(map_sqlite_err)?;
+        if !present {
+            return Err(StoreError::not_found(format!(
+                "missing starting block {cid}"
+            )));
         }
-        Ok((cid, handle))
+        Ok(self.register_pin(cid))
+    }
+
+    fn pin_existing(self: &Arc<Self>, cid: &Cid) -> Result<ProtectionHandle, StoreError> {
+        let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        self.pin_indexed(&conn, cid)
     }
 
     fn lookup_dir_entry(
@@ -825,8 +1009,15 @@ impl StoreInner {
         if self.read_verified_block(&cur)?.is_none() {
             return Err(StoreError::not_found(format!("root block {cur} not found")));
         }
-        for seg in path.segments() {
-            match self.lookup_dir_entry(&cur, seg)? {
+        for (index, seg) in path.segments().into_iter().enumerate() {
+            let child = self.lookup_dir_entry(&cur, seg).map_err(|e| {
+                if index > 0 && e.code() == ErrorCode::ContentNotFound {
+                    missing_link(&cur)
+                } else {
+                    e
+                }
+            })?;
+            match child {
                 Some((child, _)) => cur = child,
                 None => {
                     return Err(StoreError::not_found(format!(
@@ -834,6 +1025,9 @@ impl StoreInner {
                     )));
                 }
             }
+        }
+        if !path.is_root() && self.read_verified_block(&cur)?.is_none() {
+            return Err(missing_link(&cur));
         }
         Ok(cur)
     }
@@ -919,8 +1113,7 @@ impl StoreInner {
                     });
                 };
 
-                // Attempt full `@ipab/bundle` validation; any failure keeps directory browseable
-                // with `invalid_manifest: true`.
+                // Invalid manifests and references leave a browsable directory.
                 let bundle_result: Result<Node, StoreError> = (|| {
                     let manifest_bytes =
                         self.read_small_file_bytes(manifest_cid, MAX_MANIFEST_BYTES)?;
@@ -959,6 +1152,17 @@ impl StoreInner {
 
                 match bundle_result {
                     Ok(bundle_node) => Ok(bundle_node),
+                    Err(e)
+                        if matches!(
+                            e.code(),
+                            ErrorCode::StorageFailure
+                                | ErrorCode::StorageFull
+                                | ErrorCode::ContentIncomplete
+                                | ErrorCode::ContentDigestMismatch
+                        ) =>
+                    {
+                        Err(e)
+                    }
                     Err(_) => Ok(Node::Directory {
                         entries: entry_count,
                         invalid_manifest: true,
@@ -1038,7 +1242,7 @@ impl StoreInner {
         &self,
         existing_cid: Option<&Cid>,
         overlay: OverlayNode,
-        new_blocks: &mut BTreeMap<Cid, Vec<u8>>,
+        install: &mut impl FnMut(Cid, &[u8]) -> Result<(), StoreError>,
     ) -> Result<(Cid, u64), StoreError> {
         match overlay {
             OverlayNode::Bind(cid, tsize) => Ok((cid, tsize)),
@@ -1064,7 +1268,7 @@ impl StoreInner {
                             let (new_child_cid, new_child_tsize) = self.rebuild_overlay_dir(
                                 prev_child_cid.as_ref(),
                                 child_node,
-                                new_blocks,
+                                install,
                             )?;
                             entries.insert(name, (new_child_cid, new_child_tsize));
                         }
@@ -1076,7 +1280,11 @@ impl StoreInner {
                     .map(|(name, (cid, tsize))| DirEntryInput { name, cid, tsize })
                     .collect();
                 let encoded = encode_directory(&dir_inputs)?;
-                new_blocks.extend(encoded.blocks);
+                for (cid, bytes) in encoded.blocks {
+                    if Some(&cid) != existing_cid {
+                        install(cid, &bytes)?;
+                    }
+                }
                 Ok((encoded.root_cid, encoded.tsize))
             }
         }
@@ -1250,9 +1458,13 @@ impl ContentStore {
             budget,
             events,
             db: Mutex::new(opened.conn),
-            commit_lock: Mutex::new(()),
+            root_queues: queue::RootQueues::default(),
+            build_slots: Mutex::new(4),
+            build_ready: Condvar::new(),
             #[cfg(feature = "fault-injection")]
             before_commit_lock: std::sync::OnceLock::new(),
+            #[cfg(feature = "fault-injection")]
+            commit_hook: std::sync::OnceLock::new(),
             gc_lock: Mutex::new(()),
             gc_generation: AtomicU64::new(opened.generation),
             next_storage_version: AtomicU64::new(opened.version),
@@ -1288,27 +1500,42 @@ impl ContentStore {
 
     /// `content.inspect` (§4.2).
     pub fn inspect(&self, req: &ContentInspectRequest) -> Result<Inspection, StoreError> {
-        let (root_cid, _pin) = self.inner.pin_snapshot_inner(req.target.root.as_ref())?;
-        let cid = self.inner.resolve_target(&root_cid, &req.target.path)?;
-        let node = self.inner.inspect_node(&cid)?;
-        Ok(Inspection {
-            root_cid,
-            cid,
-            node,
-        })
+        self.inspect_target(&legacy_target(&req.target))
+            .map_err(legacy_error)
     }
 
     /// `content.list` (§4.2).
     pub fn list(&self, req: &ContentListRequest) -> Result<Page, StoreError> {
-        req.validate().map_err(StoreError::from)?;
-        let (root_cid, _pin) = self.inner.pin_snapshot_inner(req.target.root.as_ref())?;
-        let cid = self.inner.resolve_target(&root_cid, &req.target.path)?;
+        self.list_target(&legacy_target(&req.target), req.after.as_deref(), req.limit)
+            .map_err(legacy_error)
+    }
+
+    pub fn list_target(
+        &self,
+        target: &RootTarget,
+        after: Option<&str>,
+        limit: UInt,
+    ) -> Result<Page, RootOpError> {
+        if !(1..=ipab_protocol::MAX_LIST_LIMIT).contains(&limit.get()) {
+            return Err(
+                StoreError::invalid_request("content.list limit must be in 1..=1024").into(),
+            );
+        }
+        if let Some(after) = after {
+            ipab_protocol::validate_path_segment(after).map_err(StoreError::from)?;
+        }
+        let Captured {
+            root_cid,
+            cid,
+            _pin,
+            ..
+        } = self.capture(target)?;
         let all_entries = self.inner.read_all_dir_entries(&cid)?;
 
-        let limit = req.limit.get() as usize;
+        let limit = limit.get() as usize;
         let mut selected: Vec<(String, Cid)> = Vec::with_capacity(limit + 1);
         for (name, (child_cid, _)) in all_entries {
-            if let Some(ref after) = req.after {
+            if let Some(after) = after {
                 if name.as_bytes() <= after.as_bytes() {
                     continue;
                 }
@@ -1326,16 +1553,17 @@ impl ContentStore {
 
         let mut entries = Vec::with_capacity(selected.len());
         for (name, child_cid) in selected {
-            let kind = match self.inner.inspect_node(&child_cid) {
-                Ok(n) => n.kind(),
-                Err(_) => {
-                    if child_cid.codec() == CODEC_RAW {
-                        NodeKind::Block
+            let kind = self
+                .inner
+                .inspect_node(&child_cid)
+                .map_err(|e| {
+                    if e.code() == ErrorCode::ContentNotFound {
+                        missing_link(&child_cid)
                     } else {
-                        NodeKind::File
+                        e
                     }
-                }
-            };
+                })?
+                .kind();
             entries.push(Entry {
                 name,
                 cid: child_cid,
@@ -1411,39 +1639,117 @@ impl ContentStore {
     /// `content.commit` (§4.2, §4.4).
     pub fn commit(&self, req: &ContentCommitRequest) -> Result<CommitOutcome, StoreError> {
         req.validate().map_err(StoreError::from)?;
+        let out = self
+            .commit_validated(
+                RootCommit {
+                    root_id: "main",
+                    expected_head: req.expected_head.as_ref(),
+                    changes: &req.changes,
+                },
+                true,
+            )
+            .map_err(legacy_error)?;
+        Ok(CommitOutcome {
+            changed: out.head_cid != out.previous_head,
+            previous_head: out.previous_head,
+            head_cid: out.head_cid,
+            cursor: out.cursor,
+        })
+    }
 
+    /// Validate and serialize a commit with the other writers to this root.
+    pub fn commit_root(&self, req: RootCommit<'_>) -> Result<RootCommitOutcome, RootOpError> {
+        roots::check_id(req.root_id)?;
+        if !(1..=ipab_protocol::MAX_COMMIT_CHANGES).contains(&req.changes.len()) {
+            return Err(StoreError::invalid_request(
+                "content.commit changes must contain 1..=1024 items",
+            )
+            .into());
+        }
+        ContentCommitRequest::validate_changes(req.changes).map_err(StoreError::from)?;
+        if let Some(cid) = req.expected_head {
+            check_content_cid(cid)?;
+        }
+        for change in req.changes {
+            let expect = match change {
+                Change::Bind { cid, expect, .. } => {
+                    check_content_cid(cid)?;
+                    expect
+                }
+                Change::Remove { expect, .. } => expect,
+            };
+            if let Condition::Equal { cid } = expect {
+                check_content_cid(cid)?;
+            }
+        }
+        self.commit_validated(req, false)
+    }
+
+    fn enter_root_write<'a>(&'a self, root_id: &'a str) -> Result<queue::Ticket<'a>, RootOpError> {
+        let ticket = self.inner.root_queues.enqueue(root_id)?;
+        #[cfg(feature = "fault-injection")]
+        self.commit_checkpoint(root_id, CommitCheckpoint::Queued);
+        ticket.wait();
+        Ok(ticket)
+    }
+
+    fn commit_validated(
+        &self,
+        req: RootCommit<'_>,
+        legacy_missing: bool,
+    ) -> Result<RootCommitOutcome, RootOpError> {
         #[cfg(feature = "fault-injection")]
         if let Some(hook) = self.inner.before_commit_lock.get() {
             hook();
         }
 
-        let _commit_guard = self
-            .inner
-            .commit_lock
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-
-        let (head_cid, _head_pin) = self.inner.pin_snapshot_inner(None)?;
+        let _ticket = self.enter_root_write(req.root_id)?;
+        let build_slot = {
+            let slots = self
+                .inner
+                .build_slots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut slots = self
+                .inner
+                .build_ready
+                .wait_while(slots, |slots| *slots == 0)
+                .unwrap_or_else(|e| e.into_inner());
+            *slots -= 1;
+            BuildSlot(&self.inner)
+        };
+        let (head_cid, _head_pin) = self.pin_root(req.root_id)?;
 
         // 1. Check expectedHead BEFORE path conditions (C-6).
-        if let Some(ref expected) = req.expected_head {
+        if let Some(expected) = req.expected_head {
             if expected != &head_cid {
-                return Err(StoreError::with_detail(
-                    ErrorCode::ContentHeadConflict,
-                    "HEAD does not match expectedHead",
-                    Detail::Head { actual: head_cid },
-                ));
+                return Err(head_conflict(&head_cid).into());
             }
         }
 
         // 2. Pin and validate all Bind candidate closures.
         let mut candidate_pins = Vec::new();
         let mut candidate_tsizes: HashMap<Cid, u64> = HashMap::new();
-        for change in &req.changes {
+        for change in req.changes {
             if let Change::Bind { cid, .. } = change {
                 if !candidate_tsizes.contains_key(cid) {
-                    candidate_pins.push(self.inner.pin_cid(cid));
-                    let summary = validate_graph(cid, |c| self.inner.read_verified_block(c))?;
+                    candidate_pins.push(self.inner.pin_existing(cid).map_err(|e| {
+                        if legacy_missing && e.code() == ErrorCode::ContentNotFound {
+                            missing_link(cid)
+                        } else {
+                            e
+                        }
+                    })?);
+                    let summary = validate_graph(cid, |c| {
+                        let _budget = self.inner.budget.acquire(MAX_BLOCK_BYTES);
+                        let bytes = self.inner.read_verified_block(c)?;
+                        if !legacy_missing && c == cid && bytes.is_none() {
+                            return Err(StoreError::not_found(format!(
+                                "missing starting block {cid}"
+                            )));
+                        }
+                        Ok(bytes)
+                    })?;
                     candidate_tsizes.insert(cid.clone(), summary.tsize);
                 }
             }
@@ -1473,12 +1779,14 @@ impl ContentStore {
                                     ErrorCode::ContentIncomplete,
                                     "missing ancestor block",
                                     Detail::Missing { cids: vec![child] },
-                                ));
+                                )
+                                .into());
                             };
                             if child.codec() != CODEC_DAG_PB {
                                 return Err(StoreError::wrong_kind(
                                     "ancestor path segment is not a directory",
-                                ));
+                                )
+                                .into());
                             }
                             let pb = decode_pb_node_strict(&b)?;
                             let ufs = decode_unixfs_data_strict(pb.data.as_deref().unwrap_or(&[]))?;
@@ -1488,7 +1796,8 @@ impl ContentStore {
                             ) {
                                 return Err(StoreError::wrong_kind(
                                     "ancestor path segment is not a directory",
-                                ));
+                                )
+                                .into());
                             }
                             cur = child;
                         }
@@ -1497,7 +1806,7 @@ impl ContentStore {
                         actual = None;
                         break;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 }
             }
 
@@ -1514,9 +1823,13 @@ impl ContentStore {
                         index: (idx as u32).into(),
                         actual,
                     },
-                ));
+                )
+                .into());
             }
-            if actual.is_some() || matches!(change, Change::Bind { .. }) {
+            if match change {
+                Change::Bind { cid, .. } => actual.as_ref() != Some(cid),
+                Change::Remove { .. } => actual.is_some(),
+            } {
                 effective.push(change);
             }
         }
@@ -1552,102 +1865,60 @@ impl ContentStore {
             }
         }
 
-        if matches!(&root_overlay, OverlayNode::Dir(m) if m.is_empty()) {
-            let cursor = self.inner.events.current_cursor();
-            return Ok(CommitOutcome {
-                previous_head: head_cid.clone(),
-                head_cid,
-                changed: false,
-                cursor,
-            });
-        }
-
-        let mut new_blocks = BTreeMap::new();
-        let (new_head, _) =
-            self.inner
-                .rebuild_overlay_dir(Some(&head_cid), root_overlay, &mut new_blocks)?;
-
-        if new_head == head_cid {
-            let cursor = self.inner.events.current_cursor();
-            return Ok(CommitOutcome {
-                previous_head: head_cid.clone(),
-                head_cid,
-                changed: false,
-                cursor,
-            });
-        }
-
-        // 5. Durably install all new directory blocks BEFORE switching HEAD.
-        for (cid, bytes) in &new_blocks {
-            candidate_pins.push(self.inner.pin_cid(cid));
-            self.inner.put_verified_block(cid, bytes)?;
-        }
-        validate_graph(&new_head, |c| self.inner.read_verified_block(c))?;
-
-        if self.inner.fault() == FaultPoint::AfterBlockInstallBeforeHeadSwitch {
+        let new_head = if matches!(&root_overlay, OverlayNode::Dir(m) if m.is_empty()) {
+            head_cid.clone()
+        } else {
+            #[cfg(feature = "fault-injection")]
+            let mut first = true;
+            let (new_head, _) = self.inner.rebuild_overlay_dir(
+                Some(&head_cid),
+                root_overlay,
+                &mut |cid, bytes| {
+                    #[cfg(feature = "fault-injection")]
+                    if std::mem::take(&mut first) {
+                        self.commit_checkpoint(req.root_id, CommitCheckpoint::Building);
+                    }
+                    candidate_pins.push(self.inner.pin_cid(&cid));
+                    self.inner.put_verified_block(&cid, bytes)
+                },
+            )?;
+            validate_graph(&new_head, |c| {
+                let _budget = self.inner.budget.acquire(MAX_BLOCK_BYTES);
+                self.inner.read_verified_block(c)
+            })?;
+            new_head
+        };
+        drop(build_slot);
+        let changed = new_head != head_cid;
+        #[cfg(feature = "fault-injection")]
+        self.commit_checkpoint(
+            req.root_id,
+            CommitCheckpoint::AfterBlockInstallBeforeHeadSwitch,
+        );
+        if changed && self.inner.fault() == FaultPoint::AfterBlockInstallBeforeHeadSwitch {
             return Err(StoreError::storage_failure(
                 "simulated crash after block install before HEAD switch",
-            ));
+            )
+            .into());
         }
 
-        // 6. Atomically switch HEAD and record old HEAD 15-minute grace in one SQLite WAL tx.
-        let cursor = {
-            let mut conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
-            let grace_ms = self.inner.config.old_head_grace.as_millis();
-            let start = self
-                .inner
-                .lease_clock
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .protection_start(self.inner.clock.now_utc_millis())?;
-            let deadline_error =
-                || StoreError::storage_failure("old-head protection deadline overflow");
-            let old_head_utc = start
-                .checked_add(i64::try_from(grace_ms).map_err(|_| deadline_error())?)
-                .ok_or_else(deadline_error)?;
-            let old_head_mono = self
-                .inner
-                .clock
-                .now_monotonic_millis()
-                .checked_add(u64::try_from(grace_ms).map_err(|_| deadline_error())?)
-                .ok_or_else(deadline_error)?;
-            let tx = conn.transaction().map_err(map_sqlite_err)?;
-            if tx
-                .execute(
-                    "UPDATE roots SET head_cid=?1 WHERE root_id='main' AND head_cid=?2",
-                    params![new_head.as_str(), head_cid.as_str()],
-                )
-                .map_err(map_sqlite_err)?
-                != 1
-            {
-                return Err(StoreError::storage_failure(
-                    "main root changed during commit",
-                ));
-            }
-            roots::protect_head(&tx, &head_cid, old_head_utc)?;
-            if let Err(e) = tx.commit() {
-                self.inner
-                    .lease_clock
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .disable();
-                return Err(map_sqlite_err(e));
-            }
-            self.inner.push_barrier_if_active(&new_head);
-            self.inner.register_old_head(&head_cid, old_head_mono);
-            self.inner.events.publish_head_changed(&head_cid, &new_head)
-        };
+        let cursor = self.publish_root(req.root_id, &head_cid, &new_head)?;
 
-        if self.inner.fault() == FaultPoint::AfterHeadSwitchBeforeResponse {
+        #[cfg(feature = "fault-injection")]
+        if changed {
+            self.commit_checkpoint(req.root_id, CommitCheckpoint::AfterHeadSwitchBeforeResponse);
+        }
+        if changed && self.inner.fault() == FaultPoint::AfterHeadSwitchBeforeResponse {
             return Err(StoreError::storage_failure(
                 "simulated crash after HEAD switch before response",
-            ));
+            )
+            .into());
         }
 
-        Ok(CommitOutcome {
+        Ok(RootCommitOutcome {
+            root_id: req.root_id.to_owned(),
             previous_head: head_cid,
             head_cid: new_head,
-            changed: true,
             cursor,
         })
     }
@@ -1740,10 +2011,33 @@ impl ContentStore {
         &self,
         target: &Target,
         range: Option<&ByteRange>,
+        writer: W,
+    ) -> Result<FileDownloadMeta, StoreError> {
+        self.download_target_to_writer(&legacy_target(target), range, writer)
+            .map_err(legacy_error)
+    }
+
+    pub fn download_target_to_writer<W: Write>(
+        &self,
+        target: &RootTarget,
+        range: Option<&ByteRange>,
+        writer: W,
+    ) -> Result<FileDownloadMeta, RootOpError> {
+        Ok(self.capture(target)?.download_to_writer(range, writer)?)
+    }
+
+    fn download_captured<W: Write>(
+        &self,
+        captured: Captured,
+        range: Option<&ByteRange>,
         mut writer: W,
     ) -> Result<FileDownloadMeta, StoreError> {
-        let (root_cid, _pin) = self.inner.pin_snapshot_inner(target.root.as_ref())?;
-        let node_cid = self.inner.resolve_target(&root_cid, &target.path)?;
+        let Captured {
+            root_cid,
+            cid: node_cid,
+            _pin,
+            ..
+        } = captured;
         let Some(root_bytes) = self.inner.read_verified_block(&node_cid)? else {
             return Err(StoreError::not_found(format!("block {node_cid} not found")));
         };
@@ -1821,11 +2115,31 @@ impl ContentStore {
     pub fn export_car_to_writer<W: Write>(
         &self,
         target: &Target,
+        writer: W,
+    ) -> Result<Resolved, StoreError> {
+        self.export_target_to_writer(&legacy_target(target), writer)
+            .map_err(legacy_error)
+    }
+
+    pub fn export_target_to_writer<W: Write>(
+        &self,
+        target: &RootTarget,
+        writer: W,
+    ) -> Result<Resolved, RootOpError> {
+        Ok(self.capture(target)?.export_to_writer(writer)?)
+    }
+
+    fn export_captured<W: Write>(
+        &self,
+        captured: Captured,
         mut writer: W,
     ) -> Result<Resolved, StoreError> {
-        let (root_cid, _pin) = self.inner.pin_snapshot_inner(target.root.as_ref())?;
-        let node_cid = self.inner.resolve_target(&root_cid, &target.path)?;
-
+        let Captured {
+            root_cid,
+            cid: node_cid,
+            _pin,
+            ..
+        } = captured;
         // Write CARv1 header `{version: 1, roots: [node_cid]}`.
         let header_bytes = encode_car_v1_header(&node_cid)?;
         let mut prefix = Vec::with_capacity(10);
@@ -1903,7 +2217,13 @@ impl ContentStore {
 
     /// Capture and pin a snapshot root (`None` captures current HEAD atomically against sweep).
     pub fn pin_snapshot(&self, root: Option<&Cid>) -> Result<(Cid, ProtectionHandle), StoreError> {
-        self.inner.pin_snapshot_inner(root)
+        let captured = self
+            .capture(&legacy_target(&Target {
+                root: root.cloned(),
+                path: ipab_protocol::Path::parse("/")?,
+            }))
+            .map_err(legacy_error)?;
+        Ok((captured.root_cid, captured._pin))
     }
 
     /// Run a generational write-barrier GC cycle (§4.5).
@@ -2261,6 +2581,18 @@ impl ContentStore {
     #[doc(hidden)]
     pub fn set_before_commit_lock_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
         assert!(self.inner.before_commit_lock.set(Box::new(hook)).is_ok());
+    }
+
+    #[cfg(feature = "fault-injection")]
+    pub fn set_commit_hook(&self, hook: impl Fn(&str, CommitCheckpoint) + Send + Sync + 'static) {
+        assert!(self.inner.commit_hook.set(Box::new(hook)).is_ok());
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn commit_checkpoint(&self, root_id: &str, phase: CommitCheckpoint) {
+        if let Some(hook) = self.inner.commit_hook.get() {
+            hook(root_id, phase);
+        }
     }
 
     /// Configure a deterministic fault/crash injection point for recovery tests.

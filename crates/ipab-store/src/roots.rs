@@ -325,7 +325,7 @@ fn ttl(ms: u64) -> Result<u64, StoreError> {
     }
 }
 
-fn check_id(id: &str) -> Result<(), StoreError> {
+pub(super) fn check_id(id: &str) -> Result<(), StoreError> {
     if !v2::root_id(id) {
         return Err(StoreError::invalid_request("invalid rootId"));
     }
@@ -431,7 +431,7 @@ struct RootTxn<'a> {
     plan: Option<ClockPlan>,
     protected: Vec<(Cid, u64)>,
     detached: Vec<Row>,
-    created: Option<Cid>,
+    mounted: Option<Cid>,
     verified_wall: bool,
 }
 
@@ -599,11 +599,11 @@ impl RootTxn<'_> {
                 state.guarded = false;
             }
         }
+        if let Some(head) = self.mounted {
+            inner.push_barrier_if_active(&head);
+        }
         for (head, mono) in self.protected {
             inner.register_old_head(&head, mono);
-        }
-        if let Some(head) = self.created {
-            inner.push_barrier_if_active(&head);
         }
         Ok(())
     }
@@ -642,12 +642,16 @@ impl StoreInner {
             plan: None,
             protected: Vec::new(),
             detached: Vec::new(),
-            created: None,
+            mounted: None,
             verified_wall: false,
         })
     }
 
-    pub(super) fn open_roots(&self, fresh: bool, verified_wall: bool) -> Result<bool, StoreError> {
+    pub(super) fn open_roots(
+        self: &Arc<Self>,
+        fresh: bool,
+        verified_wall: bool,
+    ) -> Result<bool, StoreError> {
         if fresh {
             let empty = encode_directory(&[])?;
             self.put_verified_block(&empty.root_cid, &empty.root_bytes)?;
@@ -747,6 +751,15 @@ impl ContentStore {
         require_utc: bool,
         f: impl FnOnce(&mut RootTxn<'_>, &mut LeaseClock) -> Result<Result<T, RootOpError>, StoreError>,
     ) -> Result<T, RootOpError> {
+        self.with_roots_then(require_utc, f, |value| value)
+    }
+
+    fn with_roots_then<T, U>(
+        &self,
+        require_utc: bool,
+        f: impl FnOnce(&mut RootTxn<'_>, &mut LeaseClock) -> Result<Result<T, RootOpError>, StoreError>,
+        after_commit: impl FnOnce(T) -> U,
+    ) -> Result<U, RootOpError> {
         let mut conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self
             .inner
@@ -757,7 +770,76 @@ impl ContentStore {
         op.prepare(&self.inner, &mut state, require_utc)?;
         let value = f(&mut op, &mut state)?;
         op.finish(&self.inner, &mut state)?;
-        value
+        value.map(after_commit)
+    }
+
+    pub(super) fn pin_root(&self, root_id: &str) -> Result<(Cid, ProtectionHandle), RootOpError> {
+        check_id(root_id)?;
+        self.with_roots(false, |op, _| {
+            let head = match op.locate(root_id) {
+                Ok(i) => &op.rows[i].head,
+                Err(e) => return Ok(Err(e)),
+            };
+            Ok(Ok((head.clone(), self.inner.pin_indexed(&op.tx, head)?)))
+        })
+    }
+
+    pub(super) fn publish_root(
+        &self,
+        root_id: &str,
+        previous: &Cid,
+        next: &Cid,
+    ) -> Result<Cursor, RootOpError> {
+        let changed = next != previous;
+        self.with_roots_then(
+            changed,
+            |op, _| {
+                let i = match op.locate(root_id) {
+                    Ok(i) => i,
+                    Err(e) => return Ok(Err(e)),
+                };
+                let actual = &op.rows[i].head;
+                if actual != previous {
+                    return Ok(Err(head_conflict(actual).into()));
+                }
+                if changed {
+                    let grace = self.inner.config.old_head_grace.max(DEFAULT_OLD_HEAD_GRACE);
+                    let ms = u64::try_from(grace.as_millis()).map_err(|_| clock_error())?;
+                    let (utc, mono) = op
+                        .plan
+                        .as_ref()
+                        .ok_or_else(clock_error)?
+                        .sample
+                        .deadlines(ms)?;
+                    if op
+                        .tx
+                        .execute(
+                            "UPDATE roots SET head_cid=?1 WHERE root_id=?2 AND head_cid=?3",
+                            params![next.as_str(), root_id, previous.as_str()],
+                        )
+                        .map_err(map_sqlite_err)?
+                        != 1
+                    {
+                        return Err(StoreError::storage_failure(
+                            "root head update did not match exactly one row",
+                        ));
+                    }
+                    protect_head(&op.tx, previous, utc)?;
+                    op.mounted = Some(next.clone());
+                    op.protected.push((previous.clone(), mono));
+                }
+                Ok(Ok(()))
+            },
+            |()| {
+                if changed {
+                    self.inner
+                        .events
+                        .publish_head_changed(root_id, previous, next)
+                } else {
+                    self.inner.events.current_cursor()
+                }
+            },
+        )
     }
 
     /// Create a private root, optionally leased, from a complete locally stored directory.
@@ -859,7 +941,7 @@ impl ContentStore {
                         .map_err(map_sqlite_err)?;
                     None
                 };
-                op.created = Some(head.clone());
+                op.mounted = Some(head.clone());
                 return Ok(Ok(RootSnapshot {
                     root: RootRecord {
                         root_id: id,
@@ -907,6 +989,7 @@ impl ContentStore {
     pub fn root_renew(&self, root_id: &str, ttl_ms: u64) -> Result<RootSnapshot, RootOpError> {
         check_id(root_id)?;
         let ttl = ttl(ttl_ms)?;
+        let _ticket = self.enter_root_write(root_id)?;
         self.with_roots(true, |op, state| {
             let i = match op.locate(root_id) {
                 Ok(i) => i,
@@ -950,6 +1033,7 @@ impl ContentStore {
     /// Remove a private root, retaining its original closure for the fixed grace period.
     pub fn root_delete(&self, root_id: &str) -> Result<(), RootOpError> {
         check_id(root_id)?;
+        let _ticket = self.enter_root_write(root_id)?;
         self.with_roots(true, |op, _| {
             let i = match op.locate(root_id) {
                 Ok(i) => i,

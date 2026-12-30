@@ -49,11 +49,12 @@ impl EventPublisher for RecordingEventPublisher {
         Cursor::new(&self.boot, U64::new(seq)).unwrap()
     }
 
-    fn publish_head_changed(&self, previous_head: &Cid, head_cid: &Cid) -> Cursor {
+    fn publish_head_changed(&self, root_id: &str, previous_head: &Cid, head_cid: &Cid) -> Cursor {
         let mut guard = self.state.lock().unwrap();
         guard.0 += 1;
         let cursor = Cursor::new(&self.boot, U64::new(guard.0)).unwrap();
         guard.1.push(HeadChangedEvent {
+            root_id: root_id.to_owned(),
             previous_head: previous_head.clone(),
             head_cid: head_cid.clone(),
             cursor: cursor.clone(),

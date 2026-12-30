@@ -798,23 +798,28 @@ struct ContentCommitRequestWire {
 impl ContentCommitRequest {
     /// Validate `1..=1024` changes, no root `/`, no duplicate paths, no ancestor overlap.
     pub fn validate(&self) -> Result<(), ProtocolError> {
-        if self.changes.len() > MAX_COMMIT_CHANGES {
+        Self::validate_changes(&self.changes)
+    }
+
+    /// Validate a borrowed batch without cloning its changes.
+    pub fn validate_changes(changes: &[Change]) -> Result<(), ProtocolError> {
+        if changes.len() > MAX_COMMIT_CHANGES {
             return Err(ProtocolError::new(
                 ErrorCode::ProtocolTooLarge,
                 "content.commit exceeds 1024 changes",
             ));
         }
-        if self.changes.is_empty() {
+        if changes.is_empty() {
             return Err(invalid_req(
                 "content.commit changes must contain 1..=1024 items",
             ));
         }
-        for change in &self.changes {
+        for change in changes {
             if change.path().is_root() {
                 return Err(invalid_req("content.commit change path cannot be '/'"));
             }
         }
-        let mut sorted: Vec<&Path> = self.changes.iter().map(Change::path).collect();
+        let mut sorted: Vec<&Path> = changes.iter().map(Change::path).collect();
         // Sort by segments so "/a!" cannot separate "/a" from "/a/b".
         sorted.sort_unstable_by(|a, b| a.as_str().split('/').cmp(b.as_str().split('/')));
         for pair in sorted.windows(2) {

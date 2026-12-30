@@ -1,4 +1,4 @@
-//! Single-writer CAS `content.commit`, prefix-tree merge, crash-atomic HEAD switch,
+//! Per-root CAS `content.commit`, prefix-tree merge, crash-atomic HEAD switch,
 //! and publication event hook (ABI §4.4).
 
 use ipab_protocol::{Cid, Cursor};
@@ -15,6 +15,7 @@ pub struct CommitOutcome {
 /// Published `content.headChanged` event payload with its authoritative cursor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeadChangedEvent {
+    pub root_id: String,
     pub previous_head: Cid,
     pub head_cid: Cid,
     pub cursor: Cursor,
@@ -28,7 +29,17 @@ pub trait EventPublisher: Send + Sync {
     fn current_cursor(&self) -> Cursor;
 
     /// Publish a durable HEAD change and return the newly assigned cursor.
-    fn publish_head_changed(&self, previous_head: &Cid, head_cid: &Cid) -> Cursor;
+    fn publish_head_changed(&self, root_id: &str, previous_head: &Cid, head_cid: &Cid) -> Cursor;
+}
+
+#[cfg(feature = "fault-injection")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CommitCheckpoint {
+    Queued,
+    Captured,
+    Building,
+    AfterBlockInstallBeforeHeadSwitch,
+    AfterHeadSwitchBeforeResponse,
 }
 
 /// Deterministic fault/crash injection points for durability & recovery testing.
