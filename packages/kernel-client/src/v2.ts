@@ -21,7 +21,7 @@ type Operation = Control | "content.file" | "content.car" | "content.uploadFile"
 const controlRoutes = new Map(controls.map((name) => [`/v2/${name.replace(".", "/")}`, name]));
 
 export const newErrors = {
-  "root.notFound": 404, "root.exists": 409, "root.instanceConflict": 409,
+  "root.notFound": 404,
   "root.immutable": 409, "root.limit": 429, "root.busy": 429, "gc.disabled": 403, "gc.busy": 409,
 } as const;
 type NewCode = keyof typeof newErrors;
@@ -68,7 +68,7 @@ const cursor: Check = (v) => text(v) && v[36] === ":" && id(v.slice(0, 36)) && u
 const time: Check = (v) => text(v) && v.length === 24 && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v;
 const bytes: Check = (v) => text(v) && Buffer.from(v, "base64url").toString("base64url") === v;
 const keyId: Check = (v) => text(v) && v.length === 43 && bytes(v);
-const rootId: Check = (v) => text(v) && /^[a-z][a-z0-9_-]{0,63}(?![\s\S])/.test(v);
+const rootId: Check = (v) => v === "main" || id(v);
 
 function cidCodec(v: unknown): number | undefined {
   if (!text(v) || !/^b[a-z2-7]{58}(?![\s\S])/.test(v)) return;
@@ -105,12 +105,11 @@ export type Target = { rootId: string; path: string; cid?: never } |
 const rootTarget = closed({ rootId, path });
 const cidTarget = closed({ cid, path });
 const target = (v: unknown): v is Target => rootTarget(v) || cidTarget(v);
-const ref = { rootId, instanceId: id };
 const condition = either(closed({ kind: is("any", "absent") }), closed({ kind: is("equal"), cid }));
 const change = either(closed({ kind: is("bind"), path, cid, expect: condition }),
   closed({ kind: is("remove"), path, expect: condition }));
-const head = { ...ref, previousHead: cid, headCid: cid };
-const rootFields = { ...ref, headCid: cid, expiresAt: nullable(time) };
+const head = { rootId, previousHead: cid, headCid: cid };
+const rootFields = { rootId, headCid: cid, expiresAt: nullable(time) };
 const root: Check = (v) => closed(rootFields)(v) && (v.rootId !== "main" || v.expiresAt === null);
 const rootSnapshot: Check = (v) => closed({ ...rootFields, cursor })(v) && (v.rootId !== "main" || v.expiresAt === null);
 const payload = closed({ data: (v) => text(v) && bytes(v) && Buffer.from(v, "base64url").length <= 65536 });
@@ -128,14 +127,14 @@ const signed: Check = (v) => {
 
 const requests: Record<Control, Check> = {
   "kernel.ping": empty, "kernel.inspect": empty, "root.list": empty, "gc.run": empty,
-  "root.create": closed({ rootId, initialCid: nullable(cid), ttlMs: nullable(ttl) }),
+  "root.create": closed({ initialCid: nullable(cid), ttlMs: nullable(ttl) }),
   "root.inspect": closed({ rootId }),
-  "root.renew": closed({ ...ref, ttlMs: ttl }),
-  "root.delete": closed(ref),
+  "root.renew": closed({ rootId, ttlMs: ttl }),
+  "root.delete": closed({ rootId }),
   "content.inspect": closed({ target }),
   "content.list": closed({ target, after: nullable(segment), limit: integer(1, 1024) }),
   "content.commit": (v) => {
-    if (!closed({ ...ref, expectedHead: nullable(cid), changes: many(change, 1, 1024) })(v) ||
+    if (!closed({ rootId, expectedHead: nullable(cid), changes: many(change, 1, 1024) })(v) ||
         !Array.isArray(v.changes)) return false;
     const paths = new Set<string>();
     for (const item of v.changes) {
@@ -241,7 +240,7 @@ export function request(method: string, rawTarget: string, body?: Body) {
   if (body === undefined) return invalid;
   if (Buffer.byteLength(body) > MAX_CONTROL_REQUEST_BYTES) return tooLarge;
   const params = parse(body, MAX_CONTROL_REQUEST_BYTES);
-  if (obj(params) && operation === "content.commit" && closed({ ...ref, expectedHead: nullable(cid), changes: many(change) })(params)
+  if (obj(params) && operation === "content.commit" && closed({ rootId, expectedHead: nullable(cid), changes: many(change) })(params)
       && Array.isArray(params.changes) && params.changes.length > 1024) return tooLarge;
   if (obj(params) && operation === "content.probe" && Array.isArray(params.cids) && params.cids.length > 4096) return tooLarge;
   return requests[operation](params) ? { ...resolved, params } : invalid;

@@ -59,8 +59,6 @@ fn shared_abi_v2() {
     );
     for error in [
         v2::ROOT_NOT_FOUND,
-        v2::ROOT_EXISTS,
-        v2::INSTANCE_CONFLICT,
         v2::ROOT_IMMUTABLE,
         v2::ROOT_LIMIT,
         v2::ROOT_BUSY,
@@ -177,14 +175,7 @@ fn decide(request: &v2::Request, state: &Value) -> Value {
     {
         return domain_error(v2::ROOT_BUSY);
     }
-    let root = &state["root"];
-    let live = !root.is_null()
-        && (root["deadline"].is_null()
-            || state["now"].as_u64().unwrap() < root["deadline"].as_u64().unwrap());
     if operation == "root.create" {
-        if live {
-            return domain_error(v2::ROOT_EXISTS);
-        }
         if state["liveRoots"].as_u64().unwrap() >= v2::MAX_ROOTS as u64 {
             return domain_error(v2::ROOT_LIMIT);
         }
@@ -202,14 +193,15 @@ fn decide(request: &v2::Request, state: &Value) -> Value {
             other => panic!("unknown initial pre-state {other}"),
         };
     }
-    if !live {
+    let root = &state["root"];
+    if root.is_null()
+        || (!root["deadline"].is_null()
+            && state["now"].as_u64().unwrap() >= root["deadline"].as_u64().unwrap())
+    {
         return domain_error(v2::ROOT_NOT_FOUND);
     }
     if operation == "root.inspect" {
         return allow;
-    }
-    if params["instanceId"] != root["instanceId"] {
-        return domain_error(v2::INSTANCE_CONFLICT);
     }
     match operation {
         "root.renew" if root["deadline"].is_null() => domain_error(v2::ROOT_IMMUTABLE),

@@ -81,10 +81,7 @@ function decide({ operation, params }, state) {
     return state.physicalSuccess ? allow : reject(500, "storage.failure");
   }
   if (operation !== "root.inspect" && state.waiting >= v2.MAX_ROOT_WAITERS) return domainError("root.busy");
-  const { root, now } = state;
-  const live = root !== null && (root.deadline === null || now < root.deadline);
   if (operation === "root.create") {
-    if (live) return domainError("root.exists");
     if (state.liveRoots >= v2.MAX_ROOTS) return domainError("root.limit");
     switch (state.initial) {
       case "valid": return allow;
@@ -96,9 +93,9 @@ function decide({ operation, params }, state) {
       default: assert.fail(`unknown initial pre-state ${state.initial}`);
     }
   }
-  if (!live) return domainError("root.notFound");
+  const { root, now } = state;
+  if (root === null || (root.deadline !== null && now >= root.deadline)) return domainError("root.notFound");
   if (operation === "root.inspect") return allow;
-  if (params.instanceId !== root.instanceId) return domainError("root.instanceConflict");
   switch (operation) {
     case "root.renew": return root.deadline === null ? domainError("root.immutable")
       : { ok: true, deadline: Math.max(root.deadline, now + params.ttlMs) };
