@@ -135,7 +135,11 @@ fn all_rows(conn: &Connection) -> Result<Vec<Row>, StoreError> {
 }
 
 pub(super) fn mounted_heads(conn: &Connection) -> Result<Vec<Cid>, StoreError> {
-    all_rows(conn).map(|rows| rows.into_iter().map(|r| r.head).collect())
+    let rows = all_rows(conn)?;
+    if !rows.iter().any(|row| row.id == "main") || rows.len() > MAX_ROOTS {
+        return Err(StoreError::storage_failure("invalid mounted root set"));
+    }
+    Ok(rows.into_iter().map(|row| row.head).collect())
 }
 
 pub(super) fn checked_utc(utc: i64) -> Result<i64, StoreError> {
@@ -156,7 +160,10 @@ pub(super) struct Sample {
 
 impl Sample {
     fn deadlines(self, ms: u64) -> Result<(i64, u64), StoreError> {
-        let utc = self.utc.checked_add(ms as i64).ok_or_else(clock_error)?;
+        let utc = self
+            .utc
+            .checked_add(i64::try_from(ms).map_err(|_| clock_error())?)
+            .ok_or_else(clock_error)?;
         let mono = self.mono.checked_add(ms).ok_or_else(clock_error)?;
         Ok((checked_utc(utc)?, mono))
     }
@@ -332,13 +339,16 @@ pub(super) fn check_id(id: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
-struct IndexedBlock {
-    version: u64,
+pub(super) struct IndexedBlock {
+    pub(super) version: u64,
     size: usize,
     children: HashSet<String>,
 }
 
-fn indexed_block(conn: &Connection, cid: &Cid) -> Result<Option<IndexedBlock>, StoreError> {
+pub(super) fn indexed_block(
+    conn: &Connection,
+    cid: &Cid,
+) -> Result<Option<IndexedBlock>, StoreError> {
     let Some((version, size, codec)) = conn
         .query_row(
             "SELECT storage_version,size,codec FROM blocks WHERE cid=?1",
@@ -386,26 +396,48 @@ fn read_indexed(
     cid: &Cid,
 ) -> Result<Option<Vec<u8>>, StoreError> {
     let Some(index) = index else { return Ok(None) };
-    let file = match fs::File::open(block_file_path(blocks, cid, index.version)) {
-        Ok(file) => file,
+    Ok(read_verified_index(&index, blocks, budget, cid)?.map(|block| block.bytes))
+}
+
+pub(super) struct VerifiedBlock {
+    pub(super) bytes: Vec<u8>,
+    pub(super) links: Vec<Cid>,
+}
+
+pub(super) fn read_verified_index(
+    index: &IndexedBlock,
+    blocks: &FsPath,
+    budget: &Arc<BlockBudget>,
+    cid: &Cid,
+) -> Result<Option<VerifiedBlock>, StoreError> {
+    let path = block_file_path(blocks, cid, index.version);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            return Err(StoreError::storage_failure(
+                "indexed block is not a regular file",
+            ))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e.into()),
-    };
+    }
+    let file = fs::File::open(path)?;
     let _budget = budget.acquire(MAX_BLOCK_BYTES);
     let mut bytes = Vec::with_capacity(index.size);
     file.take(MAX_BLOCK_BYTES as u64 + 1)
         .read_to_end(&mut bytes)?;
     verify_content_block(cid, &bytes)?;
-    let actual = extract_dag_pb_links(cid, &bytes)?
-        .into_iter()
-        .map(|cid| cid.to_string())
-        .collect::<HashSet<_>>();
-    if bytes.len() != index.size || actual != index.children {
+    let links = extract_dag_pb_links(cid, &bytes)?;
+    let actual = links.iter().map(Cid::as_str).collect::<HashSet<_>>();
+    if bytes.len() != index.size
+        || actual.len() != index.children.len()
+        || !actual.iter().all(|cid| index.children.contains(*cid))
+    {
         return Err(StoreError::storage_failure(
             "block metadata disagrees with verified content",
         ));
     }
-    Ok(Some(bytes))
+    Ok(Some(VerifiedBlock { bytes, links }))
 }
 
 pub(super) fn verify_durable_root(
@@ -552,7 +584,9 @@ impl RootTxn<'_> {
                 schema::set_meta(&self.tx, "clock_high_utc_ms", plan.sample.utc)?;
             }
             if !self.detached.is_empty() {
-                let (utc, mono) = plan.sample.deadlines(OLD_HEAD_MS)?;
+                let grace = inner.config.old_head_grace.max(DEFAULT_OLD_HEAD_GRACE);
+                let ms = u64::try_from(grace.as_millis()).map_err(|_| clock_error())?;
+                let (utc, mono) = plan.sample.deadlines(ms)?;
                 for row in &self.detached {
                     if self
                         .tx
@@ -780,7 +814,10 @@ impl ContentStore {
                 Ok(i) => &op.rows[i].head,
                 Err(e) => return Ok(Err(e)),
             };
-            Ok(Ok((head.clone(), self.inner.pin_indexed(&op.tx, head)?)))
+            Ok(Ok((
+                head.clone(),
+                self.inner.pin_indexed(&op.tx, head, ProtectionKind::Head)?,
+            )))
         })
     }
 

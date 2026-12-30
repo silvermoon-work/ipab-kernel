@@ -16,6 +16,750 @@ use ipab_store::unixfs::file::encode_file_bytes;
 
 use common::{bind_change, commit_req, inspect_req, probe_req, remove_change, target, TestHarness};
 
+fn gc_db(h: &TestHarness) -> rusqlite::Connection {
+    rusqlite::Connection::open(h.dir.path().join("content/metadata.db")).unwrap()
+}
+
+fn block_path(h: &TestHarness, cid: &Cid) -> (i64, std::path::PathBuf) {
+    let version = gc_db(h)
+        .query_row(
+            "SELECT storage_version FROM blocks WHERE cid=?1",
+            [cid.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let text = cid.as_str();
+    let path = h
+        .dir
+        .path()
+        .join("content/blocks")
+        .join(&text[text.len() - 2..])
+        .join(format!("{text}_{version}.blk"));
+    (version, path)
+}
+
+#[test]
+fn k5_verified_links_abort_without_replaying_pending() {
+    let h = TestHarness::new();
+    let pending = h.store.put_raw_block(b"prior pending").unwrap().cid;
+    let (_, pending_path) = block_path(&h, &pending);
+    h.advance(7200);
+    h.store
+        .set_fault_point(FaultPoint::BetweenGcLogicalDeleteAndUnlink);
+    assert!(h.store.run_gc().is_err());
+    h.store.set_fault_point(FaultPoint::None);
+
+    let file = h.store.upload_file(b"live child".as_slice()).unwrap().cid;
+    let head = h
+        .store
+        .commit(&commit_req(
+            None,
+            vec![bind_change("/file", file.clone(), Condition::Absent)],
+        ))
+        .unwrap()
+        .head_cid;
+    let victim = h.store.put_raw_block(b"unreferenced sentinel").unwrap().cid;
+    let (_, victim_path) = block_path(&h, &victim);
+    let (_, file_path) = block_path(&h, &file);
+    h.advance(7200);
+    let db = gc_db(&h);
+    db.execute(
+        "DELETE FROM block_links WHERE parent_cid=?1",
+        [head.as_str()],
+    )
+    .unwrap();
+    assert_eq!(
+        h.store.run_gc().unwrap_err().code(),
+        ErrorCode::StorageFailure
+    );
+    assert!(victim_path.is_file() && file_path.is_file() && pending_path.is_file());
+    assert!(h.store.has_block(&victim).unwrap());
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM pending_unlinks", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn k5_invalid_root_index_and_stage_fail_closed() {
+    for fault in [
+        "missing main",
+        "staged flag",
+        "extra link",
+        "wrong version",
+        "missing descendant",
+    ] {
+        let h = TestHarness::new();
+        let v = h
+            .store
+            .put_raw_block(b"untouched on uncertain mark")
+            .unwrap()
+            .cid;
+        let (_, watch) = block_path(&h, &v);
+        let leaf = h.store.put_raw_block(b"verified child").unwrap().cid;
+        let (_, leaf_path) = block_path(&h, &leaf);
+        let head = h
+            .store
+            .commit(&commit_req(
+                None,
+                vec![bind_change("/file", leaf.clone(), Condition::Absent)],
+            ))
+            .unwrap()
+            .head_cid;
+        h.advance(7200);
+        let db = gc_db(&h);
+        match fault {
+            "missing main" => db
+                .execute_batch(
+                    "DROP TRIGGER roots_keep_main; DELETE FROM roots WHERE root_id='main'",
+                )
+                .unwrap(),
+            "staged flag" => {
+                db.execute("UPDATE staged SET is_closure=2 WHERE cid=?1", [v.as_str()])
+                    .unwrap();
+            }
+            "extra link" => {
+                db.execute(
+                    "INSERT INTO block_links VALUES(?1,?2)",
+                    [head.as_str(), v.as_str()],
+                )
+                .unwrap();
+            }
+            "wrong version" => {
+                db.execute(
+                    "UPDATE blocks SET storage_version=2147483647 WHERE cid=?1",
+                    [leaf.as_str()],
+                )
+                .unwrap();
+            }
+            "missing descendant" => {
+                std::fs::remove_file(leaf_path).unwrap();
+                db.execute("DELETE FROM blocks WHERE cid=?1", [leaf.as_str()])
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let count = |table| {
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
+                r.get::<_, usize>(0)
+            })
+            .unwrap()
+        };
+        let before = count("blocks");
+        assert_eq!(
+            h.store.run_gc().unwrap_err().code(),
+            ErrorCode::StorageFailure,
+            "{fault}"
+        );
+        assert_eq!(count("blocks"), before, "{fault}");
+        assert_eq!(count("pending_unlinks"), 0, "{fault}");
+        assert!(watch.is_file(), "{fault}");
+    }
+}
+
+#[test]
+fn k5_startup_will_not_replay_pending_if_staged_metadata_is_invalid() {
+    let h = TestHarness::new();
+    let victim = h.store.put_raw_block(b"deferred version file").unwrap().cid;
+    let (_, path) = block_path(&h, &victim);
+    h.advance(7200);
+    h.store
+        .set_fault_point(FaultPoint::BetweenGcLogicalDeleteAndUnlink);
+    assert!(h.store.run_gc().is_err());
+    gc_db(&h)
+        .execute(
+            "INSERT INTO staged VALUES('not-a-cid',1,?1)",
+            [ipab_store::gc::Clock::now_utc_millis(&*h.clock) + 3600],
+        )
+        .unwrap();
+    let mut cfg = ipab_store::StoreConfig::new(h.dir.path().join("content"));
+    cfg.clock = Some(h.clock.clone());
+    assert_eq!(
+        ipab_store::ContentStore::open(cfg.clone())
+            .err()
+            .unwrap()
+            .code(),
+        ErrorCode::StorageFailure
+    );
+    assert!(path.is_file());
+    gc_db(&h)
+        .execute("DELETE FROM staged WHERE cid='not-a-cid'", [])
+        .unwrap();
+    ipab_store::ContentStore::open(cfg).unwrap();
+    assert!(!path.try_exists().unwrap());
+}
+
+#[test]
+fn k5_lease_gc_uses_actual_detachment_time_for_the_full_grace_period() {
+    let h = TestHarness::new();
+    let mut cfg = ipab_store::StoreConfig::new(h.dir.path().join("content"));
+    cfg.clock = Some(h.clock.clone());
+    cfg.staging_ttl = Duration::from_millis(1);
+    cfg.old_head_grace = Duration::from_millis(1);
+    let h = TestHarness {
+        store: ipab_store::ContentStore::open(cfg.clone()).unwrap(),
+        ..h
+    };
+    let file = h.store.upload_file(b"leased leaf".as_slice()).unwrap().cid;
+    let lease = h.store.root_create(None, Some(1000)).unwrap().root;
+    let head = h
+        .store
+        .commit_root(ipab_store::RootCommit {
+            root_id: &lease.root_id,
+            expected_head: None,
+            changes: &[bind_change("/file", file.clone(), Condition::Absent)],
+        })
+        .unwrap()
+        .head_cid;
+    let (_, path) = block_path(&h, &file);
+    h.clock.advance(Duration::from_millis(999));
+    assert_eq!(h.store.run_gc().unwrap().marked_blocks, 4);
+    let db = gc_db(&h);
+    let is_attached = || {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM roots WHERE root_id=?1)",
+            [&lease.root_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(is_attached());
+    // The row is due but not detached. A guarded sample keeps it in the root set.
+    h.clock.advance(Duration::from_millis(50_001));
+    h.clock.jump_utc_backward(Duration::from_secs(60));
+    let frozen = h.store.run_gc().unwrap();
+    assert_eq!((frozen.marked_blocks, frozen.swept_blocks), (4, 0));
+    assert!(is_attached() && path.is_file());
+    assert!(!db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM old_heads WHERE cid=?1)",
+            [head.as_str()],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap());
+    h.clock.jump_utc_forward(Duration::from_secs(60));
+    h.store.run_gc().unwrap();
+    assert!(!is_attached());
+
+    h.clock.advance(Duration::from_millis(899_999));
+    // Reopen with a fresh monotonic epoch, not just another clone of the old clock.
+    let clock = Arc::new(ipab_store::gc::ManualClock::new(
+        ipab_store::gc::Clock::now_utc_millis(&*h.clock),
+    ));
+    cfg.clock = Some(clock.clone());
+    let store = ipab_store::ContentStore::open(cfg).unwrap();
+    assert_eq!(store.run_gc().unwrap().swept_blocks, 0);
+    assert!(path.is_file());
+    clock.advance(Duration::from_millis(1));
+    assert_eq!(store.run_gc().unwrap().swept_blocks, 3);
+    assert!(!path.try_exists().unwrap());
+}
+
+#[test]
+fn k5_partial_staging_does_not_invent_children_and_can_upgrade_to_a_closure() {
+    let h = TestHarness::new();
+    let mut data = vec![11; ipab_store::unixfs::CHUNK_SIZE];
+    data.extend_from_slice(b"missing second leaf");
+    let graph = encode_file_bytes(&data).unwrap();
+    let first = h
+        .store
+        .put_raw_block(&data[..ipab_store::unixfs::CHUNK_SIZE])
+        .unwrap()
+        .cid;
+    let second = compute_cid(CODEC_RAW, b"missing second leaf");
+    let not_uploaded = compute_cid(CODEC_RAW, b"not uploaded at all");
+    let (_, first_path) = block_path(&h, &first);
+    h.advance(3600);
+    let mut car = Vec::new();
+    write_car_v1(
+        &graph.root_cid,
+        &[(graph.root_cid.clone(), graph.root_bytes.clone())],
+        &mut car,
+    )
+    .unwrap();
+    assert_eq!(
+        h.store.upload_car(car.as_slice()).unwrap_err().code(),
+        ErrorCode::ContentIncomplete
+    );
+    assert_eq!(
+        h.store
+            .probe(&probe_req(vec![
+                graph.root_cid.clone(),
+                not_uploaded.clone(),
+                graph.root_cid.clone()
+            ]))
+            .unwrap()
+            .states,
+        [Presence::Partial, Presence::Missing, Presence::Partial],
+    );
+    let (_, parent_path) = block_path(&h, &graph.root_cid);
+    let report = h.store.run_gc().unwrap();
+    assert_eq!(report.marked_blocks, 2); // main and the partial parent, counted once
+    assert!(!first_path.try_exists().unwrap() && parent_path.is_file());
+    assert!(!h.store.has_block(&second).unwrap() && !h.store.has_block(&not_uploaded).unwrap());
+
+    h.store
+        .put_raw_block(&data[..ipab_store::unixfs::CHUNK_SIZE])
+        .unwrap();
+    h.store.put_raw_block(b"missing second leaf").unwrap();
+    let (_, first_path) = block_path(&h, &first);
+    let (_, second_path) = block_path(&h, &second);
+    h.advance(60);
+    assert_eq!(
+        h.store
+            .probe(&probe_req(vec![graph.root_cid.clone()]))
+            .unwrap()
+            .states,
+        [Presence::Complete]
+    );
+    h.advance(3540);
+    let report = h.store.run_gc().unwrap();
+    assert_eq!(report.marked_blocks, 4);
+    assert!(first_path.is_file() && second_path.is_file() && parent_path.is_file());
+    h.advance(60);
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 3);
+    for path in [first_path, second_path, parent_path] {
+        assert!(!path.try_exists().unwrap());
+    }
+}
+
+#[test]
+fn k5_replay_counts_actual_old_version_files_without_touching_reinsertion() {
+    let mut h = TestHarness::new();
+    let payload = b"reinsert with delayed startup replay";
+    let cid = h.store.put_raw_block(payload).unwrap().cid;
+    let (_, old_path) = block_path(&h, &cid);
+    let absent = h
+        .store
+        .put_raw_block(b"already physically absent")
+        .unwrap()
+        .cid;
+    let (_, absent_path) = block_path(&h, &absent);
+    h.advance(7200);
+    h.store
+        .set_fault_point(FaultPoint::BetweenGcLogicalDeleteAndUnlink);
+    assert!(h.store.run_gc().is_err());
+    assert!(!h.store.has_block(&cid).unwrap());
+    std::fs::remove_file(absent_path).unwrap();
+    std::fs::write(&old_path, b"actual bytes").unwrap();
+
+    h.clock.jump_utc_backward(Duration::from_secs(60));
+    h.reopen();
+    assert!(old_path.is_file());
+    assert_eq!(h.store.put_raw_block(payload).unwrap().cid, cid);
+    let (_, new_path) = block_path(&h, &cid);
+    assert_ne!(old_path, new_path);
+    assert!(old_path.is_file() && new_path.is_file());
+    h.clock.jump_utc_forward(Duration::from_secs(60));
+
+    let report = h.store.run_gc().unwrap();
+    assert_eq!(report.generation, 3);
+    assert_eq!(report.marked_blocks, 2);
+    assert_eq!(report.skipped_new_blocks, 0);
+    assert_eq!(report.swept_blocks, 1);
+    assert_eq!(report.reclaimed_bytes, b"actual bytes".len() as u64);
+    assert!(!old_path.try_exists().unwrap());
+    assert_eq!(std::fs::read(&new_path).unwrap(), payload);
+    h.reopen();
+    assert_eq!(h.store.block_bytes(&cid).unwrap().unwrap(), payload);
+    let next = h.store.run_gc().unwrap();
+    assert_eq!(next.generation, report.generation + 1);
+    assert_eq!((next.swept_blocks, next.reclaimed_bytes), (0, 0));
+}
+
+#[test]
+fn k5_late_failure_cancels_every_planned_batch() {
+    struct LateCorruption<'a> {
+        h: &'a TestHarness,
+        leaf: Cid,
+    }
+    impl GcHooks for LateCorruption<'_> {
+        fn on_before_sweep_batch(&self, _: u64, index: usize) {
+            if index == 2 {
+                let _pin = self.h.store.pin_closure(&self.leaf).unwrap();
+                self.h
+                    .store
+                    .corrupt_block_on_disk(&self.leaf, b"broken")
+                    .unwrap();
+            }
+        }
+    }
+    let h = TestHarness::new();
+    let a = h.store.put_raw_block(b"sentinel a").unwrap().cid;
+    let b = h.store.put_raw_block(b"sentinel b").unwrap().cid;
+    let leaf = h.store.put_raw_block(b"late closure").unwrap().cid;
+    let paths = [&a, &b, &leaf].map(|cid| block_path(&h, cid).1);
+    let mut cfg = ipab_store::StoreConfig::new(h.dir.path().join("content"));
+    cfg.clock = Some(h.clock.clone());
+    cfg.sweep_batch_size = 1;
+    let h = TestHarness {
+        store: ipab_store::ContentStore::open(cfg).unwrap(),
+        ..h
+    };
+    h.advance(7200);
+    let db = gc_db(&h);
+    let hook = LateCorruption { h: &h, leaf };
+    assert_eq!(
+        h.store.run_gc_with_hooks(&hook).unwrap_err().code(),
+        ErrorCode::StorageFailure
+    );
+    assert!(paths.iter().all(|p| p.is_file()));
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM pending_unlinks", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        4
+    );
+}
+
+#[test]
+fn k5_shared_tree_reclaims_only_deleted_roots_unique_blocks_at_grace_boundary() {
+    let mut h = TestHarness::new();
+    let main = h.store.head_cid().unwrap();
+    let payloads = [
+        b"shared two-block file".as_slice(),
+        b"left file",
+        b"right file",
+    ];
+    let files = payloads.map(|bytes| h.store.upload_file(bytes).unwrap().cid);
+    let leaves = payloads.map(|bytes| compute_cid(CODEC_RAW, bytes));
+    let mut heads = Vec::new();
+    let mut ids = Vec::new();
+    for (i, unique) in files[1..].iter().enumerate() {
+        let root = h
+            .store
+            .root_create(None, (i == 1).then_some(900_000))
+            .unwrap()
+            .root;
+        let changes = [
+            bind_change("/shared", files[0].clone(), Condition::Absent),
+            bind_change("/unique", unique.clone(), Condition::Absent),
+        ];
+        let outcome = h
+            .store
+            .commit_root(ipab_store::RootCommit {
+                root_id: &root.root_id,
+                expected_head: Some(&root.head_cid),
+                changes: &changes,
+            })
+            .unwrap();
+        heads.push(outcome.head_cid);
+        ids.push(root.root_id);
+    }
+    // Keep the second root live across the grace window without any staging.
+    // Mount a persistent alias of its distinct head before the lease can expire.
+    let live = h.store.root_create(Some(&heads[1]), None).unwrap().root;
+    h.advance(3600);
+    h.store.run_gc().unwrap();
+    let dead_cids = [&heads[0], &files[1], &leaves[1]];
+    let live_cids = [
+        &main, &heads[1], &files[0], &leaves[0], &files[2], &leaves[2],
+    ];
+    let dead_paths = dead_cids.map(|cid| block_path(&h, cid).1);
+    let live_files = live_cids.map(|cid| {
+        let path = block_path(&h, cid).1;
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let dead_len = dead_paths
+        .iter()
+        .map(|p| p.metadata().unwrap().len())
+        .sum::<u64>();
+    h.store.root_delete(&ids[0]).unwrap();
+    h.clock.advance(Duration::from_millis(899_999));
+    h.reopen();
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 0);
+    assert!(dead_paths.iter().all(|p| p.is_file()));
+    h.clock.advance(Duration::from_millis(1));
+    let report = h.store.run_gc().unwrap();
+    assert_eq!(report.marked_blocks, live_cids.len());
+    assert_eq!(report.skipped_new_blocks, 0);
+    assert_eq!(
+        (report.swept_blocks, report.reclaimed_bytes),
+        (dead_cids.len(), dead_len)
+    );
+    for (cid, path) in dead_cids.into_iter().zip(dead_paths) {
+        assert!(!h.store.has_block(cid).unwrap());
+        assert_eq!(
+            path.metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+    for (cid, (path, original)) in live_cids.into_iter().zip(live_files) {
+        assert_eq!(block_path(&h, cid).1, path);
+        let bytes = std::fs::read(path).unwrap();
+        assert_eq!(bytes, original);
+        assert_eq!(compute_cid(cid.codec(), &bytes), *cid);
+    }
+    for (path, expected) in [("/shared", payloads[0]), ("/unique", payloads[2])] {
+        let req = ipab_protocol::v2::Target::Root {
+            root_id: live.root_id.clone(),
+            path: ipab_protocol::Path::parse(path).unwrap(),
+        };
+        let mut bytes = Vec::new();
+        h.store
+            .download_target_to_writer(&req, None, &mut bytes)
+            .unwrap();
+        assert_eq!(bytes, expected);
+    }
+}
+
+#[test]
+fn k5_physical_failure_keeps_unfinished_versions_and_retry_counts_only_removals() {
+    let h = TestHarness::new();
+    let a = h.store.put_raw_block(b"").unwrap().cid;
+    let b = h.store.put_raw_block(b"will fail unlink").unwrap().cid;
+    let c = h.store.put_raw_block(b"remove after repair").unwrap().cid;
+    let (version_a, path_a) = block_path(&h, &a);
+    let (version_b, path_b) = block_path(&h, &b);
+    let (version_c, path_c) = block_path(&h, &c);
+    assert!(version_a < version_b && version_b < version_c);
+    std::fs::remove_file(&path_b).unwrap();
+    std::fs::create_dir(&path_b).unwrap();
+    h.advance(7200);
+    assert_eq!(
+        h.store.run_gc().unwrap_err().code(),
+        ErrorCode::StorageFailure
+    );
+    assert!(!path_a.try_exists().unwrap());
+    assert!(path_b.is_dir() && path_c.is_file());
+    let db = gc_db(&h);
+    let pending = |version| {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pending_unlinks WHERE storage_version=?1)",
+            [version],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap()
+    };
+    assert!(!pending(version_a) && pending(version_b) && pending(version_c));
+    std::fs::remove_dir(path_b).unwrap();
+    let report = h.store.run_gc().unwrap();
+    assert_eq!(
+        (report.swept_blocks, report.reclaimed_bytes),
+        (1, b"remove after repair".len() as u64)
+    );
+    assert!(!path_c.try_exists().unwrap());
+    assert!(!pending(version_b) && !pending(version_c));
+    let d = h.store.put_raw_block(b"").unwrap().cid;
+    let (_, path_d) = block_path(&h, &d);
+    h.advance(7200);
+    let report = h.store.run_gc().unwrap();
+    assert_eq!((report.swept_blocks, report.reclaimed_bytes), (1, 0));
+    assert!(!path_d.try_exists().unwrap());
+}
+
+#[test]
+fn k5_streams_and_program_pin_keep_unread_leaves_after_detach() {
+    use std::io::{self, Write};
+
+    struct PausedWriter<'a, F> {
+        before: Option<F>,
+        bytes: &'a mut Vec<u8>,
+    }
+    impl<F: FnOnce()> Write for PausedWriter<'_, F> {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            if let Some(before) = self.before.take() {
+                before();
+            }
+            self.bytes.write(data)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for car in [false, true] {
+        let h = TestHarness::new();
+        let data = common::pattern_bytes(ipab_store::unixfs::CHUNK_SIZE + 17);
+        let file = h.store.upload_file(data.as_slice()).unwrap().cid;
+        let head = h
+            .store
+            .commit(&commit_req(
+                None,
+                vec![bind_change("/file", file.clone(), Condition::Absent)],
+            ))
+            .unwrap()
+            .head_cid;
+        let root = h.store.root_create(Some(&head), None).unwrap().root;
+        h.store
+            .commit(&commit_req(
+                None,
+                vec![remove_change("/file", Condition::Any)],
+            ))
+            .unwrap();
+        h.advance(3600);
+        let program = h.store.put_raw_block(b"running program only").unwrap().cid;
+        let program_pin = h.store.pin_closure(&program).unwrap();
+        let leaf = compute_cid(CODEC_RAW, &data[ipab_store::unixfs::CHUNK_SIZE..]);
+        let (_, leaf_path) = block_path(&h, &leaf);
+        let (_, program_path) = block_path(&h, &program);
+        let mut bytes = Vec::new();
+        let writer = PausedWriter {
+            before: Some(|| {
+                h.store.root_delete(&root.root_id).unwrap();
+                h.advance(3600);
+                h.store.run_gc().unwrap();
+                assert!(leaf_path.is_file() && program_path.is_file());
+            }),
+            bytes: &mut bytes,
+        };
+        let target = ipab_protocol::v2::Target::Root {
+            root_id: root.root_id.clone(),
+            path: ipab_protocol::Path::parse("/file").unwrap(),
+        };
+        if car {
+            h.store.export_target_to_writer(&target, writer).unwrap();
+            let other = TestHarness::new();
+            assert_eq!(other.store.upload_car(bytes.as_slice()).unwrap().cid, file);
+            assert_eq!(
+                other
+                    .store
+                    .download_file(&common::target(Some(file), "/"), None)
+                    .unwrap()
+                    .data,
+                data
+            );
+        } else {
+            h.store
+                .download_target_to_writer(&target, None, writer)
+                .unwrap();
+            assert_eq!(bytes, data);
+        }
+        assert!(leaf_path.is_file() && program_path.is_file());
+        drop(program_pin);
+        h.store.run_gc().unwrap();
+        assert!(!leaf_path.try_exists().unwrap() && !program_path.try_exists().unwrap());
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn k5_late_remount_with_barrier_recheck_rescues_old_descendants() {
+    struct Remount<'a> {
+        h: &'a TestHarness,
+        old_head: Cid,
+        old_leaf: Cid,
+        late: Cid,
+        mounted: std::sync::OnceLock<String>,
+        rechecked: AtomicBool,
+        initial_unmarked: AtomicBool,
+    }
+    impl GcHooks for Remount<'_> {
+        fn on_initial_mark(&self, _: u64, marked: &std::collections::HashSet<String>) {
+            assert!(!marked.contains(self.old_head.as_str()));
+            assert!(!marked.contains(self.old_leaf.as_str()));
+            self.initial_unmarked.store(true, Ordering::SeqCst);
+        }
+        fn on_before_sweep_batch(&self, _: u64, batch: usize) {
+            if batch == 3 {
+                let root = self
+                    .h
+                    .store
+                    .root_create(Some(&self.old_head), None)
+                    .unwrap()
+                    .root;
+                // Build a new HEAD which still points into the rescued old tree.
+                let fresh = self.h.store.put_raw_block(b"new during GC").unwrap().cid;
+                self.h
+                    .store
+                    .commit_root(ipab_store::RootCommit {
+                        root_id: &root.root_id,
+                        expected_head: Some(&self.old_head),
+                        changes: &[bind_change("/fresh", fresh, Condition::Absent)],
+                    })
+                    .unwrap();
+                self.mounted.set(root.root_id).unwrap();
+            }
+        }
+        fn on_barrier_drained(
+            &self,
+            _: u64,
+            _: &[Cid],
+            marked: &std::collections::HashSet<String>,
+        ) {
+            assert!(marked.contains(self.old_leaf.as_str()));
+            if !self.rechecked.swap(true, Ordering::SeqCst) {
+                assert!(!marked.contains(self.late.as_str()));
+                assert_eq!(
+                    self.h
+                        .store
+                        .probe(&probe_req(vec![self.late.clone()]))
+                        .unwrap()
+                        .states,
+                    [Presence::Complete]
+                );
+            } else {
+                assert!(marked.contains(self.late.as_str()));
+            }
+        }
+    }
+    let h = TestHarness::new();
+    let mut cfg = ipab_store::StoreConfig::new(h.dir.path().join("content"));
+    cfg.clock = Some(h.clock.clone());
+    cfg.sweep_batch_size = 1;
+    let h = TestHarness {
+        store: ipab_store::ContentStore::open(cfg).unwrap(),
+        ..h
+    };
+    let data = b"old descendant must survive";
+    let old_leaf = compute_cid(CODEC_RAW, data);
+    let file = h.store.upload_file(data.as_slice()).unwrap().cid;
+    let old_head = h
+        .store
+        .commit(&commit_req(
+            None,
+            vec![bind_change("/tree/file", file, Condition::Absent)],
+        ))
+        .unwrap()
+        .head_cid;
+    h.store
+        .commit(&commit_req(
+            None,
+            vec![remove_change("/tree", Condition::Any)],
+        ))
+        .unwrap();
+    let late = h
+        .store
+        .put_raw_block(b"register after draining")
+        .unwrap()
+        .cid;
+    let victim = h.store.put_raw_block(b"actual victim").unwrap().cid;
+    let (_, victim_path) = block_path(&h, &victim);
+    let (_, leaf_path) = block_path(&h, &old_leaf);
+    h.advance(7200);
+    let hook = Remount {
+        h: &h,
+        old_head,
+        old_leaf,
+        late,
+        mounted: Default::default(),
+        rechecked: AtomicBool::new(false),
+        initial_unmarked: AtomicBool::new(false),
+    };
+    let report = h.store.run_gc_with_hooks(&hook).unwrap();
+    assert!(hook.initial_unmarked.load(Ordering::SeqCst) && hook.rechecked.load(Ordering::SeqCst));
+    assert_eq!(report.skipped_new_blocks, 2);
+    assert_eq!(
+        (report.swept_blocks, report.reclaimed_bytes),
+        (1, b"actual victim".len() as u64)
+    );
+    assert_eq!(std::fs::read(leaf_path).unwrap(), data);
+    assert!(!victim_path.try_exists().unwrap());
+    assert!(h.store.has_block(&hook.late).unwrap());
+    h.store.root_delete(hook.mounted.get().unwrap()).unwrap();
+    h.advance(7200);
+    assert!(h.store.run_gc().unwrap().swept_blocks > 0);
+    assert!(!h.store.has_block(&hook.old_leaf).unwrap());
+}
+
 #[test]
 fn active_upload_survives_gc_between_duplicate_chunk_and_eof() {
     use std::io::{self, Read};
