@@ -1,7 +1,7 @@
 import { KernelProtocolError } from "./errors.js";
 import type { KernelSseEvent } from "./types.js";
 import { encodeQueryValue } from "./range.js";
-import { decodeEvent, request } from "./v2.js";
+import { decodeEvent, jsonData, request } from "./v2.js";
 
 const MAX_FILTER_ENTRIES = 128;
 const MAX_LINE_BYTES = 256 * 1024;
@@ -16,7 +16,7 @@ export function buildEventsQuery(
 ): string {
   const query = Object.entries({ topics, sessions, roots }).map(([key, entries]) => {
     if (!Array.isArray(entries) || entries.length < 1 || entries.length > MAX_FILTER_ENTRIES ||
-        [...entries].some((item) => typeof item !== "string" || item === "" || item.includes(","))) {
+        !jsonData(entries) || entries.some((item) => typeof item !== "string" || item === "" || item.includes(","))) {
       throw new KernelProtocolError(`Invalid ${key} filter`);
     }
     return `${key}=${encodeQueryValue(entries.join(","))}`;

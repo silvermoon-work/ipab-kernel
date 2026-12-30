@@ -34,3 +34,4 @@ await client.uploadCar(car.stream);
 - `subscribeEvents({topics:["content.*"],sessions:["*"],roots:[root.rootId],lastEventId?,signal?})` 的三种过滤都必填；每组是 `["*"]` 或非空精确值数组。`roots` 只过滤 `content.headChanged`。处理完事件再保存 `id`，重连以 `lastEventId` 严格续传；遇 `events.invalidCursor` 或改变过滤器先重新获取相关根、会话和授信快照，再从同启动周期的水位对账。
 - 管理员明确使用 `--allow-manual-gc` 启动内核后才可 `await client.gc.run()`；默认 `403 gc.disabled`，并发 `409 gc.busy`，没有强删或指定时钟参数。报告计数是十进制字符串；需要运算时用 `BigInt`。
 - 合法内核拒绝是保留 `code/httpStatus/detail` 的 `KernelApiError`，不合法线型是 `KernelProtocolError`；取消和断连可能在开始读流后才报错。读取完成、主动销毁流或退出订阅；不要把拿到响应头当作下载成功。
+- CAR 下载逐块验摘要、顺序及根闭包，正常读到流结束才表示验证完成；不完整的下载不会当作增量 CAR。验证只在系统临时目录暂存 CID 索引（最多 128 MiB 待遍历 CID、1048576 个已访问 CID），正常结束、取消和失败后清理；临时空间不足或超限时流报错。控制面等待由内核及调用方的 `signal` 决定，不使用流式传输的 60 秒无进展超时。

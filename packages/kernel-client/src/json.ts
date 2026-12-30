@@ -1,5 +1,5 @@
 /**
- * Strict JSON parser for ABI 1.0.0 wire envelopes (§2.2, §3).
+ * Strict JSON parser for ABI 2.0.0 wire envelopes (§2.2, §3).
  * Rejects UTF-8 BOM, oversized payloads, duplicate object keys, and malformed JSON.
  */
 

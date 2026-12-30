@@ -69,7 +69,7 @@ const bytes: Check = (v) => text(v) && Buffer.from(v, "base64url").toString("bas
 const keyId: Check = (v) => text(v) && v.length === 43 && bytes(v);
 const rootId: Check = (v) => v === "main" || id(v);
 
-function cidCodec(v: unknown): number | undefined {
+export function cidBytes(v: unknown): Buffer | undefined {
   if (!text(v) || !/^b[a-z2-7]{58}(?![\s\S])/.test(v)) return;
   const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
   let buffered = 0;
@@ -85,11 +85,11 @@ function cidCodec(v: unknown): number | undefined {
     }
   }
   if (buffered === 0 && decoded.length === 36 && decoded[0] === 1 && decoded[2] === 0x12 && decoded[3] === 32) {
-    return decoded[1];
+    return Buffer.from(decoded);
   }
 }
-export const cid = (v: unknown): v is string => [0x55, 0x70].includes(cidCodec(v) ?? -1);
-const tid: Check = (v) => cidCodec(v) === 0x71;
+export const cid = (v: unknown): v is string => [0x55, 0x70].includes(cidBytes(v)?.[1] ?? -1);
+const tid: Check = (v) => cidBytes(v)?.[1] === 0x71;
 const segment: Check = (v) => text(v) && v.length > 0 && Buffer.byteLength(v) <= 255 &&
   v !== "." && v !== ".." && !/[\\/\p{Cc}]/u.test(v) && v.normalize("NFC") === v;
 const path: Check = (v) => {

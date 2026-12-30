@@ -2,6 +2,7 @@ import http, { type IncomingMessage } from "node:http";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
+import { verifyCar } from "./car.js";
 import { deriveEndpoint } from "./endpoint.js";
 import {
   KernelProtocolError,
@@ -76,9 +77,25 @@ interface IpcRequest {
   path: string;
   headers: http.OutgoingHttpHeaders;
   signal?: AbortSignal;
+  streaming?: boolean;
 }
 
 class PipeBusyBeforeConnect extends Error {}
+
+function checkOptions(options: unknown, ...keys: string[]): void {
+  if (options === null || typeof options !== "object" || Array.isArray(options) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(options))) {
+    throw new KernelProtocolError("Expected a plain options object");
+  }
+  for (const key of Reflect.ownKeys(options)) {
+    const descriptor = Object.getOwnPropertyDescriptor(options, key);
+    if (typeof key !== "string" || (!keys.includes(key) && key !== "signal") ||
+        !descriptor?.enumerable || !("value" in descriptor) ||
+        (key === "signal" && descriptor.value !== undefined && !(descriptor.value instanceof AbortSignal))) {
+      throw new KernelProtocolError("Invalid local IPC options");
+    }
+  }
+}
 
 function headerStr(headers: http.IncomingHttpHeaders, name: string): string | undefined {
   const val = headers[name.toLowerCase()];
@@ -131,18 +148,18 @@ async function readBoundedBuffer(res: IncomingMessage, maxBytes: number): Promis
 }
 
 async function failResponse(res: IncomingMessage): Promise<never> {
-  if (!mediaTypeMatches(res.headers["content-type"], MEDIA_TYPE_JSON)) {
+  if (!mediaTypeMatches(res.headers["content-type"], MEDIA_TYPE_JSON) || !res.headers["content-length"]) {
     res.destroy();
-    throw new KernelProtocolError("Expected JSON Failure response", res.statusCode);
+    throw new KernelProtocolError("Expected a length-framed JSON Failure response", res.statusCode);
   }
   throw parseFailureEnvelope(await readBoundedBuffer(res, MAX_ERROR_RESPONSE_BYTES), res.statusCode ?? 0, res.headers);
 }
 
 async function readJsonResponse(res: IncomingMessage): Promise<Buffer> {
   if (res.statusCode !== 200) return failResponse(res);
-  if (!mediaTypeMatches(res.headers["content-type"], MEDIA_TYPE_JSON)) {
+  if (!mediaTypeMatches(res.headers["content-type"], MEDIA_TYPE_JSON) || !res.headers["content-length"]) {
     res.destroy();
-    throw new KernelProtocolError("Expected JSON success response", res.statusCode);
+    throw new KernelProtocolError("Expected a length-framed JSON success response", res.statusCode);
   }
   return readBoundedBuffer(res, MAX_JSON_SUCCESS_BYTES);
 }
@@ -158,18 +175,24 @@ function validateFraming(res: IncomingMessage): boolean {
     : !!headers["content-length"]);
 }
 
-function completedStream(res: IncomingMessage): Readable {
-  const stream = Readable.from((async function* () {
+function completedStream(res: IncomingMessage, carRoot?: string): Readable {
+  const body = (async function* () {
     try {
       yield* res;
       if (!res.complete || res.rawTrailers.length) throw new KernelProtocolError("Incomplete or trailed HTTP response", res.statusCode);
     } finally {
       res.destroy();
     }
-  })(), { objectMode: false });
+  })();
+  const stream = Readable.from(carRoot === undefined ? body : verifyCar(body, carRoot), { objectMode: false });
+  const destroy = stream._destroy.bind(stream);
+  stream._destroy = (error, finish) => {
+    // Interrupt a pending socket read before Readable.from waits for the iterator to return.
+    res.destroy();
+    destroy(error, finish);
+  };
   res.on("error", (error) => stream.destroy(error));
   stream.on("error", () => {});
-  stream.once("close", () => res.destroy());
   return stream;
 }
 
@@ -281,6 +304,7 @@ export class KernelClient {
     body: ControlOperations[K][0],
     options?: CallOptions
   ): Promise<ControlOperations[K][1]> {
+    if (options !== undefined) checkOptions(options);
     const routePath = controlPath(operation);
     if (!validControl(operation, body)) throw new KernelProtocolError(`Invalid ${operation} request`);
     const jsonBytes = Buffer.from(JSON.stringify(body), "utf8");
@@ -336,7 +360,9 @@ export class KernelClient {
     source: Readable | Buffer | Uint8Array,
     options?: CallOptions
   ): Promise<Receipt> {
+    if (options !== undefined) checkOptions(options);
     const isBuffer = Buffer.isBuffer(source) || source instanceof Uint8Array;
+    if (!isBuffer && !(source instanceof Readable)) throw new KernelProtocolError("Invalid upload source");
     const headers: http.OutgoingHttpHeaders = {
       Host: "localhost",
       "Content-Type": contentType,
@@ -354,6 +380,7 @@ export class KernelClient {
         path: routePath,
         headers,
         signal: options?.signal,
+        streaming: true,
       },
       source
     );
@@ -367,6 +394,7 @@ export class KernelClient {
    * Stream a file or raw-block download, supporting HTTP single ranges.
    */
   async downloadFile(options: DownloadFileOptions): Promise<DownloadFileResult> {
+    checkOptions(options, "target", "range");
     const { target, range: requestedRange, signal } = options;
     const query = buildTargetQuery(target);
     const { cid: fixed, path: requestedPath } = target;
@@ -383,6 +411,7 @@ export class KernelClient {
       path: `/v2/content/file?${query}`,
       headers,
       signal,
+      streaming: true,
     });
 
     const status = res.statusCode ?? 0;
@@ -432,6 +461,7 @@ export class KernelClient {
    * Stream a complete CARv1 export.
    */
   async downloadCar(options: DownloadCarOptions): Promise<DownloadCarResult> {
+    checkOptions(options, "target");
     const { target, signal } = options;
     const query = buildTargetQuery(target);
     const { cid: fixed, path: requestedPath } = target;
@@ -443,6 +473,7 @@ export class KernelClient {
         Connection: "close",
       },
       signal,
+      streaming: true,
     });
 
     const status = res.statusCode ?? 0;
@@ -462,7 +493,7 @@ export class KernelClient {
     return {
       rootCid,
       nodeCid,
-      stream: completedStream(res),
+      stream: completedStream(res, nodeCid),
     };
   }
 
@@ -473,6 +504,7 @@ export class KernelClient {
    * - Cleanly tears down the underlying IPC socket on `AbortSignal` or consumer break.
    */
   async *subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<KernelSseEvent> {
+    checkOptions(options, "topics", "sessions", "roots", "lastEventId");
     const path = `/v2/events?${buildEventsQuery(options.topics, options.sessions, options.roots)}`;
     const filters = request("GET", path);
     if (!filters.ok || !("params" in filters)) throw new KernelProtocolError("Invalid SSE filters");
@@ -492,6 +524,7 @@ export class KernelClient {
       path,
       headers,
       signal: options.signal,
+      streaming: true,
     });
 
     const status = res.statusCode ?? 0;
@@ -570,6 +603,10 @@ export class KernelClient {
         reject(reqOptions.signal.reason ?? new Error("Request aborted"));
         return;
       }
+      if (body instanceof Readable && body.destroyed) {
+        reject(body.errored ?? new KernelProtocolError("Upload source closed before completion"));
+        return;
+      }
 
       const req = http.request({
         socketPath: this.endpoint,
@@ -614,6 +651,12 @@ export class KernelClient {
           reject(new KernelProtocolError("Invalid HTTP response framing", res.statusCode));
           return;
         }
+        if (body !== undefined && reqOptions.streaming && res.statusCode === 200 &&
+            (!req.writableFinished || (body instanceof Readable && !body.readableEnded))) {
+          res.destroy();
+          reject(new KernelProtocolError("Upload receipt arrived before the request was fully sent", res.statusCode));
+          return;
+        }
         resolve(res);
       });
 
@@ -621,11 +664,12 @@ export class KernelClient {
         cleanupAbort();
         if (!settled) {
           settled = true;
-          const busy = process.platform === "win32" && !connected && "code" in err && err.code === "EBUSY";
+          const busy = process.platform === "win32" && !connected && "code" in err && err.code === "EBUSY" &&
+            (!("syscall" in err) || err.syscall === "connect") && (!(body instanceof Readable) || body.errored !== err);
           reject(busy ? new PipeBusyBeforeConnect("Named pipe busy before connect", { cause: err }) : err);
         }
       });
-      req.setTimeout(60_000, () => {
+      if (reqOptions.streaming) req.setTimeout(60_000, () => {
         const error = new KernelProtocolError("IPC request made no progress for 60 seconds");
         response?.destroy(error);
         req.destroy(error);
@@ -648,6 +692,12 @@ export class KernelClient {
           if (!response) req.destroy(err);
         };
         body.once("error", onError);
+        const onClose = () => {
+          if (!settled && !body.readableEnded) {
+            req.destroy(body.errored ?? new KernelProtocolError("Upload source closed before completion"));
+          }
+        };
+        body.once("close", onClose);
         const detach = () => {
           body.unpipe(req);
           if (connected && !body.readableEnded) body.destroy();
@@ -656,6 +706,7 @@ export class KernelClient {
         req.once("close", () => {
           detach();
           body.removeListener("error", onError);
+          body.removeListener("close", onClose);
         });
       }
     });

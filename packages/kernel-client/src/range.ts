@@ -10,6 +10,13 @@ export function formatRangeHeader(range: ByteRange | string): string {
   if (typeof range === "string") {
     return range;
   }
+  if (!range || Object.getPrototypeOf(range) !== Object.prototype ||
+      Reflect.ownKeys(range).some((key) => typeof key !== "string" ||
+        !["start", "end", "suffix"].includes(key) ||
+        !Object.getOwnPropertyDescriptor(range, key)?.enumerable ||
+        !Object.hasOwn(Object.getOwnPropertyDescriptor(range, key)!, "value"))) {
+    throw new KernelProtocolError("Invalid byte range");
+  }
   const valid = (value: number | bigint) =>
     (typeof value === "bigint" ? value >= 0n :
       Number.isSafeInteger(value) && value >= 0);
@@ -17,7 +24,7 @@ export function formatRangeHeader(range: ByteRange | string): string {
     if (Object.keys(range).length !== 1 || !valid(range.suffix)) throw new KernelProtocolError("Invalid byte range");
     return `bytes=-${range.suffix.toString()}`;
   }
-  if (!valid(range.start) || Object.keys(range).some((key) => key !== "start" && key !== "end") ||
+  if (!valid(range.start) ||
       (range.end !== undefined && (!valid(range.end) || BigInt(range.end) < BigInt(range.start)))) {
     throw new KernelProtocolError("Invalid byte range");
   }

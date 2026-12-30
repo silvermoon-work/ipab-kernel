@@ -223,6 +223,10 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     const committed = await client.content.commit({
       rootId: a.rootId, expectedHead: a.headCid, changes: [bind("/a"), bind("/z")],
     });
+    const seeded = await client.root.create({ initialCid: committed.headCid, ttlMs: null });
+    assert.equal(seeded.headCid, committed.headCid);
+    const inherited = await client.downloadFile({ target: { rootId: seeded.rootId, path: "/a" } });
+    assert.equal((await readStreamToBuffer(inherited.stream)).toString(), "multi-root");
     const target = { rootId: a.rootId, path: "/" };
     const first = await client.content.list({ target, after: null, limit: 1 });
     assert.deepEqual(first.entries.map(({ name }) => name), ["a"]);
@@ -230,6 +234,9 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     const moved = await client.content.commit({
       rootId: a.rootId, expectedHead: committed.headCid, changes: [bind("/b")],
     });
+    assert.equal((await client.root.inspect({ rootId: seeded.rootId })).headCid, committed.headCid);
+    await assert.rejects(client.content.inspect({ target: { rootId: seeded.rootId, path: "/b" } }), error("content.notFound"));
+    await client.root.delete({ rootId: seeded.rootId });
     const next = await client.content.list({ target: { cid: first.cid, path: "/" }, after: first.next, limit: 1 });
     assert.deepEqual(next.entries.map(({ name }) => name), ["z"]);
     await assert.rejects(client.content.commit({
@@ -402,6 +409,25 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     }
     assert.ok(headerLength + prefix < carBytes.length);
     assert.equal((await client.uploadCar(carBytes.subarray(0, prefix + headerLength))).cid, carReceipt.cid);
+
+    const dir = path.join(runDir, "car-import");
+    prepareState(dir);
+    const stderr = { text: "" };
+    const child = spawn(KERNEL_BIN, ["--state-dir", dir, "--trust-root", trustRootPath, "--init-trust"],
+      { stdio: ["ignore", "ignore", "pipe"] });
+    child.stderr.on("data", (chunk) => { stderr.text += chunk.toString("utf8"); });
+    try {
+      const empty = new KernelClient({ stateDir: dir });
+      await waitForDaemonReady(empty, child, stderr);
+      assert.deepEqual((await empty.content.probe({ cids: [carReceipt.cid] })).states, ["missing"]);
+      await assert.rejects(empty.uploadCar(carBytes.subarray(0, prefix + headerLength)), { code: "content.incomplete" });
+      const exported = await client.downloadCar({ target: { cid: carReceipt.cid, path: "/" } });
+      assert.equal((await empty.uploadCar(exported.stream)).cid, carReceipt.cid);
+      const restored = await empty.downloadFile({ target: { cid: carReceipt.cid, path: "/a+b.txt" } });
+      assert.deepEqual(await readStreamToBuffer(restored.stream), payload);
+    } finally {
+      await stopDaemon(child);
+    }
   });
 
   it("preserves literal hash and percent through JSON, HTTP file and CAR round trips", async () => {
