@@ -28,6 +28,14 @@ struct Cli {
     /// Installation-fixed absolute path to the Node.js >= 22 LTS runtime binary.
     #[arg(long = "node-bin", alias = "node-path")]
     node_bin: Option<PathBuf>,
+
+    /// Allow same-user local IPC to request GC (off by default; automatic GC is unaffected).
+    #[arg(long)]
+    allow_manual_gc: bool,
+
+    /// Limit content store size in bytes (positive integer; no limit by default).
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    max_storage_bytes: Option<u64>,
 }
 
 fn main() {
@@ -43,7 +51,11 @@ fn main() {
 #[tokio::main]
 async fn run() {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("warn,ipab_kernel::gc=info")),
+        )
         .init();
 
     let cli = Cli::parse();
@@ -51,6 +63,8 @@ async fn run() {
     config.trust_root_path = cli.trust_root;
     config.init_trust_if_missing = cli.init_trust;
     config.node_path = cli.node_bin;
+    config.allow_manual_gc = cli.allow_manual_gc;
+    config.max_storage_bytes = cli.max_storage_bytes;
 
     let running = match KernelDaemon::start(config).await {
         Ok(k) => k,
@@ -91,5 +105,36 @@ async fn wait_for_shutdown_signal() -> std::io::Result<()> {
     #[cfg(not(unix))]
     {
         tokio::signal::ctrl_c().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gc_startup_flags_are_explicit_and_do_not_accept_controls() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from(
+                ["ipab-kernel", "--state-dir", "unused"]
+                    .into_iter()
+                    .chain(extra.iter().copied()),
+            )
+        };
+        let default = parse(&[]).unwrap();
+        assert!(!default.allow_manual_gc);
+        assert_eq!(default.max_storage_bytes, None);
+        let enabled = parse(&["--allow-manual-gc", "--max-storage-bytes", "100"]).unwrap();
+        assert!(enabled.allow_manual_gc);
+        assert_eq!(enabled.max_storage_bytes, Some(100));
+        for args in [
+            &["--allow-manual-gc=false"][..],
+            &["--max-storage-bytes", "0"],
+            &["--max-storage-bytes", "18446744073709551616"],
+            &["--now-ms", "1"],
+            &["--force-expire"],
+        ] {
+            assert!(parse(args).is_err());
+        }
     }
 }

@@ -20,6 +20,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
+use ipab_protocol::U64;
 use ipab_protocol::{
     parse_range_header, resolve_range, to_string_canonical, v2, Cid, ContentProbeRequest, Empty,
     ErrorCode, Failure, ImplementationInfo, Node, Path as IpabPath, RangeResolution, SemVer,
@@ -743,7 +744,7 @@ pub(crate) async fn serve_authenticated<S>(
         let mut parts = line.split(' ');
         let method = parts.next().expect("prechecked method");
         let target = parts.next().expect("prechecked target");
-        let route = match kernel_route(method, target) {
+        let route = match v2::route(method, target) {
             Ok(route) => route,
             Err(error) => {
                 write_raw_error(stream, &route_failure(&error), error.allow).await;
@@ -819,19 +820,6 @@ pub(crate) async fn serve_authenticated<S>(
             result = done => if result.is_err() { return; },
         }
     }
-}
-
-fn kernel_route(method: &str, target: &str) -> Result<v2::Route, v2::RouteRejection> {
-    if target.split('?').next() == Some("/v2/gc/run") {
-        return Err(v2::RouteRejection {
-            error: v2::RootError {
-                status: 404,
-                code: "protocol.unknownRoute",
-            },
-            allow: None,
-        });
-    }
-    v2::route(method, target)
 }
 
 fn check_content_type(headers: &http::HeaderMap, expected: &str) -> Result<(), Failure> {
@@ -1128,14 +1116,66 @@ async fn root_work<T: Serialize + Send + 'static>(
     }
 }
 
+fn gc_rejection(error: v2::RootError, message: &'static str) -> Response<KernelBody> {
+    let body = json!({"error": {"code": error.code, "message": message, "detail": null}});
+    let status = StatusCode::from_u16(error.status).expect("static GC error status");
+    error_envelope(status, &body, None).map(KernelBody::full)
+}
+
+fn gc_busy() -> Response<KernelBody> {
+    gc_rejection(v2::GC_BUSY, "a GC round is already in progress")
+}
+
+fn gc_internal() -> Response<KernelBody> {
+    failure_response(
+        Failure::new(
+            ErrorCode::KernelInternalError,
+            "GC worker unavailable",
+            None,
+        ),
+        None,
+        None,
+        true,
+    )
+}
+
+fn gc_report(report: ipab_store::gc::GcReport) -> Response<KernelBody> {
+    let (Ok(marked), Ok(swept), Ok(skipped)) = (
+        u64::try_from(report.marked_blocks),
+        u64::try_from(report.swept_blocks),
+        u64::try_from(report.skipped_new_blocks),
+    ) else {
+        return gc_internal();
+    };
+    json_ok_response(
+        &json!({
+            "generation": U64::new(report.generation),
+            "markedBlocks": U64::new(marked),
+            "sweptBlocks": U64::new(swept),
+            "reclaimedBytes": U64::new(report.reclaimed_bytes),
+            "skippedNewBlocks": U64::new(skipped),
+        }),
+        false,
+    )
+}
+
 async fn handle_control(
     ctrl: &str,
     req: Request<Incoming>,
     runtime: Arc<KernelRuntime>,
     target: &str,
 ) -> Response<KernelBody> {
+    let manual_gc = ctrl == "gc.run";
+    if manual_gc {
+        if !runtime.config.allow_manual_gc {
+            return gc_rejection(v2::GC_DISABLED, "manual GC requires --allow-manual-gc");
+        }
+        if runtime.gc.busy() {
+            return gc_busy();
+        }
+    }
     // Acquire per-class concurrency permit (ping has a dedicated reserved probe slot).
-    let _permit = match ctrl {
+    let permit = match ctrl {
         "kernel.ping" => match Arc::clone(&runtime.budgets.short_control).try_acquire_owned() {
             Ok(p) => p,
             Err(_) => match Arc::clone(&runtime.budgets.ping_slot).try_acquire_owned() {
@@ -1151,10 +1191,13 @@ async fn handle_control(
             },
         },
         "root.create" | "root.renew" | "root.delete" | "content.commit" | "session.start"
-        | "session.request" | "trust.install" | "trust.apply" => {
+        | "session.request" | "trust.install" | "trust.apply" | "gc.run" => {
             match Arc::clone(&runtime.budgets.slow_ops).try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
+                    if manual_gc && runtime.gc.busy() {
+                        return gc_busy();
+                    }
                     return failure_response(
                         Failure::new(
                             ErrorCode::KernelBusy,
@@ -1212,6 +1255,24 @@ async fn handle_control(
         Err(error) => return failure_response(route_failure(&error), error.allow, None, true),
     };
     match ctrl {
+        "gc.run" => match runtime.gc.manual(permit) {
+            Ok(result) => match result.await {
+                Ok(Ok(report)) => gc_report(report),
+                Ok(Err(crate::gc::RunError::Storage)) => failure_response(
+                    Failure::new(
+                        ErrorCode::StorageFailure,
+                        "GC could not safely complete",
+                        None,
+                    ),
+                    None,
+                    None,
+                    true,
+                ),
+                _ => gc_internal(),
+            },
+            Err(crate::gc::RunError::Busy) => gc_busy(),
+            Err(_) => gc_internal(),
+        },
         "kernel.ping" => json_ok_response(&Empty {}, false),
         "kernel.inspect" => json_ok_response(
             &v2::KernelInfo {

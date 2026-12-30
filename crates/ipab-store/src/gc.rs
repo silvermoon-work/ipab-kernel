@@ -139,6 +139,14 @@ pub struct GcReport {
     pub skipped_new_blocks: usize,
 }
 
+/// Whether a controlled cycle finished or left work for a later safe retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcCompletion {
+    Complete,
+    Frozen,
+    Stopped,
+}
+
 /// Deterministic interleaving hooks for adversarial GC write-barrier tests (G-2, G-9, G-10).
 pub trait GcHooks: Send + Sync {
     /// Invoked immediately after the GC generation snapshot is taken and mark starts.

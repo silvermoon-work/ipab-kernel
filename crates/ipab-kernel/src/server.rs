@@ -44,6 +44,7 @@ pub struct KernelRuntime {
     pub sessions: Option<Arc<SessionManager>>,
     pub events: Arc<EventBus>,
     pub budgets: PlaneBudgets,
+    pub(crate) gc: Arc<crate::gc::GcHandle>,
     pub(crate) workers: tokio::sync::watch::Sender<()>,
 }
 

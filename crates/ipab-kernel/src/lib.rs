@@ -5,10 +5,13 @@
 //! strict HTTP/1.1 subset router, and authoritative SSE event bus.
 
 pub mod events;
+mod gc;
 pub mod http;
 pub mod ipc;
 pub mod server;
 pub mod wiring;
+#[cfg(feature = "fault-injection")]
+pub use gc::{GcTestHooks, GcTestRound};
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -125,6 +128,8 @@ pub struct KernelConfig {
     pub block_budget_bytes: usize,
     /// Optional content store byte quota.
     pub max_storage_bytes: Option<u64>,
+    /// Enable manual collection on the same-user local IPC endpoint.
+    pub allow_manual_gc: bool,
     /// Graceful session stop timeout before force kill (ABI default: 5s).
     pub stop_grace: Duration,
     #[cfg(feature = "fault-injection")]
@@ -151,6 +156,9 @@ pub struct KernelConfig {
     #[cfg(feature = "fault-injection")]
     #[doc(hidden)]
     pub download_buffer_hook: Option<DownloadBufferHook>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub gc_test_hooks: Option<GcTestHooks>,
 }
 
 impl KernelConfig {
@@ -178,6 +186,7 @@ impl KernelConfig {
             max_subscriptions: 32,
             block_budget_bytes: 128 * 1024 * 1024,
             max_storage_bytes: None,
+            allow_manual_gc: false,
             stop_grace: Duration::from_secs(5),
             #[cfg(feature = "fault-injection")]
             trust_apply_fault_hook: None,
@@ -195,6 +204,8 @@ impl KernelConfig {
             store_sweep_batch_size: None,
             #[cfg(feature = "fault-injection")]
             download_buffer_hook: None,
+            #[cfg(feature = "fault-injection")]
+            gc_test_hooks: None,
         }
     }
 }
@@ -300,9 +311,14 @@ impl KernelDaemon {
         let event_sink = Arc::new(EventBusSink::new(Arc::clone(&events)));
 
         let content_dir = canonical_state_dir.join("content");
+        let gc = Arc::new(gc::GcHandle::default());
         let mut store_cfg = StoreConfig::new(content_dir);
         store_cfg.block_budget = Some(BlockBudget::new(config.block_budget_bytes));
         store_cfg.max_storage_bytes = config.max_storage_bytes;
+        if config.max_storage_bytes.is_some() {
+            let gc = Arc::clone(&gc);
+            store_cfg.storage_pressure = Some(Arc::new(move || gc.pressure()));
+        }
         store_cfg.event_publisher = Some(event_sink.clone());
         #[cfg(feature = "fault-injection")]
         {
@@ -383,6 +399,7 @@ impl KernelDaemon {
             sessions: Some(sessions),
             events,
             budgets,
+            gc,
             workers: watch::channel(()).0,
         });
 
@@ -390,12 +407,17 @@ impl KernelDaemon {
         let accept_runtime = Arc::clone(&runtime);
         let accept_task = tokio::spawn(async move {
             let _lock = lock;
+            let mut collection = tokio::spawn(gc::schedule(Arc::clone(&accept_runtime)));
             let mut connections = tokio::task::JoinSet::new();
-            loop {
+            let scheduler_exited = loop {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => {
-                        break;
+                        break false;
+                    }
+                    _ = &mut collection => {
+                        tracing::error!("GC scheduler exited unexpectedly");
+                        break true;
                     }
                     _ = connections.join_next(), if !connections.is_empty() => {}
                     accepted = listener.accept() => {
@@ -418,8 +440,12 @@ impl KernelDaemon {
                         }
                     }
                 }
-            }
+            };
+            accept_runtime.gc.stop();
             connections.shutdown().await;
+            if !scheduler_exited && collection.await.is_err() {
+                tracing::error!("GC scheduler exited unexpectedly");
+            }
             accept_runtime.shutdown().await;
             drop(accept_runtime);
             listener.cleanup();

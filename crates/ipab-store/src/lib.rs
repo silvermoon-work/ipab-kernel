@@ -292,6 +292,8 @@ pub struct StoreConfig {
     pub block_budget: Option<Arc<BlockBudget>>,
     /// Optional storage byte quota for testing/enforcing `507 storage.full`.
     pub max_storage_bytes: Option<u64>,
+    /// Nonblocking notification after a block install reaches the pressure threshold.
+    pub storage_pressure: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Staging retention lifetime (defaults to 1 hour). Uploads enforce a one-hour minimum.
     pub staging_ttl: Duration,
     /// Old-HEAD grace retention lifetime after switch (defaults to 15 minutes).
@@ -312,6 +314,7 @@ impl StoreConfig {
             state_dir: state_dir.into(),
             block_budget: None,
             max_storage_bytes: None,
+            storage_pressure: None,
             staging_ttl: DEFAULT_STAGING_TTL,
             old_head_grace: DEFAULT_OLD_HEAD_GRACE,
             sweep_batch_size: DEFAULT_SWEEP_BATCH_SIZE,
@@ -576,6 +579,18 @@ impl StoreInner {
         Ok(sum.max(0) as u64)
     }
 
+    fn under_storage_pressure(used: u64, limit: u64) -> bool {
+        u128::from(used) * 100 >= u128::from(limit) * 85
+    }
+
+    fn signal_pressure(&self, used: u64, limit: u64) {
+        if Self::under_storage_pressure(used, limit) {
+            if let Some(notify) = &self.config.storage_pressure {
+                notify();
+            }
+        }
+    }
+
     fn write_block_file_durable(
         &self,
         cid: &Cid,
@@ -691,6 +706,8 @@ impl StoreInner {
                 if let Some(limit) = self.config.max_storage_bytes {
                     let current = Self::total_stored_bytes(&conn)?;
                     if current.saturating_add(data.len() as u64) > limit {
+                        drop(conn);
+                        self.signal_pressure(current, limit);
                         return Err(StoreError::storage_full("storage byte quota exceeded"));
                     }
                 }
@@ -725,12 +742,20 @@ impl StoreInner {
         let gen = self.gc_generation.load(Ordering::SeqCst);
         let tx = conn.transaction().map_err(map_sqlite_err)?;
 
-        if let Some(limit) = self.config.max_storage_bytes {
-            if Self::total_stored_bytes(&tx)?.saturating_add(data.len() as u64) > limit {
+        let usage = if let Some(limit) = self.config.max_storage_bytes {
+            let current = Self::total_stored_bytes(&tx)?;
+            let after = current.saturating_add(data.len() as u64);
+            if after > limit {
+                drop(tx);
+                drop(conn);
                 let _ = fs::remove_file(block_file_path(&self.blocks_dir, cid, storage_version));
+                self.signal_pressure(current, limit);
                 return Err(StoreError::storage_full("storage byte quota exceeded"));
             }
-        }
+            Some((after, limit))
+        } else {
+            None
+        };
         register(&tx)?;
         tx.execute(
             "INSERT INTO blocks (cid, codec, size, storage_version, generation) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -760,6 +785,10 @@ impl StoreInner {
                     .requests
                     .push(Protection::new(cid.clone(), ProtectionKind::Pending));
             }
+        }
+        drop(conn);
+        if let Some((after, limit)) = usage {
+            self.signal_pressure(after, limit);
         }
         Ok(())
     }
@@ -2260,7 +2289,39 @@ impl ContentStore {
 
     /// Run a generational write-barrier GC cycle with deterministic test hooks (§4.5).
     pub fn run_gc_with_hooks(&self, hooks: &dyn GcHooks) -> Result<GcReport, StoreError> {
-        self.inner.collect(hooks)
+        let (report, completion) = self.inner.collect(hooks, None);
+        completion.map(|_| report)
+    }
+
+    /// Run GC with cooperative stop checks and an explicit completion status.
+    /// The report includes confirmed physical progress even if the cycle fails.
+    pub fn run_gc_controlled(
+        &self,
+        stop: Option<&AtomicBool>,
+    ) -> (GcReport, Result<gc::GcCompletion, StoreError>) {
+        self.inner.collect(&NoopGcHooks, stop)
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn run_gc_controlled_with_hooks(
+        &self,
+        stop: Option<&AtomicBool>,
+        hooks: &dyn GcHooks,
+    ) -> (GcReport, Result<gc::GcCompletion, StoreError>) {
+        self.inner.collect(hooks, stop)
+    }
+
+    /// Snapshot pressure using the same byte accounting as quota enforcement.
+    pub fn storage_pressure(&self) -> Result<bool, StoreError> {
+        let Some(limit) = self.inner.config.max_storage_bytes else {
+            return Ok(false);
+        };
+        let conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(StoreInner::under_storage_pressure(
+            StoreInner::total_stored_bytes(&conn)?,
+            limit,
+        ))
     }
 
     /// Return whether a verified block with `cid` currently exists in the store.
