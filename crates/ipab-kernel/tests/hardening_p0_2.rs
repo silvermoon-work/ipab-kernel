@@ -279,13 +279,33 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
     let victim3 = upload_file_http(&old_endpoint, b"gc-victim-block-3")
         .await
         .cid;
+    let victim_paths = [&victim1, &victim2, &victim3].map(|cid| {
+        let text = cid.as_str();
+        let shard = state_dir
+            .join("content/blocks")
+            .join(&text[text.len() - 2..]);
+        let mut files = std::fs::read_dir(shard)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .split_once('_')
+                    .is_some_and(|(prefix, _)| prefix == text)
+            });
+        let path = files.next().expect("victim version file exists before GC");
+        assert!(path.is_file() && files.next().is_none());
+        path
+    });
     let keep_bytes = pattern_bytes(29, 2 * CHUNK_SIZE + 73);
     let keep_cid = upload_file_http(&old_endpoint, &keep_bytes).await.cid;
 
-    // Advance child ManualClock past staging_ttl (60s) + old_head_grace (30s) with ZERO sleeps.
-    child.send_cmd("ADVANCE 120");
+    // The short configured TTL cannot override the one-hour upload minimum.
+    child.send_cmd("ADVANCE 3600");
     let (stdout, advanced) = read_child_marker(stdout, "P0_2_ADVANCED ").await;
-    assert_eq!(advanced, "120");
+    assert_eq!(advanced, "3600");
 
     // 3. Start a real concurrent GC sweep cycle. It completes the initial mark phase against
     //    earlier HEAD `head1` and pauses deterministically at `on_before_sweep_batch` (batch 0,
@@ -351,8 +371,8 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
     let head2 = c2.head_cid;
     assert_ne!(head2, head1);
 
-    // 5. Resume GC past mark so it drains the write-barrier queue and executes a real sweep
-    //    batch (logically deleting unreachable victim blocks), pausing right at
+    // 5. Resume GC so it drains the write barrier and commits the complete sweep plan
+    //    (logically deleting all unreachable victims), pausing right at
     //    `on_after_logical_delete`.
     child.send_cmd("RESUME_GC_TO_LOGICAL_DELETE");
     let (stdout, drain) = read_child_marker(stdout, "P0_2_BARRIER_DRAINED ").await;
@@ -376,9 +396,10 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
         Some(libc::SIGKILL),
         "child daemon must terminate via SIGKILL"
     );
+    assert!(victim_paths.iter().all(|path| path.is_file()));
 
     // 7. Reopen the identical `--state-dir` with a fresh daemon instance.
-    let restart_clock = Arc::new(ManualClock::new(BASE_UTC_MILLIS + 120_000));
+    let restart_clock = Arc::new(ManualClock::new(BASE_UTC_MILLIS + 3_600_000));
     let mut restart_cfg = KernelConfig::new(&state_dir);
     restart_cfg.store_clock = Some(StoreClockHook(Arc::clone(&restart_clock) as Arc<dyn Clock>));
     restart_cfg.store_staging_ttl = Some(Duration::from_secs(60));
@@ -435,35 +456,20 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
     )
     .await;
 
-    // 11. Complete GC after restart to confirm unreachable victims are reclaimed while
-    //     all HEAD-reachable blocks remain 100% intact.
-    let before_gc: Availability = common::post_control(
-        restarted.endpoint(),
-        "/v2/content/probe",
-        &ContentProbeRequest {
-            cids: vec![victim1.clone(), victim2.clone(), victim3.clone()],
-        },
-    )
-    .await;
-    assert_eq!(before_gc.states.len(), 3);
-    assert_eq!(
-        before_gc
-            .states
-            .iter()
-            .filter(|s| **s == Presence::Missing)
-            .count(),
-        1,
-        "exactly one victim must already be deleted by the interrupted sweep"
-    );
+    // 11. Startup must physically replay the entire committed plan, not just
+    // one former sweep batch. A subsequent GC must not count these files again.
+    for path in victim_paths {
+        assert_eq!(
+            path.metadata().unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
     restart_clock.advance(Duration::from_secs(120));
     let post_gc = restarted
         .content_store()
         .run_gc()
         .expect("post-restart GC succeeds");
-    assert!(
-        post_gc.swept_blocks > 0,
-        "remaining expired victims must be reclaimed after restart"
-    );
+    assert_eq!((post_gc.swept_blocks, post_gc.reclaimed_bytes), (0, 0));
     let probe: Availability = common::post_control(
         restarted.endpoint(),
         "/v2/content/probe",
@@ -579,7 +585,7 @@ async fn p0_2_scenario_2_receipt_cid_text_is_not_a_dag_retention_link() {
     assert_ne!(head_cid, commit.previous_head);
 
     // 3. Expire staged protection + old-HEAD grace using ManualClock (zero sleeps) and run GC.
-    clock.advance(Duration::from_secs(120));
+    clock.advance(Duration::from_secs(3600));
     assert!(running.content_store().has_block(&x_cid).unwrap());
     let report = running
         .content_store()
@@ -951,13 +957,11 @@ impl GcHooks for ChildGcHook {
     }
 
     fn on_after_logical_delete(&self, generation: u64) {
-        // The expired empty HEAD may be swept before any named victim.
-        if self
-            .victims
-            .iter()
-            .all(|cid| self.store.has_block(cid).unwrap())
-        {
-            return;
+        for cid in &self.victims {
+            assert!(
+                !self.store.has_block(cid).unwrap(),
+                "victim not logically deleted: {cid}"
+            );
         }
         if !self.fired_after_delete.swap(true, Ordering::SeqCst) {
             {
