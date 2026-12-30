@@ -13,6 +13,7 @@ pub mod range;
 pub mod routes;
 pub mod session;
 pub mod trust;
+pub mod v2;
 
 pub use content::*;
 pub use cursor::*;
