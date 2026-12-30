@@ -66,7 +66,7 @@ async function waitForDaemonReady(client, child, stderrRef, timeoutMs = 15_000) 
       );
     }
     try {
-      await client.kernel.ping();
+      await client.kernel.ping({ signal: AbortSignal.timeout(1000) });
       return;
     } catch (err) {
       lastError = err;
@@ -118,16 +118,12 @@ describe("@ipab/kernel-client real-binary E2E", () => {
   let bootId = "";
   let appBundleCid = "";
 
-  before(async () => {
-    assert.ok(
-      fs.existsSync(KERNEL_BIN),
-      `Compiled kernel binary not found at ${KERNEL_BIN}. Run: cargo build -p ipab-kernel`
-    );
-    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  function prepareState(dir) {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     if (process.platform === "win32") {
       // Elevated runners may default to the Administrators group as owner.
       // Provision only the private fixture directories checked by the daemon.
-      const runtime = path.join(stateDir, "runtime");
+      const runtime = path.join(dir, "runtime");
       fs.mkdirSync(runtime);
       const [sid, ...owners] = execFileSync("powershell.exe", [
         "-NoProfile", "-NonInteractive", "-Command",
@@ -137,14 +133,22 @@ describe("@ipab/kernel-client real-binary E2E", () => {
           "([System.IO.DirectoryInfo]::new($dir)).GetAccessControl().GetOwner([System.Security.Principal.SecurityIdentifier]).Value }",
       ], {
         encoding: "utf8",
-        env: { ...process.env, IPAB_TEST_STATE_DIR: stateDir },
+        env: { ...process.env, IPAB_TEST_STATE_DIR: dir },
       }).trim().split(/\r?\n/);
-      for (const [index, dir] of [stateDir, runtime].entries()) {
+      for (const [index, privateDir] of [dir, runtime].entries()) {
         if (owners[index] !== sid) {
-          execFileSync("icacls.exe", [dir, "/setowner", `*${sid}`]);
+          execFileSync("icacls.exe", [privateDir, "/setowner", `*${sid}`]);
         }
       }
     }
+  }
+
+  before(async () => {
+    assert.ok(
+      fs.existsSync(KERNEL_BIN),
+      `Compiled kernel binary not found at ${KERNEL_BIN}. Run: cargo build -p ipab-kernel`
+    );
+    prepareState(stateDir);
     fs.writeFileSync(trustRootPath, JSON.stringify(ownerRoot.publicJwk), "utf8");
     // Windows trust provisioning also requires the read-only attribute.
     fs.chmodSync(trustRootPath, 0o400);
@@ -194,13 +198,92 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     assert.deepEqual(pong, {});
 
     const info = await client.kernel.inspect();
-    assert.equal(info.abiVersion, "1.0.0");
+    assert.equal(info.abiVersion, "2.0.0");
     assert.equal(info.implementation.name, "ipab-kernel");
-    assert.equal(info.implementation.version, "0.3.1-rc.1");
-    assert.ok(info.headCid.startsWith("b"));
+    assert.equal(info.implementation.version, "0.4.0-rc.1");
+    assert.equal(Object.hasOwn(info, "headCid"), false);
     assert.ok(info.cursor.includes(":"));
     deviceId = info.deviceId;
     bootId = info.cursor.split(":")[0];
+  });
+
+  it("isolates roots, fixes pagination to a CID, and enforces lease and commit semantics", async () => {
+    const main = await client.root.inspect({ rootId: "main" });
+    const a = await client.root.create({ initialCid: null, ttlMs: null });
+    const b = await client.root.create({ initialCid: null, ttlMs: 30_000 });
+    const renewed = await client.root.renew({ rootId: b.rootId, ttlMs: 1000 });
+    assert.ok(renewed.expiresAt >= b.expiresAt);
+    const listed = await client.root.list();
+    assert.deepEqual(listed.roots.map(({ rootId }) => rootId), ["main", a.rootId, b.rootId].sort());
+    const error = (code) => (err) => err instanceof KernelApiError && err.code === code;
+    await assert.rejects(client.root.delete({ rootId: "main" }), error("root.immutable"));
+    await assert.rejects(client.root.renew({ rootId: a.rootId, ttlMs: 1000 }), error("root.immutable"));
+    const { cid } = await client.uploadFile(Buffer.from("multi-root"));
+    const bind = (path, expect = { kind: "absent" }) => ({ kind: "bind", path, cid, expect });
+    const committed = await client.content.commit({
+      rootId: a.rootId, expectedHead: a.headCid, changes: [bind("/a"), bind("/z")],
+    });
+    const seeded = await client.root.create({ initialCid: committed.headCid, ttlMs: null });
+    assert.equal(seeded.headCid, committed.headCid);
+    const inherited = await client.downloadFile({ target: { rootId: seeded.rootId, path: "/a" } });
+    assert.equal((await readStreamToBuffer(inherited.stream)).toString(), "multi-root");
+    const target = { rootId: a.rootId, path: "/" };
+    const first = await client.content.list({ target, after: null, limit: 1 });
+    assert.deepEqual(first.entries.map(({ name }) => name), ["a"]);
+    assert.equal(first.next, "a");
+    const moved = await client.content.commit({
+      rootId: a.rootId, expectedHead: committed.headCid, changes: [bind("/b")],
+    });
+    assert.equal((await client.root.inspect({ rootId: seeded.rootId })).headCid, committed.headCid);
+    await assert.rejects(client.content.inspect({ target: { rootId: seeded.rootId, path: "/b" } }), error("content.notFound"));
+    await client.root.delete({ rootId: seeded.rootId });
+    const next = await client.content.list({ target: { cid: first.cid, path: "/" }, after: first.next, limit: 1 });
+    assert.deepEqual(next.entries.map(({ name }) => name), ["z"]);
+    await assert.rejects(client.content.commit({
+      rootId: a.rootId, expectedHead: a.headCid, changes: [bind("/new")],
+    }), { code: "content.headConflict", detail: { kind: "head", actual: moved.headCid } });
+    await assert.rejects(client.content.commit({
+      rootId: a.rootId, expectedHead: null, changes: [bind("/new"), bind("/a")],
+    }), { code: "content.pathConflict", detail: { kind: "path", index: 1, actual: cid } });
+    const noOp = await client.content.commit({
+      rootId: a.rootId, expectedHead: null, changes: [bind("/a", { kind: "equal", cid })],
+    });
+    assert.equal(noOp.headCid, moved.headCid);
+    assert.equal(noOp.cursor, moved.cursor);
+    assert.equal((await client.root.inspect({ rootId: "main" })).headCid, main.headCid);
+    assert.equal((await client.root.inspect({ rootId: b.rootId })).headCid, b.headCid);
+    assert.deepEqual(await client.root.delete({ rootId: a.rootId }), {});
+    await assert.rejects(client.root.inspect({ rootId: a.rootId }), error("root.notFound"));
+    await client.root.delete({ rootId: b.rootId });
+    await assert.rejects(client.gc.run(), { code: "gc.disabled", httpStatus: 403, detail: null });
+  });
+
+  it("accepts manual GC with the explicit daemon flag", { timeout: 25_000 }, async () => {
+    const dir = path.join(runDir, "gc-enabled");
+    prepareState(dir);
+    const stderr = { text: "" };
+    const child = spawn(KERNEL_BIN, ["--state-dir", dir, "--trust-root", trustRootPath,
+      "--init-trust", "--allow-manual-gc"], { stdio: ["ignore", "ignore", "pipe"] });
+    child.stderr.on("data", (chunk) => { stderr.text += chunk.toString("utf8"); });
+    try {
+      const enabled = new KernelClient({ stateDir: dir });
+      await waitForDaemonReady(enabled, child, stderr);
+      const deadline = AbortSignal.timeout(8000);
+      // The daemon may already be listening while its startup GC is still running.
+      while (true) {
+        try {
+          const report = await enabled.gc.run({}, { signal: deadline });
+          assert.ok(BigInt(report.generation) > 0n);
+          break;
+        } catch (error) {
+          deadline.throwIfAborted();
+          if (!(error instanceof KernelApiError) || error.code !== "gc.busy") throw error;
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+      }
+    } finally {
+      await stopDaemon(child);
+    }
   });
 
   it("2. content data plane (uploadFile, downloadFile 200/206/416/400, commit, inspect, list, probe, CAR)", async () => {
@@ -214,8 +297,9 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     assert.deepEqual(avail.states, ["complete"]);
 
     // Commit to /docs/a+b.txt (also tests '+' encoding in GET query!)
-    const initial = await client.kernel.inspect();
+    const initial = await client.root.inspect({ rootId: "main" });
     const committed = await client.content.commit({
+      rootId: "main",
       expectedHead: initial.headCid,
       changes: [
         {
@@ -231,7 +315,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
 
     // Inspect file node
     const insp = await client.content.inspect({
-      target: { root: null, path: "/docs/a+b.txt" },
+      target: { rootId: "main", path: "/docs/a+b.txt" },
     });
     assert.equal(insp.cid, receipt.cid);
     assert.equal(insp.node.kind, "file");
@@ -239,7 +323,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
 
     // List directory
     const page = await client.content.list({
-      target: { root: committed.headCid, path: "/docs" },
+      target: { cid: committed.headCid, path: "/docs" },
       after: null,
       limit: 16,
     });
@@ -250,7 +334,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
 
     // Full download (200)
     const full = await client.downloadFile({
-      target: { root: null, path: "/docs/a+b.txt" },
+      target: { rootId: "main", path: "/docs/a+b.txt" },
     });
     assert.equal(full.status, 200);
     assert.equal(full.nodeCid, receipt.cid);
@@ -260,7 +344,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
 
     // Partial download (206 closed range)
     const partial = await client.downloadFile({
-      target: { root: null, path: "/docs/a+b.txt" },
+      target: { rootId: "main", path: "/docs/a+b.txt" },
       range: { start: 10, end: 15 },
     });
     assert.equal(partial.status, 206);
@@ -270,7 +354,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
 
     for (const range of [{ suffix: 10n ** 30n }, { start: 0, end: 10n ** 30n }, { start: 0 }]) {
       const clipped = await client.downloadFile({
-        target: { root: receipt.cid, path: "/" }, range,
+        target: { cid: receipt.cid, path: "/" }, range,
       });
       assert.equal(clipped.status, 206);
       assert.deepEqual(await readStreamToBuffer(clipped.stream), payload);
@@ -280,7 +364,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     await assert.rejects(
       () =>
         client.downloadFile({
-          target: { root: null, path: "/docs/a+b.txt" },
+          target: { rootId: "main", path: "/docs/a+b.txt" },
           range: { start: 9999 },
         }),
       (err) => {
@@ -296,7 +380,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     await assert.rejects(
       () =>
         client.downloadFile({
-          target: { root: null, path: "/docs/a+b.txt" },
+          target: { rootId: "main", path: "/docs/a+b.txt" },
           range: "bytes=10-5",
         }),
       (err) => {
@@ -309,12 +393,41 @@ describe("@ipab/kernel-client real-binary E2E", () => {
 
     // CAR export + re-import round-trip
     const carDownload = await client.downloadCar({
-      target: { root: committed.headCid, path: "/docs" },
+      target: { cid: committed.headCid, path: "/docs" },
     });
     const carBytes = await readStreamToBuffer(carDownload.stream);
     assert.ok(carBytes.length > 0);
     const carReceipt = await client.uploadCar(Readable.from([carBytes]));
     assert.equal(carReceipt.cid, carDownload.nodeCid);
+    // The exported header is itself a valid incremental CAR when the complete closure already exists.
+    let headerLength = 0;
+    let prefix = 0;
+    for (let shift = 0; ; shift += 7) {
+      const byte = carBytes[prefix++];
+      headerLength += (byte & 127) * 2 ** shift;
+      if (byte < 128) break;
+    }
+    assert.ok(headerLength + prefix < carBytes.length);
+    assert.equal((await client.uploadCar(carBytes.subarray(0, prefix + headerLength))).cid, carReceipt.cid);
+
+    const dir = path.join(runDir, "car-import");
+    prepareState(dir);
+    const stderr = { text: "" };
+    const child = spawn(KERNEL_BIN, ["--state-dir", dir, "--trust-root", trustRootPath, "--init-trust"],
+      { stdio: ["ignore", "ignore", "pipe"] });
+    child.stderr.on("data", (chunk) => { stderr.text += chunk.toString("utf8"); });
+    try {
+      const empty = new KernelClient({ stateDir: dir });
+      await waitForDaemonReady(empty, child, stderr);
+      assert.deepEqual((await empty.content.probe({ cids: [carReceipt.cid] })).states, ["missing"]);
+      await assert.rejects(empty.uploadCar(carBytes.subarray(0, prefix + headerLength)), { code: "content.incomplete" });
+      const exported = await client.downloadCar({ target: { cid: carReceipt.cid, path: "/" } });
+      assert.equal((await empty.uploadCar(exported.stream)).cid, carReceipt.cid);
+      const restored = await empty.downloadFile({ target: { cid: carReceipt.cid, path: "/a+b.txt" } });
+      assert.deepEqual(await readStreamToBuffer(restored.stream), payload);
+    } finally {
+      await stopDaemon(child);
+    }
   });
 
   it("preserves literal hash and percent through JSON, HTTP file and CAR round trips", async () => {
@@ -335,12 +448,13 @@ describe("@ipab/kernel-client real-binary E2E", () => {
         return { name, bytes, cid };
       }));
       await client.content.commit({
+        rootId: "main",
         expectedHead: null,
         changes: incoming.map(({ name, cid }) => ({
           kind: "bind", path: `${mount}/${name}`, cid, expect: { kind: "absent" },
         })),
       });
-      const target = { root: null, path: mount };
+      const target = { rootId: "main", path: mount };
       const original = await client.content.inspect({ target });
       assert.equal(original.node.kind, kind);
       if (kind === "bundle") {
@@ -350,7 +464,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
         ]);
         if (built) {
           assert.equal(built.cid, original.cid);
-          const builtBundle = await client.content.inspect({ target: { root: built.cid, path: "/" } });
+          const builtBundle = await client.content.inspect({ target: { cid: built.cid, path: "/" } });
           assert.deepEqual(builtBundle.node, original.node);
         }
       }
@@ -361,10 +475,11 @@ describe("@ipab/kernel-client real-binary E2E", () => {
       assert.equal(imported.cid, original.cid);
       const rebound = `${mount}-rebound`;
       await client.content.commit({
+        rootId: "main",
         expectedHead: null,
         changes: [{ kind: "bind", path: rebound, cid: imported.cid, expect: { kind: "absent" } }],
       });
-      const reboundTarget = { root: null, path: rebound };
+      const reboundTarget = { rootId: "main", path: rebound };
       assert.equal((await client.content.inspect({ target: reboundTarget })).cid, original.cid);
 
       const dirNames = new Map();
@@ -375,18 +490,18 @@ describe("@ipab/kernel-client real-binary E2E", () => {
           if (!dirNames.has(dir)) dirNames.set(dir, new Set());
           dirNames.get(dir).add(parts[i]);
         }
-        const file = { root: null, path: `${rebound}/${name}` };
+        const file = { rootId: "main", path: `${rebound}/${name}` };
         assert.equal((await client.content.inspect({ target: file })).cid, cid);
         const downloaded = await client.downloadFile({ target: file });
         assert.equal(downloaded.nodeCid, cid);
         assert.deepEqual(await readStreamToBuffer(downloaded.stream), bytes);
-        const fileCar = await client.downloadCar({ target: { root: imported.cid, path: `/${name}` } });
+        const fileCar = await client.downloadCar({ target: { cid: imported.cid, path: `/${name}` } });
         assert.equal(fileCar.nodeCid, cid);
         assert.equal((await client.uploadCar(fileCar.stream)).cid, cid);
       }
       for (const [dir, names] of dirNames) {
         const listing = await client.content.list({
-          target: { root: imported.cid, path: dir ? `/${dir}` : "/" },
+          target: { cid: imported.cid, path: dir ? `/${dir}` : "/" },
           after: null,
           limit: 32,
         });
@@ -399,17 +514,18 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     const socketPath = deriveEndpoint(stateDir);
     for (const endpoint of ["file", "car"]) {
       for (const query of [
-        "root=head&path=%2F%GG",
-        "root=head&path=%2F%FF",
-        "root=head&path=%2F%00",
-        "root=head&path=%2F%2E%2E%2Fa",
-        "root=head&path=%2Fliteral-tree%2Fissue%20%2337.md#fragment",
-        "root=head&path=%2F&path=%2F",
-        "root=head&root=head&path=%2F",
+        "rootId=main&path=%2F%GG",
+        "rootId=main&path=%2F%FF",
+        "rootId=main&path=%2F%00",
+        "rootId=main&path=%2F%2E%2E%2Fa",
+        "rootId=main&path=%2Fliteral-tree%2Fissue%20%2337.md#fragment",
+        "rootId=main&path=%2F&path=%2F",
+        "rootId=main&rootId=main&path=%2F",
+        "root=head&path=%2F",
         "path=%2F",
       ]) {
         const response = await new Promise((resolve, reject) => {
-          http.get({ socketPath, path: `/v1/content/${endpoint}?${query}` }, resolve)
+          http.get({ socketPath, path: `/v2/content/${endpoint}?${query}` }, resolve)
             .on("error", reject);
         });
         const body = await readStreamToBuffer(response);
@@ -423,7 +539,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     const receipt = await client.uploadFile(Buffer.alloc(512 * 1024));
     const controller = new AbortController();
     const { stream } = await client.downloadFile({
-      target: { root: receipt.cid, path: "/" }, signal: controller.signal,
+      target: { cid: receipt.cid, path: "/" }, signal: controller.signal,
     });
     const closed = new Promise((resolve) => stream.once("close", resolve));
     controller.abort();
@@ -479,8 +595,9 @@ describe("@ipab/kernel-client real-binary E2E", () => {
       client.uploadFile(Readable.from([appMjs])),
     ]);
 
-    const headBefore = await client.kernel.inspect();
+    const headBefore = await client.root.inspect({ rootId: "main" });
     await client.content.commit({
+      rootId: "main",
       expectedHead: headBefore.headCid,
       changes: [
         { kind: "bind", path: "/apps/echo/.bundle.yaml", cid: yamlRec.cid, expect: { kind: "absent" } },
@@ -490,7 +607,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     });
 
     const bundleInsp = await client.content.inspect({
-      target: { root: null, path: "/apps/echo" },
+      target: { rootId: "main", path: "/apps/echo" },
     });
     assert.equal(bundleInsp.node.kind, "bundle");
     assert.equal(
@@ -631,13 +748,14 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     assert.equal(finalState, "exited");
   });
 
-  it("4. SSE subscribeEvents live delivery, Last-Event-ID replay, 409 invalidCursor, and AbortController teardown", async () => {
+  it("4. SSE subscribeEvents live delivery, Last-Event-ID replay, 409 invalidCursor, and AbortController teardown", { timeout: 25_000 }, async () => {
     // Pre-open 409 events.invalidCursor on ahead cursor
     await assert.rejects(
       async () => {
         for await (const _ev of client.subscribeEvents({
           topics: ["*"],
           sessions: ["*"],
+          roots: ["*"],
           lastEventId: `${bootId}:999999999`,
         })) {
           // should never open
@@ -655,18 +773,21 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     // Live subscription + checkpoint watermark + content.headChanged + session.stateChanged
     const abort = new AbortController();
     const received = [];
-    let firstCheckpointId = "";
+
+    const live = client.subscribeEvents({
+      topics: ["content.headChanged", "session.stateChanged"],
+      sessions: ["*"],
+      roots: ["*"],
+      signal: AbortSignal.any([abort.signal, AbortSignal.timeout(10_000)]),
+    })[Symbol.asyncIterator]();
+    const first = (await live.next()).value;
+    assert.equal(first.event, "events.checkpoint");
+    const firstCheckpointId = first.id;
+    received.push(first);
 
     const streamDone = (async () => {
-      for await (const ev of client.subscribeEvents({
-        topics: ["content.headChanged", "session.stateChanged"],
-        sessions: ["*"],
-        signal: abort.signal,
-      })) {
+      for await (const ev of { [Symbol.asyncIterator]: () => live }) {
         received.push(ev);
-        if (ev.event === "events.checkpoint" && !firstCheckpointId) {
-          firstCheckpointId = ev.id;
-        }
         if (
           received.some((e) => e.event === "content.headChanged") &&
           received.some((e) => e.event === "session.stateChanged")
@@ -677,16 +798,13 @@ describe("@ipab/kernel-client real-binary E2E", () => {
       }
     })();
 
-    // Wait for initial checkpoint
-    for (let i = 0; i < 40 && !firstCheckpointId; i++) {
-      await new Promise((r) => setTimeout(r, 25));
-    }
     assert.ok(firstCheckpointId.startsWith(`${bootId}:`));
 
     // Trigger content.headChanged
     const fileRec = await client.uploadFile(Readable.from([Buffer.from("sse-trigger")]));
-    const headNow = await client.kernel.inspect();
+    const headNow = await client.root.inspect({ rootId: "main" });
     await client.content.commit({
+      rootId: "main",
       expectedHead: headNow.headCid,
       changes: [
         { kind: "bind", path: "/sse/trigger.txt", cid: fileRec.cid, expect: { kind: "absent" } },
@@ -703,32 +821,70 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     assert.ok(received.some((e) => e.event === "content.headChanged"));
     assert.ok(received.some((e) => e.event === "session.stateChanged"));
 
-    // Replay using Last-Event-ID from firstCheckpointId
-    const replayAbort = new AbortController();
     const replayed = [];
     for await (const ev of client.subscribeEvents({
       topics: ["content.headChanged"],
       sessions: ["*"],
+      roots: ["*"],
       lastEventId: firstCheckpointId,
-      signal: replayAbort.signal,
+      signal: AbortSignal.timeout(10_000),
     })) {
       replayed.push(ev);
-      if (ev.event === "content.headChanged") {
-        replayAbort.abort();
-        break;
-      }
+      if (ev.event === "content.headChanged") break;
     }
-    assert.ok(
-      replayed.some((e) => e.event === "content.headChanged"),
-      "Last-Event-ID replay must deliver content.headChanged strictly after checkpoint"
-    );
+    assert.ok(replayed.some((e) => e.event === "content.headChanged"));
   });
 
-  it("5. trust.changed SSE delivery on trust.install & trust.apply, no-op silence, unrelated sessions filter, and Last-Event-ID replay", async () => {
+  it("filters and resumes root events without hiding mixed-root delivery", { timeout: 15_000 }, async () => {
+      const a = await client.root.create({ initialCid: null, ttlMs: null });
+      const b = await client.root.create({ initialCid: null, ttlMs: null });
+      const { cid } = await client.uploadFile(Buffer.from("SSE roots"));
+      const filter = { topics: ["content.*"], sessions: ["*"], roots: [a.rootId] };
+      const signal = AbortSignal.timeout(10_000);
+      const live = client.subscribeEvents({ ...filter, signal })[Symbol.asyncIterator]();
+      const commit = (rootId) => client.content.commit({
+        rootId, expectedHead: null, changes: [{ kind: "bind", cid, path: "/roots", expect: { kind: "absent" } }],
+      });
+      const nextHead = async (iter) => {
+        for (;;) {
+          const { value, done } = await iter.next();
+          assert.equal(done, false);
+          if (value.event === "content.headChanged") return value;
+        }
+      };
+      let checkpoint;
+      let skipped;
+      let wanted;
+      try {
+        checkpoint = (await live.next()).value;
+        assert.equal(checkpoint.event, "events.checkpoint");
+        skipped = await commit(b.rootId);
+        wanted = await commit(a.rootId);
+        const event = await nextHead(live);
+        assert.equal(event.id, wanted.cursor);
+        assert.equal(event.data.rootId, a.rootId);
+      } finally {
+        await live.return();
+      }
+      for (const [roots, ids] of [
+        [[a.rootId], [wanted.cursor]], [[a.rootId, b.rootId], [skipped.cursor, wanted.cursor]],
+        [["*"], [skipped.cursor, wanted.cursor]],
+      ]) {
+        const replay = client.subscribeEvents({ ...filter, roots, lastEventId: checkpoint.id, signal })[Symbol.asyncIterator]();
+        try {
+          for (const id of ids) assert.equal((await nextHead(replay)).id, id);
+        } finally {
+          await replay.return();
+        }
+      }
+  });
+
+  it("5. trust.changed SSE delivery on trust.install & trust.apply, no-op silence, unrelated sessions filter, and Last-Event-ID replay", { timeout: 30_000 }, async () => {
     const unrelatedSid = "44444444-4444-4444-8444-444444444444";
     const live = client.subscribeEvents({
       topics: ["trust.*", "content.headChanged"],
       sessions: [unrelatedSid],
+      roots: ["main"],
       signal: AbortSignal.timeout(25_000),
     });
     const { value: initial } = await live.next();
@@ -775,8 +931,9 @@ describe("@ipab/kernel-client real-binary E2E", () => {
 
     // 4. Fence with content.commit so we know all prior events have been delivered
     const fenceRec = await client.uploadFile(Readable.from([Buffer.from("trust-fence")]));
-    const headNow = await client.kernel.inspect();
+    const headNow = await client.root.inspect({ rootId: "main" });
     const fence = await client.content.commit({
+      rootId: "main",
       expectedHead: headNow.headCid,
       changes: [
         { kind: "bind", path: "/sse/trust-fence.txt", cid: fenceRec.cid, expect: { kind: "absent" } },
@@ -787,7 +944,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     let checkpoint;
     for await (const ev of live) {
       if (ev.event === "trust.changed") trustEvents.push(ev);
-      if (ev.event === "events.checkpoint" && ev.id === fence.cursor) {
+      if (ev.event === "content.headChanged" && ev.id === fence.cursor) {
         checkpoint = ev.id;
         break;
       }
@@ -804,6 +961,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     for await (const ev of client.subscribeEvents({
       topics: ["trust.changed"],
       sessions: [unrelatedSid],
+      roots: ["main"],
       lastEventId: baselineCursor,
       signal: AbortSignal.timeout(5_000),
     })) {

@@ -1,18 +1,27 @@
 # IPAB Kernel (`ipab-kernel`)
 
-Local-first Rust microkernel for **IPAB 0.3.0**, implementing the frozen **Kernel ABI 1.0.0** specification.
+本地优先的 Rust 微内核，当前候选实现冻结的 **Kernel ABI 2.0.0**。只监听本机 IPC：Windows Named Pipe 与 Linux/macOS Unix Domain Socket，不提供 TCP 入口。
 
-## Authoritative Specification
+## 协议与候选版本矩阵
 
-- [IPAB 0.3.0 Microkernel Transport & ABI Spec (ABI 1.0.0)](./spec/kernel-abi-1.0.md)
+- [冻结 ABI 2.0.0 规范](./spec/kernel-abi-2.0.md)
 - [Golden Test Vectors](./spec/golden-vectors/README.md)
 - [Black-Box Conformance Suite](./conformance/README.md)
+- [TypeScript SDK 接入与迁移](./packages/kernel-client/README.md)
+
+| 组件 | K7 候选 | 配套要求 |
+|---|---|---|
+| Rust `ipab-kernel` | `0.4.0-rc.1` | 仅 ABI `2.0.0` |
+| `@ipab/kernel` 与六个可选平台包 | `0.4.0-rc.1` | 精确同版本；Node.js 22+ |
+| `@ipab/kernel-client` | `0.4.0-rc.1` | 仅 `/v2/`；Node.js 22+；无运行依赖 |
+
+`0.3.1-rc.1` 的 SDK 仍使用旧线型，不能与 v2 内核混用。K7 不发布 npm 包、不移动标签；供 Phase 2 引用的候选提交、平台二进制、npm tarball 和向量 SHA-256 见任务 52 实现证据及对应 CI `k7-candidate-*` 构件。CI 打包的是受验 debug 二进制，不是发布件。合入后按主线实际 SHA 重建并固定整组摘要。
 
 ## Architecture
 
 - **Zero TCP / Zero Network**: Local-only POSIX Unix Domain Socket + Windows Named Pipe with deterministic `--state-dir` endpoint derivation and OS peer-identity verification.
-- **Standard Local HTTP/1.1 Wire Subset**: Control methods (`POST /v1/<domain>/<action>`), raw file streaming with `Range` 206 (`GET`/`POST /v1/content/file`), CARv1 subtree streaming (`GET`/`POST /v1/content/car`), and unified SSE event stream (`GET /v1/events`).
-- **Single-Tree Content Store**: Deterministic UnixFS v1 + `@ipab/bundle` Manifest & canonical DAG-CBOR `TID`, Merkle-pruning `content.probe`, batched CAS `content.commit`, and zero-lease write-barrier generational GC.
+- **本机 HTTP/1.1**：控制面 `POST /v2/<domain>/<action>`、文件与 CAR 流、支持 `roots` 过滤的 SSE。
+- **多根内容存储**：永久 `main`、内核分配的可续租根、按根条件提交、固定 CID 读取，以及受控的分代 GC。
 - **Process Sessions & Bounded Observability**: Pure `(appCid, argv)` process-tree supervision, protocol-agnostic stdin/stdout NDJSON message envelope, bounded in-memory `stderr` ring buffer, and unified `Cursor` (`<boot>:<sequence>`) snapshot/event reconciliation.
 - **Offline Two-Tier CID Trust**: Cold `Owner Root JWK` signs `Roster` (`generation` vs `epoch` separation so adding devices never invalidates active approvals); per-device hot keys sign `Decision` JWS with 32-byte causal revocation `barrier` (RFC 8785 JCS), immune to clock skew and out-of-order replay.
 
@@ -21,7 +30,7 @@ Local-first Rust microkernel for **IPAB 0.3.0**, implementing the frozen **Kerne
 ```text
 ipab-kernel/
 ├── spec/
-│   ├── kernel-abi-1.0.md      # Frozen 0.3.0 kernel ABI 1.0.0 specification (single source of truth)
+│   ├── kernel-abi-2.0.md      # 当前冻结规范
 │   └── golden-vectors/        # Cross-language deterministic CID/TID/JWS vectors
 ├── crates/
 │   ├── ipab-protocol/         # Wire types, Cursor, Error/Detail, validation rules
@@ -36,11 +45,16 @@ ipab-kernel/
 
 Prebuilt single binaries are designed to be distributed via platform-scoped npm `optionalDependencies` packages (no `postinstall` downloads) alongside GitHub Releases, and spawned on demand by TypeScript access layers (`@ipab/cli`, MCP Server, HTTP/Web Gateway).
 
-## Development
+## 开发与原生 IPC 验证
 
 ```bash
-cargo test --workspace
-cargo clippy --workspace --all-targets
+npm ci --omit=optional
+npm run build
+cargo build -p ipab-kernel
+cargo test -p ipab-protocol --test abi_v2 -- --nocapture
+cargo test -p ipab-kernel --test v2_wire sdk_gc_busy_and_physical_reclaim_over_native_ipc
+npm run typecheck
+npm test
 ```
 
 ## TypeScript Packages Workspace (`packages/`)

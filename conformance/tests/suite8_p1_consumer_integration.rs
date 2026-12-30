@@ -1381,8 +1381,7 @@ async fn p1_xr_01_endpoint_isolation_and_unique_env_injection() {
     let sock_b = daemon_b.socket_path();
     assert_ne!(sock_a, sock_b);
 
-    // The v2 callback uses only the injected endpoint. The old SDK is exercised separately
-    // against this same live endpoint to demonstrate the intentional wire break.
+    // The managed callback exercises the built public SDK using only the injected endpoint.
     let client_dist = workspace_root()
         .join("packages")
         .join("kernel-client")
@@ -1399,43 +1398,15 @@ async fn p1_xr_01_endpoint_isolation_and_unique_env_injection() {
     let shared_consumer_fn = format!(
         r#"
 import {{ pathToFileURL }} from "node:url";
-import http from "node:http";
+const {{ KernelClient }} = await import(pathToFileURL({client_dist_json}).href);
 
-function post(endpoint, path, input, media = "application/json") {{
-  const body = Buffer.isBuffer(input) ? input : Buffer.from(JSON.stringify(input));
-  return new Promise((resolve, reject) => {{
-    const req = http.request({{
-      socketPath: endpoint, path, method: "POST",
-      headers: {{ "Content-Type": media, "Content-Length": body.length }},
-    }}, async (res) => {{
-      try {{
-        const chunks = [];
-        for await (const chunk of res) chunks.push(chunk);
-        const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        if (res.statusCode !== 200) throw new Error(value.error.code);
-        resolve(value);
-      }} catch (err) {{ reject(err); }}
-    }});
-    req.on("error", reject);
-    req.end(body);
-  }});
-}}
-
-async function runV2Consumer(markerPath, verifyLegacy = false) {{
+async function runV2Consumer(markerPath) {{
   const endpoint = process.env.IPAB_KERNEL_ENDPOINT ?? "";
   const ipabKeys = Object.keys(process.env).filter((k) => k.startsWith("IPAB_")).sort();
-  let legacyCode;
-  if (verifyLegacy) {{
-    const {{ KernelClient }} = await import(pathToFileURL({client_dist_json}).href);
-    try {{
-      await new KernelClient({{ endpoint }}).kernel.inspect();
-    }} catch (err) {{
-      legacyCode = err.code;
-    }}
-  }}
-  const inspected = await post(endpoint, "/v2/kernel/inspect", {{}});
-  const receipt = await post(endpoint, "/v2/content/file", Buffer.from("callback-marker-a"), "application/octet-stream");
-  const committed = await post(endpoint, "/v2/content/commit", {{
+  const client = new KernelClient({{ endpoint }});
+  const inspected = await client.kernel.inspect();
+  const receipt = await client.uploadFile(Buffer.from("callback-marker-a"));
+  const committed = await client.content.commit({{
     rootId: "main", expectedHead: null,
     changes: [{{ kind: "bind", path: markerPath, cid: receipt.cid, expect: {{ kind: "any" }} }}],
   }});
@@ -1444,7 +1415,6 @@ async function runV2Consumer(markerPath, verifyLegacy = false) {{
     ipabKeys,
     callbackDeviceId: inspected.deviceId,
     callbackHeadCid: committed.headCid,
-    legacyCode,
   }};
 }}
 "#
@@ -1459,7 +1429,7 @@ rl.on("line", async (line) => {{
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.kind === "request") {{
-    const result = await runV2Consumer("/child-callback-marker.txt", true);
+    const result = await runV2Consumer("/child-callback-marker.txt");
     const reply = Buffer.from(JSON.stringify(result)).toString("base64url");
     process.stdout.write(JSON.stringify({{ kind: "response", id: msg.id, payload: {{ data: reply }} }}) + "\n");
   }} else if (msg.kind === "stop") {{
@@ -1529,7 +1499,6 @@ rl.on("line", async (line) => {{
         parsed["callbackHeadCid"].as_str().is_some(),
         "v2 commit over IPAB_KERNEL_ENDPOINT must succeed on workbench A"
     );
-    assert_eq!(parsed["legacyCode"], "protocol.unknownRoute");
 
     // Verify marker committed by child is visible on workbench A and absent (404) on workbench B.
     let marker_a: Inspection = post_control(
