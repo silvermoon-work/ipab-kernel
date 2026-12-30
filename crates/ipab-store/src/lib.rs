@@ -59,6 +59,18 @@ use crate::unixfs::{CHUNK_SIZE, MAX_CHILDREN_PER_NODE};
 #[cfg(feature = "fault-injection")]
 type CommitHook = dyn Fn(&str, CommitCheckpoint) + Send + Sync;
 
+#[cfg(feature = "fault-injection")]
+type StoreIoHook = dyn Fn(StoreIoCheckpoint<'_>) + Send + Sync;
+
+/// Store I/O boundaries for deterministic race tests.
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub enum StoreIoCheckpoint<'a> {
+    BlockDurable { cid: &'a Cid, version: u64 },
+    CarImport,
+    CarExport,
+}
+
 use ipab_protocol::v2::Target as RootTarget;
 pub use roots::RootOpError;
 
@@ -78,14 +90,42 @@ pub struct RootCommitOutcome {
 }
 
 /// A resolved immutable view; dropping it releases protection of the starting closure.
+///
+/// The protected origin and resolved node cannot be reassigned independently of the pin.
+///
+/// ```compile_fail,E0616
+/// # use ipab_protocol::Cid;
+/// # use ipab_store::Captured;
+/// fn replace_origin(mut view: Captured, other: Cid) {
+///     view.root_cid = other;
+/// }
+/// ```
+///
+/// ```compile_fail,E0616
+/// # use ipab_protocol::Cid;
+/// # use ipab_store::Captured;
+/// fn replace_node(mut view: Captured, other: Cid) {
+///     view.cid = other;
+/// }
+/// ```
 pub struct Captured {
-    pub root_cid: Cid,
-    pub cid: Cid,
+    root_cid: Cid,
+    cid: Cid,
     _pin: ProtectionHandle,
     store: ContentStore,
 }
 
 impl Captured {
+    /// Starting CID whose closure is pinned for the lifetime of the view.
+    pub fn root_cid(&self) -> &Cid {
+        &self.root_cid
+    }
+
+    /// Node CID resolved from the protected starting CID.
+    pub fn cid(&self) -> &Cid {
+        &self.cid
+    }
+
     /// Stream this captured node without resolving the root a second time.
     pub fn download_to_writer<W: Write>(
         self,
@@ -323,6 +363,8 @@ struct StoreInner {
     before_commit_lock: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     #[cfg(feature = "fault-injection")]
     commit_hook: std::sync::OnceLock<Box<CommitHook>>,
+    #[cfg(feature = "fault-injection")]
+    io_hook: std::sync::OnceLock<Box<StoreIoHook>>,
     gc_lock: Mutex<()>,
     gc_generation: AtomicU64,
     next_storage_version: AtomicU64,
@@ -483,6 +525,13 @@ enum StageSource {
 }
 
 impl StoreInner {
+    #[cfg(feature = "fault-injection")]
+    fn io_checkpoint(&self, phase: StoreIoCheckpoint<'_>) {
+        if let Some(hook) = self.io_hook.get() {
+            hook(phase);
+        }
+    }
+
     fn fault(&self) -> FaultPoint {
         *self.fault_point.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -636,6 +685,11 @@ impl StoreInner {
 
         // Write external CAS file durably BEFORE committing metadata to SQLite.
         self.write_block_file_durable(cid, storage_version, data)?;
+        #[cfg(feature = "fault-injection")]
+        self.io_checkpoint(StoreIoCheckpoint::BlockDurable {
+            cid,
+            version: storage_version,
+        });
 
         if self.fault() == FaultPoint::DiskFullOnMetadataWrite {
             let _ = fs::remove_file(block_file_path(&self.blocks_dir, cid, storage_version));
@@ -1465,6 +1519,8 @@ impl ContentStore {
             before_commit_lock: std::sync::OnceLock::new(),
             #[cfg(feature = "fault-injection")]
             commit_hook: std::sync::OnceLock::new(),
+            #[cfg(feature = "fault-injection")]
+            io_hook: std::sync::OnceLock::new(),
             gc_lock: Mutex::new(()),
             gc_generation: AtomicU64::new(opened.generation),
             next_storage_version: AtomicU64::new(opened.version),
@@ -2083,6 +2139,8 @@ impl ContentStore {
 
     /// `POST /v1/content/car` streaming CARv1 union-closure upload (§4.3).
     pub fn upload_car<R: Read>(&self, mut reader: R) -> Result<Receipt, StoreError> {
+        #[cfg(feature = "fault-injection")]
+        self.inner.io_checkpoint(StoreIoCheckpoint::CarImport);
         let header = read_car_v1_header(&mut reader)?;
         let root_cid = header.roots[0].clone();
         let mut root_pin = None;
@@ -2141,6 +2199,8 @@ impl ContentStore {
             ..
         } = captured;
         // Write CARv1 header `{version: 1, roots: [node_cid]}`.
+        #[cfg(feature = "fault-injection")]
+        self.inner.io_checkpoint(StoreIoCheckpoint::CarExport);
         let header_bytes = encode_car_v1_header(&node_cid)?;
         let mut prefix = Vec::with_capacity(10);
         encode_varint(header_bytes.len() as u64, &mut prefix);
@@ -2586,6 +2646,12 @@ impl ContentStore {
     #[cfg(feature = "fault-injection")]
     pub fn set_commit_hook(&self, hook: impl Fn(&str, CommitCheckpoint) + Send + Sync + 'static) {
         assert!(self.inner.commit_hook.set(Box::new(hook)).is_ok());
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn set_io_hook(&self, hook: impl Fn(StoreIoCheckpoint<'_>) + Send + Sync + 'static) {
+        assert!(self.inner.io_hook.set(Box::new(hook)).is_ok());
     }
 
     #[cfg(feature = "fault-injection")]

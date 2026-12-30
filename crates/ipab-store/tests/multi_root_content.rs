@@ -70,7 +70,11 @@ fn private_capture_and_fixed_cid_pagination_survive_source_deletion() {
         .list_target(&target(&root.root_id, "/dir"), None, UInt::new(1))
         .unwrap();
     let captured = h.store.capture(&target(&root.root_id, "/dir/a")).unwrap();
-    assert_eq!((&captured.root_cid, &captured.cid), (&head.head_cid, &file));
+    let for_car = h.store.capture(&target(&root.root_id, "/dir/a")).unwrap();
+    assert_eq!(
+        (captured.root_cid(), captured.cid()),
+        (&head.head_cid, &file)
+    );
     let orphan = h.store.put_raw_block(b"unprotected").unwrap().cid;
     h.store.root_delete(&root.root_id).unwrap();
     let err = h.store.capture(&target(&root.root_id, "/")).unwrap_err();
@@ -97,7 +101,18 @@ fn private_capture_and_fixed_cid_pagination_survive_source_deletion() {
     let mut bytes = Vec::new();
     let meta = captured.download_to_writer(None, &mut bytes).unwrap();
     assert_eq!(meta.root_cid, head.head_cid);
+    assert_eq!(meta.node_cid, file);
     assert_eq!(bytes, b"source");
+    let mut car = Vec::new();
+    let resolved = for_car.export_to_writer(&mut car).unwrap();
+    assert_eq!((&resolved.root_cid, &resolved.cid), (&head.head_cid, &file));
+    let imported = TestHarness::new();
+    assert_eq!(imported.store.upload_car(car.as_slice()).unwrap().cid, file);
+    let actual = imported
+        .store
+        .download_file(&common::target(Some(file.clone()), "/"), None)
+        .unwrap();
+    assert_eq!(actual.data, b"source");
     h.store.run_gc().unwrap();
     assert!(!h.store.has_block(&file).unwrap());
 }
@@ -115,7 +130,7 @@ fn cross_root_bind_conflicts_and_noops_use_target_head_and_global_cursor() {
         &[bind_change("/draft/file", file.clone(), Condition::Any)],
     );
     let source = h.store.capture(&target(&a.root_id, "/draft")).unwrap();
-    let binding = bind_change("/release", source.cid.clone(), Condition::Absent);
+    let binding = bind_change("/release", source.cid().clone(), Condition::Absent);
     let published = commit(
         &h.store,
         &b.root_id,
@@ -159,7 +174,7 @@ fn cross_root_bind_conflicts_and_noops_use_target_head_and_global_cursor() {
         err.detail(),
         Some(&Detail::Path {
             index: 1u32.into(),
-            actual: Some(source.cid.clone())
+            actual: Some(source.cid().clone())
         })
     );
     let unrelated = commit(
@@ -172,7 +187,11 @@ fn cross_root_bind_conflicts_and_noops_use_target_head_and_global_cursor() {
         &h.store,
         &b.root_id,
         None,
-        &[bind_change("/release", source.cid.clone(), Condition::Any)],
+        &[bind_change(
+            "/release",
+            source.cid().clone(),
+            Condition::Any,
+        )],
     );
     assert_eq!(noop.previous_head, published.head_cid);
     assert_eq!(noop.head_cid, published.head_cid);
@@ -193,7 +212,7 @@ fn bind_reuses_file_and_bundle_versions_and_reclassifies_manifest() {
         None,
     );
     let bundle = h.store.capture(&target("main", "/bundle")).unwrap();
-    let a = h.store.root_create(Some(&bundle.cid), None).unwrap().root;
+    let a = h.store.root_create(Some(bundle.cid()), None).unwrap().root;
     let b = h.store.root_create(None, None).unwrap().root;
     let file = h.store.capture(&target(&a.root_id, "/index.json")).unwrap();
     let before = blocks(&h);
@@ -202,14 +221,14 @@ fn bind_reuses_file_and_bundle_versions_and_reclassifies_manifest() {
         &b.root_id,
         None,
         &[
-            bind_change("/copy/bundle", bundle.cid.clone(), Condition::Absent),
-            bind_change("/copy/file", file.cid.clone(), Condition::Absent),
+            bind_change("/copy/bundle", bundle.cid().clone(), Condition::Absent),
+            bind_change("/copy/file", file.cid().clone(), Condition::Absent),
         ],
     );
     let copy = h.store.capture(&target(&b.root_id, "/copy")).unwrap();
     let mut expected = before;
     let after = blocks(&h);
-    for ancestor in [&b_head.head_cid, &copy.cid] {
+    for ancestor in [&b_head.head_cid, copy.cid()] {
         assert!(expected
             .insert(ancestor.as_str().into(), after[ancestor.as_str()])
             .is_none());
@@ -273,7 +292,7 @@ fn missing_candidate_start_and_descendant_have_distinct_errors() {
     for (cid, status, code, detail) in [
         (raw.clone(), 404, "content.notFound", None),
         (
-            dir.cid.clone(),
+            dir.cid().clone(),
             409,
             "content.incomplete",
             Some(Detail::Missing {
@@ -388,9 +407,13 @@ mod controlled {
     use super::*;
     use ipab_store::{
         commit::CommitCheckpoint as Phase, gc::ManualClock, RootCommitOutcome, StoreConfig,
+        StoreIoCheckpoint,
     };
     use std::{
-        sync::{mpsc, Arc, Mutex},
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc, Mutex,
+        },
         thread,
     };
 
@@ -412,6 +435,363 @@ mod controlled {
                 changes: &[change],
             })
         })
+    }
+
+    fn pause_commit(
+        store: &ContentStore,
+        root: &str,
+        phase: Phase,
+    ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, observed) = mpsc::channel();
+        let (release, blocker) = mpsc::channel();
+        let blocker = Mutex::new(blocker);
+        let root = root.to_owned();
+        store.set_commit_hook(move |id, current| {
+            if id == root && current == phase {
+                entered.send(()).unwrap();
+                blocker
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(TIMEOUT)
+                    .expect("commit released");
+            }
+        });
+        (observed, release)
+    }
+
+    fn assert_events(h: &TestHarness, outcomes: &[&RootCommitOutcome]) {
+        let events = h.events.events();
+        assert_eq!(events.len(), outcomes.len());
+        for (i, (event, outcome)) in events.iter().zip(outcomes).enumerate() {
+            assert_eq!(event.root_id, outcome.root_id);
+            assert_eq!(event.previous_head, outcome.previous_head);
+            assert_eq!(event.head_cid, outcome.head_cid);
+            assert_eq!(event.cursor, outcome.cursor);
+            assert_eq!(event.cursor.sequence().get(), (i + 1) as u64);
+        }
+    }
+
+    #[test]
+    fn concurrent_installs_deduplicate_after_both_versions_are_durable() {
+        let h = TestHarness::new();
+        let a = h.store.root_create(None, None).unwrap().root;
+        let b = h.store.root_create(None, None).unwrap().root;
+        let file = h.store.upload_file(&b"same file"[..]).unwrap().cid;
+        let hits = AtomicUsize::new(0);
+        let (durable, seen) = mpsc::channel();
+        let (release, blocker) = mpsc::channel();
+        let blocker = Mutex::new(blocker);
+        h.store.set_io_hook(move |phase| {
+            if let StoreIoCheckpoint::BlockDurable { cid, version } = phase {
+                let i = hits.fetch_add(1, Ordering::SeqCst);
+                durable.send((cid.clone(), version)).unwrap();
+                if i == 0 {
+                    blocker
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(TIMEOUT)
+                        .expect("first install released");
+                }
+            }
+        });
+        let change = bind_change("/file", file.clone(), Condition::Absent);
+        let pending = spawn_write(
+            &h.store,
+            &a.root_id,
+            Some(a.head_cid.clone()),
+            change.clone(),
+        );
+        let (cid, lost) = seen.recv_timeout(TIMEOUT).unwrap();
+        assert!(!blocks(&h).contains_key(cid.as_str()));
+        let (done, published) = mpsc::channel();
+        let store = h.store.clone();
+        let b_id = b.root_id.clone();
+        let b_head = b.head_cid.clone();
+        let second = thread::spawn(move || {
+            done.send(commit(&store, &b_id, Some(&b_head), &[change]))
+                .unwrap();
+        });
+        let (same, won) = seen.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(cid, same);
+        assert_ne!(lost, won);
+        let dir = h
+            .dir
+            .path()
+            .join("content")
+            .join("blocks")
+            .join(&cid.as_str()[cid.as_str().len() - 2..]);
+        let loser_file = dir.join(format!("{cid}_{lost}.blk"));
+        let winner_file = dir.join(format!("{cid}_{won}.blk"));
+        let b_out = published.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(blocks(&h)[cid.as_str()], won);
+        assert!(loser_file.is_file() && winner_file.is_file());
+        assert_eq!(
+            h.store.root_inspect(&a.root_id).unwrap().root.head_cid,
+            a.head_cid
+        );
+        release.send(()).unwrap();
+        second.join().unwrap();
+        let a_out = pending.join().unwrap().unwrap();
+        assert_eq!(
+            (&a_out.previous_head, &b_out.previous_head),
+            (&a.head_cid, &b.head_cid)
+        );
+        assert_eq!((&a_out.head_cid, &b_out.head_cid), (&cid, &cid));
+        assert_eq!(blocks(&h)[cid.as_str()], won);
+        assert!(!loser_file.exists() && winner_file.is_file());
+        for root in [&a.root_id, &b.root_id] {
+            let mut data = Vec::new();
+            let meta = h
+                .store
+                .download_target_to_writer(&target(root, "/file"), None, &mut data)
+                .unwrap();
+            assert_eq!((meta.root_cid, meta.node_cid), (cid.clone(), file.clone()));
+            assert_eq!(data, b"same file");
+        }
+        assert_events(&h, &[&b_out, &a_out]);
+        assert_eq!(
+            h.store.root_inspect(&a.root_id).unwrap().cursor,
+            a_out.cursor
+        );
+    }
+
+    #[test]
+    fn noop_returns_watermark_advanced_after_capture_without_new_protection() {
+        let h = TestHarness::new();
+        let file = h.store.put_raw_block(b"no-op").unwrap().cid;
+        let a = h.store.root_create(None, None).unwrap().root;
+        let b = h.store.root_create(None, None).unwrap().root;
+        let a_out = commit(
+            &h.store,
+            &a.root_id,
+            None,
+            &[bind_change("/file", file.clone(), Condition::Any)],
+        );
+        let (paused, release) = pause_commit(
+            &h.store,
+            &a.root_id,
+            Phase::AfterBlockInstallBeforeHeadSwitch,
+        );
+        let noop = spawn_write(
+            &h.store,
+            &a.root_id,
+            Some(a_out.head_cid.clone()),
+            bind_change("/file", file.clone(), Condition::Any),
+        );
+        paused.recv_timeout(TIMEOUT).unwrap();
+        let b_out = commit(
+            &h.store,
+            &b.root_id,
+            Some(&b.head_cid),
+            &[bind_change("/file", file, Condition::Any)],
+        );
+        let protections = || {
+            let db = metadata(&h);
+            let mut rows = db
+                .prepare("SELECT cid,expires_utc_ms FROM old_heads ORDER BY cid")
+                .unwrap();
+            rows.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let before = protections();
+        assert!(!before.iter().any(|(cid, _)| cid == a_out.head_cid.as_str()));
+        release.send(()).unwrap();
+        let out = noop.join().unwrap().unwrap();
+        assert_eq!(
+            (&out.previous_head, &out.head_cid),
+            (&a_out.head_cid, &a_out.head_cid)
+        );
+        assert_eq!(out.cursor, b_out.cursor);
+        assert_ne!(out.cursor, a_out.cursor);
+        assert_eq!(protections(), before);
+        assert_events(&h, &[&a_out, &b_out]);
+    }
+
+    #[test]
+    fn in_flight_bind_lives_through_source_move_detach_and_gc_without_car() {
+        let h = TestHarness::new();
+        let (head, _) = commit_valid_bundle(
+            &h.store,
+            "/bundle",
+            "title: Source\nentry: index.json\ntype: type.yaml\n",
+            "contentType: application/json\n",
+            b"{\"source\":true}",
+            None,
+        );
+        let a = h.store.root_create(Some(&head), None).unwrap().root;
+        let b = h.store.root_create(None, None).unwrap().root;
+        let source = h.store.capture(&target(&a.root_id, "/bundle")).unwrap();
+        let bundle = source.cid().clone();
+        let imports = Arc::new(AtomicUsize::new(0));
+        let exports = Arc::new(AtomicUsize::new(0));
+        let inbound = imports.clone();
+        let outbound = exports.clone();
+        h.store.set_io_hook(move |phase| match phase {
+            StoreIoCheckpoint::CarImport => {
+                inbound.fetch_add(1, Ordering::SeqCst);
+            }
+            StoreIoCheckpoint::CarExport => {
+                outbound.fetch_add(1, Ordering::SeqCst);
+            }
+            StoreIoCheckpoint::BlockDurable { .. } => {}
+        });
+        // Positive controls for the same instrumented store, before the measured window.
+        let mut sample = Vec::new();
+        h.store
+            .capture(&target(&a.root_id, "/bundle"))
+            .unwrap()
+            .export_to_writer(&mut sample)
+            .unwrap();
+        assert_eq!(h.store.upload_car(sample.as_slice()).unwrap().cid, bundle);
+        assert_eq!(imports.swap(0, Ordering::SeqCst), 1);
+        assert_eq!(exports.swap(0, Ordering::SeqCst), 1);
+        commit(
+            &h.store,
+            "main",
+            Some(&head),
+            &[remove_change("/bundle", Condition::Any)],
+        );
+        let orphan = h.store.put_raw_block(b"collect me").unwrap().cid;
+        let (paused, release) = pause_commit(&h.store, &b.root_id, Phase::Building);
+        let bind = spawn_write(
+            &h.store,
+            &b.root_id,
+            Some(b.head_cid.clone()),
+            bind_change("/release", bundle.clone(), Condition::Absent),
+        );
+        paused.recv_timeout(TIMEOUT).unwrap();
+        let new_a = commit(
+            &h.store,
+            &a.root_id,
+            Some(&head),
+            &[remove_change("/bundle", Condition::Any)],
+        );
+        assert_ne!(new_a.head_cid, head);
+        h.store.root_delete(&a.root_id).unwrap();
+        drop(source);
+        h.clock.advance(Duration::from_secs(3601));
+        h.store.run_gc().unwrap();
+        assert!(!h.store.has_block(&orphan).unwrap());
+        assert!(!h.store.has_block(&head).unwrap());
+        assert!(
+            h.store.has_block(&bundle).unwrap(),
+            "in-flight bind must pin the source closure"
+        );
+        assert_eq!(
+            h.store.root_inspect(&b.root_id).unwrap().root.head_cid,
+            b.head_cid
+        );
+        release.send(()).unwrap();
+        let out = bind.join().unwrap().unwrap();
+        assert_eq!(out.previous_head, b.head_cid);
+        h.store.run_gc().unwrap();
+        let reused = h
+            .store
+            .inspect_target(&target(&b.root_id, "/release"))
+            .unwrap();
+        assert_eq!(reused.cid, bundle);
+        assert!(matches!(reused.node, Node::Bundle { .. }));
+        let mut data = Vec::new();
+        h.store
+            .download_target_to_writer(&target(&b.root_id, "/release/index.json"), None, &mut data)
+            .unwrap();
+        assert_eq!(data, br#"{"source":true}"#);
+        assert_eq!(
+            (
+                imports.load(Ordering::SeqCst),
+                exports.load(Ordering::SeqCst)
+            ),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn reciprocal_binds_build_together_without_taking_source_lanes() {
+        let h = TestHarness::new();
+        let a = h.store.root_create(None, None).unwrap().root;
+        let b = h.store.root_create(None, None).unwrap().root;
+        let fa = h.store.put_raw_block(b"A").unwrap().cid;
+        let fb = h.store.put_raw_block(b"B").unwrap().cid;
+        let ha = commit(
+            &h.store,
+            &a.root_id,
+            None,
+            &[bind_change("/mine", fa.clone(), Condition::Any)],
+        );
+        let hb = commit(
+            &h.store,
+            &b.root_id,
+            None,
+            &[bind_change("/mine", fb.clone(), Condition::Any)],
+        );
+        let sa = h.store.capture(&target(&a.root_id, "/mine")).unwrap();
+        let sb = h.store.capture(&target(&b.root_id, "/mine")).unwrap();
+        let a_id = a.root_id.clone();
+        let b_id = b.root_id.clone();
+        let (progress, seen) = mpsc::channel();
+        let (release_a, wait_a) = mpsc::channel();
+        let (release_b, wait_b) = mpsc::channel();
+        let wait_a = Mutex::new(wait_a);
+        let wait_b = Mutex::new(wait_b);
+        h.store.set_commit_hook(move |id, phase| {
+            if matches!(
+                phase,
+                Phase::Building | Phase::AfterHeadSwitchBeforeResponse
+            ) {
+                progress.send((id.to_owned(), phase)).unwrap();
+            }
+            if phase == Phase::Building {
+                let gate = if id == a_id {
+                    &wait_a
+                } else {
+                    assert_eq!(id, b_id);
+                    &wait_b
+                };
+                gate.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            }
+        });
+        let one = spawn_write(
+            &h.store,
+            &a.root_id,
+            Some(ha.head_cid),
+            bind_change("/from-b", sb.cid().clone(), Condition::Absent),
+        );
+        let two = spawn_write(
+            &h.store,
+            &b.root_id,
+            Some(hb.head_cid),
+            bind_change("/from-a", sa.cid().clone(), Condition::Absent),
+        );
+        let left = seen.recv_timeout(TIMEOUT).unwrap();
+        let right = seen.recv_timeout(TIMEOUT).unwrap();
+        assert_ne!(left.0, right.0);
+        assert_eq!((left.1, right.1), (Phase::Building, Phase::Building));
+        release_a.send(()).unwrap();
+        release_b.send(()).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                seen.recv_timeout(TIMEOUT).unwrap().1,
+                Phase::AfterHeadSwitchBeforeResponse
+            );
+        }
+        one.join().unwrap().unwrap();
+        two.join().unwrap().unwrap();
+        assert_eq!(
+            h.store
+                .inspect_target(&target(&a.root_id, "/from-b"))
+                .unwrap()
+                .cid,
+            fb
+        );
+        assert_eq!(
+            h.store
+                .inspect_target(&target(&b.root_id, "/from-a"))
+                .unwrap()
+                .cid,
+            fa
+        );
     }
 
     #[test]
@@ -635,7 +1015,7 @@ mod controlled {
         );
         resume.send(()).unwrap();
         drop(resume);
-        assert_eq!(reader.join().unwrap().unwrap().cid, file);
+        assert_eq!(reader.join().unwrap().unwrap().cid(), &file);
         assert!(rx.try_recv().is_err());
     }
 
