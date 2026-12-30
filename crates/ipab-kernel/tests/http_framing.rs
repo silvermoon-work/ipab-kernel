@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 
-const PING: &[u8] = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+const PING: &[u8] = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
 
 #[tokio::test]
 async fn http_08_10_recheck_every_header_and_reclaim_idle_controls() {
@@ -24,7 +24,7 @@ async fn http_08_10_recheck_every_header_and_reclaim_idle_controls() {
         client.write_all(PING).await.unwrap();
         assert_eq!(common::read_http_response(&mut client).await.status, 200);
     }
-    client.write_all(b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+    client.write_all(b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
     let bad = common::read_http_response(&mut client).await;
     assert_eq!(bad.status, 400);
     assert_eq!(bad.failure().error.code, ErrorCode::ProtocolInvalidRequest);
@@ -48,7 +48,7 @@ async fn http_10_11_timeouts_busy_and_reserved_ping() {
     let daemon = KernelDaemon::start(cfg).await.unwrap();
     let busy = common::post_raw(
         daemon.endpoint(),
-        "/v1/kernel/inspect",
+        "/v2/kernel/inspect",
         "application/json",
         b"{}",
     )
@@ -73,7 +73,7 @@ async fn http_03_07_reject_encoded_body_and_upload_trailers() {
     let daemon = KernelDaemon::start(KernelConfig::new(tmp.path().join("wb")))
         .await
         .unwrap();
-    let encoded = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}";
+    let encoded = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 2\r\n\r\n{}";
     assert_eq!(
         common::send_raw_http(daemon.endpoint(), encoded)
             .await
@@ -81,7 +81,7 @@ async fn http_03_07_reject_encoded_body_and_upload_trailers() {
         415
     );
     for (end, status) in [("\r\n", 200), ("X-Trailer: forbidden\r\n\r\n", 400)] {
-        let upload = format!("POST /v1/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n{end}");
+        let upload = format!("POST /v2/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n{end}");
         assert_eq!(
             common::send_raw_http(daemon.endpoint(), upload.as_bytes())
                 .await
@@ -102,7 +102,7 @@ async fn http_01_unknown_route_returns_404_and_no_store() {
 
     let resp = common::post_raw(
         running.endpoint(),
-        "/v1/does/notExist",
+        "/v2/does/notExist",
         "application/json",
         b"{}",
     )
@@ -123,24 +123,24 @@ async fn http_01_wrong_method_returns_405_with_allow_header() {
         .expect("start daemon");
 
     // GET on a POST-only control route -> 405 + Allow: POST
-    let resp1 = common::get_raw(running.endpoint(), "/v1/kernel/ping", &[]).await;
+    let resp1 = common::get_raw(running.endpoint(), "/v2/kernel/ping", &[]).await;
     assert_eq!(resp1.status, 405);
     assert_eq!(resp1.header("cache-control"), Some("no-store"));
     assert_eq!(resp1.header("allow"), Some("POST"));
     assert_eq!(resp1.failure().error.code, ErrorCode::ProtocolWrongMethod);
 
-    // DELETE on /v1/content/file -> 405 + Allow: GET, POST
+    // DELETE on /v2/content/file -> 405 + Allow: GET, POST
     let raw_del =
-        b"DELETE /v1/content/file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        b"DELETE /v2/content/file HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
     let resp2 = common::send_raw_http(running.endpoint(), raw_del).await;
     assert_eq!(resp2.status, 405);
     assert_eq!(resp2.header("allow"), Some("GET, POST"));
     assert_eq!(resp2.failure().error.code, ErrorCode::ProtocolWrongMethod);
 
-    // POST on GET-only /v1/events -> 405 + Allow: GET
+    // POST on GET-only /v2/events -> 405 + Allow: GET
     let resp3 = common::post_raw(
         running.endpoint(),
-        "/v1/events?topics=*&sessions=*",
+        "/v2/events?topics=*&sessions=*&roots=*",
         "application/json",
         b"{}",
     )
@@ -160,13 +160,13 @@ async fn http_03_unsupported_media_type_returns_415() {
         .await
         .expect("start daemon");
 
-    let r1 = common::post_raw(running.endpoint(), "/v1/kernel/ping", "text/plain", b"{}").await;
+    let r1 = common::post_raw(running.endpoint(), "/v2/kernel/ping", "text/plain", b"{}").await;
     assert_eq!(r1.status, 415);
     assert_eq!(r1.failure().error.code, ErrorCode::ProtocolUnsupportedMedia);
 
     let r2 = common::post_raw(
         running.endpoint(),
-        "/v1/content/file",
+        "/v2/content/file",
         "application/json",
         b"{}",
     )
@@ -176,7 +176,7 @@ async fn http_03_unsupported_media_type_returns_415() {
 
     let r3 = common::post_raw(
         running.endpoint(),
-        "/v1/content/car",
+        "/v2/content/car",
         "application/octet-stream",
         b"",
     )
@@ -198,9 +198,9 @@ async fn http_04_strict_json_rejects_duplicate_keys_bom_and_unknown_fields() {
     // Duplicate JSON key
     let r_dup = common::post_raw(
         running.endpoint(),
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         "application/json",
-        br#"{"target":{"root":null,"path":"/"},"target":{"root":null,"path":"/"}}"#,
+        br#"{"target":{"rootId":"main","path":"/"},"target":{"rootId":"main","path":"/"}}"#,
     )
     .await;
     assert_eq!(r_dup.status, 400);
@@ -214,7 +214,7 @@ async fn http_04_strict_json_rejects_duplicate_keys_bom_and_unknown_fields() {
     bom_body.extend_from_slice(b"{}");
     let r_bom = common::post_raw(
         running.endpoint(),
-        "/v1/kernel/ping",
+        "/v2/kernel/ping",
         "application/json",
         &bom_body,
     )
@@ -228,7 +228,7 @@ async fn http_04_strict_json_rejects_duplicate_keys_bom_and_unknown_fields() {
     // Unknown field on closed object
     let r_unknown = common::post_raw(
         running.endpoint(),
-        "/v1/kernel/ping",
+        "/v2/kernel/ping",
         "application/json",
         br#"{"extra":true}"#,
     )
@@ -242,7 +242,7 @@ async fn http_04_strict_json_rejects_duplicate_keys_bom_and_unknown_fields() {
     // Empty body instead of `{}`
     let r_empty = common::post_raw(
         running.endpoint(),
-        "/v1/kernel/ping",
+        "/v2/kernel/ping",
         "application/json",
         b"",
     )
@@ -266,7 +266,7 @@ async fn http_05_oversized_headers_return_431() {
 
     let huge_val = "a".repeat(MAX_HEADER_BYTES + 1024);
     let raw = format!(
-        "POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nX-Huge: {huge_val}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        "POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nX-Huge: {huge_val}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     );
     let resp = common::send_raw_http(running.endpoint(), raw.as_bytes()).await;
     assert_eq!(resp.status, 431);
@@ -291,7 +291,7 @@ async fn http_06_oversized_control_body_returns_413() {
     let body = vec![b' '; over_len];
     let resp = common::post_raw(
         running.endpoint(),
-        "/v1/kernel/ping",
+        "/v2/kernel/ping",
         "application/json",
         &body,
     )
@@ -311,21 +311,21 @@ async fn http_07_ambiguous_framing_and_chunked_json_rejected() {
         .expect("start daemon");
 
     // Duplicate Content-Length
-    let dup_cl = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let dup_cl = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
     if let Some(resp) = common::try_send_raw_http(running.endpoint(), dup_cl).await {
         assert_eq!(resp.status, 400);
         assert_eq!(resp.failure().error.code, ErrorCode::ProtocolInvalidRequest);
     }
 
     // Both Content-Length and Transfer-Encoding
-    let cl_te = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+    let cl_te = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
     if let Some(resp) = common::try_send_raw_http(running.endpoint(), cl_te).await {
         assert_eq!(resp.status, 400);
         assert_eq!(resp.failure().error.code, ErrorCode::ProtocolInvalidRequest);
     }
 
     // Chunked JSON control request (ABI §2.2 forbids chunked for JSON controls)
-    let chunked_json = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+    let chunked_json = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
     if let Some(resp) = common::try_send_raw_http(running.endpoint(), chunked_json).await {
         assert_eq!(resp.status, 400);
         assert_eq!(resp.failure().error.code, ErrorCode::ProtocolInvalidRequest);
@@ -344,7 +344,7 @@ async fn http_02_unknown_and_duplicate_query_params_rejected() {
 
     let r1 = common::get_raw(
         running.endpoint(),
-        "/v1/content/file?root=head&path=/&extra=1",
+        "/v2/content/file?rootId=main&path=/&extra=1",
         &[],
     )
     .await;
@@ -353,7 +353,7 @@ async fn http_02_unknown_and_duplicate_query_params_rejected() {
 
     let r2 = common::get_raw(
         running.endpoint(),
-        "/v1/events?topics=*&topics=*&sessions=*",
+        "/v2/events?topics=*&topics=*&sessions=*&roots=*",
         &[],
     )
     .await;

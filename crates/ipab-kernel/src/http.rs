@@ -14,25 +14,25 @@ use http::header::{
     ACCEPT_RANGES, ALLOW, CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
     ETAG, HOST, RANGE, TRANSFER_ENCODING,
 };
-use http::{HeaderName, HeaderValue, Method, Request, Response, StatusCode};
+use http::{HeaderName, HeaderValue, Request, Response, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::{Body, Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use ipab_protocol::{
-    from_slice_strict, parse_event_subscription_query, parse_get_target_query, parse_range_header,
-    resolve_range, to_string_canonical, ContentCommitRequest, ContentCommitResponse,
-    ContentInspectRequest, ContentListRequest, ContentProbeRequest, ControlMethod, Empty,
-    ErrorCode, Failure, HttpMethod, ImplementationInfo, KernelInfo, Node, Path as IpabPath,
-    RangeResolution, Route, SemVer, SessionInspectRequest, SessionKillRequest, SessionListRequest,
-    SessionNotifyRequest, SessionReadLogsRequest, SessionRequestParams, SessionStartRequest,
-    SessionStopRequest, Target, TrustApplyRequest, TrustEvaluateRequest, TrustInstallRequest,
-    TrustListRequest, ABI_VERSION, CACHE_CONTROL_NO_STORE, HEADER_IPAB_NODE_CID,
-    HEADER_IPAB_ROOT_CID, MAX_CONTROL_REQUEST_BYTES, MAX_HEADER_BYTES, MAX_JSON_SUCCESS_BYTES,
-    MEDIA_TYPE_CAR_V1, MEDIA_TYPE_JSON, MEDIA_TYPE_OCTET_STREAM, MEDIA_TYPE_SSE,
+    parse_range_header, resolve_range, to_string_canonical, v2, Cid, ContentProbeRequest, Empty,
+    ErrorCode, Failure, ImplementationInfo, Node, Path as IpabPath, RangeResolution, SemVer,
+    SessionInspectRequest, SessionKillRequest, SessionListRequest, SessionNotifyRequest,
+    SessionReadLogsRequest, SessionRequestParams, SessionStartRequest, SessionStopRequest,
+    TrustApplyRequest, TrustEvaluateRequest, TrustInstallRequest, TrustListRequest,
+    CACHE_CONTROL_NO_STORE, HEADER_IPAB_NODE_CID, HEADER_IPAB_ROOT_CID, MAX_CONTROL_REQUEST_BYTES,
+    MAX_HEADER_BYTES, MAX_JSON_SUCCESS_BYTES, MEDIA_TYPE_CAR_V1, MEDIA_TYPE_JSON,
+    MEDIA_TYPE_OCTET_STREAM, MEDIA_TYPE_SSE,
 };
-use serde::Serialize;
+use ipab_store::{RootCommit, RootOpError};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
@@ -47,6 +47,7 @@ enum KernelBody {
     Stream {
         rx: mpsc::Receiver<Result<Bytes, io::Error>>,
         _permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        aborted: Option<Arc<AtomicBool>>,
     },
 }
 
@@ -66,6 +67,7 @@ impl KernelBody {
         Self::Stream {
             rx,
             _permit: permit,
+            aborted: None,
         }
     }
 }
@@ -83,9 +85,16 @@ impl Body for KernelBody {
                 Some(b) => Poll::Ready(Some(Ok(Frame::data(b)))),
                 None => Poll::Ready(None),
             },
-            KernelBody::Stream { rx, .. } => match rx.poll_recv(cx) {
+            KernelBody::Stream { rx, aborted, .. } => match rx.poll_recv(cx) {
                 Poll::Ready(Some(Ok(b))) => Poll::Ready(Some(Ok(Frame::data(b)))),
                 Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+                Poll::Ready(None)
+                    if aborted
+                        .take()
+                        .is_some_and(|flag| flag.load(Ordering::Acquire)) =>
+                {
+                    Poll::Ready(Some(Err(io::Error::other("SSE write stalled"))))
+                }
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => Poll::Pending,
             },
@@ -204,6 +213,8 @@ impl Read for ChannelReader {
 struct ChannelWriter {
     tx: mpsc::Sender<Result<Bytes, io::Error>>,
     buf: BytesMut,
+    #[cfg(feature = "fault-injection")]
+    download_hook: Option<crate::DownloadBufferHook>,
 }
 
 impl ChannelWriter {
@@ -211,7 +222,19 @@ impl ChannelWriter {
         Self {
             tx,
             buf: BytesMut::with_capacity(STREAM_CHUNK_BYTES),
+            #[cfg(feature = "fault-injection")]
+            download_hook: None,
         }
+    }
+
+    fn for_download(tx: mpsc::Sender<Result<Bytes, io::Error>>, _runtime: &KernelRuntime) -> Self {
+        let writer = Self::new(tx);
+        #[cfg(feature = "fault-injection")]
+        let writer = Self {
+            download_hook: _runtime.config.download_buffer_hook.clone(),
+            ..writer
+        };
+        writer
     }
 
     fn flush_chunk(&mut self) -> io::Result<()> {
@@ -219,9 +242,25 @@ impl ChannelWriter {
             return Ok(());
         }
         let chunk = self.buf.split().freeze();
-        self.tx
+        #[cfg(feature = "fault-injection")]
+        let chunk_len = chunk.len();
+        #[cfg(feature = "fault-injection")]
+        let observe = |sent| {
+            if let Some(hook) = &self.download_hook {
+                (hook.0)(chunk_len, self.tx.max_capacity() - self.tx.capacity(), sent);
+            }
+        };
+        #[cfg(feature = "fault-injection")]
+        observe(false);
+        let result = self
+            .tx
             .blocking_send(Ok(chunk))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "downstream client closed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "downstream client closed"));
+        #[cfg(feature = "fault-injection")]
+        if result.is_ok() {
+            observe(true);
+        }
+        result
     }
 }
 
@@ -255,13 +294,24 @@ pub fn build_error_response(
     failure: &Failure,
     allow: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let body = to_string_canonical(failure)
+    error_envelope(status, failure, allow)
+}
+
+fn error_envelope(
+    status: StatusCode,
+    error: &impl Serialize,
+    allow: Option<&str>,
+) -> Response<Vec<u8>> {
+    let encoded = to_string_canonical(error)
         .ok()
-        .filter(|s| s.len() <= ipab_protocol::MAX_ERROR_RESPONSE_BYTES)
-        .unwrap_or_else(|| {
-            r#"{"error":{"code":"kernel.internalError","message":"failed to encode error","detail":null}}"#.to_string()
-        })
-        .into_bytes();
+        .filter(|s| s.len() <= ipab_protocol::MAX_ERROR_RESPONSE_BYTES);
+    let (status, body) = match encoded {
+        Some(body) => (status, body.into_bytes()),
+        None => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            br#"{"error":{"code":"kernel.internalError","message":"failed to encode error","detail":null}}"#.to_vec(),
+        ),
+    };
 
     let mut builder = Response::builder()
         .status(status)
@@ -274,6 +324,44 @@ pub fn build_error_response(
     }
 
     builder.body(body).expect("valid error HTTP response")
+}
+
+fn root_failure(error: RootOpError) -> Response<KernelBody> {
+    match error {
+        RootOpError::Store(error) => failure_response(error.into_failure(), None, None, false),
+        RootOpError::Root(error) => {
+            let message = match error {
+                v2::ROOT_NOT_FOUND => "root does not exist or has expired",
+                v2::ROOT_IMMUTABLE => "root does not support this lifecycle operation",
+                v2::ROOT_LIMIT => "live root limit reached",
+                v2::ROOT_BUSY => "root write queue is full",
+                _ => error.code,
+            };
+            let body = json!({"error": {"code": error.code, "message": message, "detail": null}});
+            let status = StatusCode::from_u16(error.status).expect("static root error status");
+            error_envelope(status, &body, None).map(KernelBody::full)
+        }
+    }
+}
+
+fn invalid_request(message: &'static str) -> Failure {
+    Failure::new(ErrorCode::ProtocolInvalidRequest, message, None)
+}
+
+fn route_failure(error: &v2::RouteRejection) -> Failure {
+    let (code, message) = match error.error.status {
+        404 => (ErrorCode::ProtocolUnknownRoute, "unknown HTTP route"),
+        405 => (
+            ErrorCode::ProtocolWrongMethod,
+            "HTTP method is not allowed for this route",
+        ),
+        413 => (ErrorCode::ProtocolTooLarge, "request exceeds an ABI limit"),
+        _ => (
+            ErrorCode::ProtocolInvalidRequest,
+            "request does not conform to ABI 2.0.0",
+        ),
+    };
+    Failure::new(code, message, None)
 }
 
 fn failure_response(
@@ -336,9 +424,12 @@ async fn write_raw_error<S: AsyncWrite + Unpin>(
     failure: &Failure,
     allow: Option<&str>,
 ) {
-    let status =
-        StatusCode::from_u16(failure.error.code.http_status()).unwrap_or(StatusCode::BAD_REQUEST);
-    let resp = build_error_response(status, failure, allow);
+    let resp = build_error_response(
+        StatusCode::from_u16(failure.error.code.http_status()).expect("static error status"),
+        failure,
+        allow,
+    );
+    let status = resp.status();
     let reason = status.canonical_reason().unwrap_or("Error");
     let mut wire = format!(
         "HTTP/1.1 {} {reason}\r\nContent-Type: {MEDIA_TYPE_JSON}\r\nCache-Control: {CACHE_CONTROL_NO_STORE}\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -444,7 +535,7 @@ fn validate_raw_header_block(header_block: &[u8]) -> Result<u64, Failure> {
     let mut lines = text.split("\r\n");
     let request_line = lines.next().unwrap_or("");
     let mut parts = request_line.split(' ');
-    let _method = parts.next().ok_or_else(|| {
+    let method = parts.next().ok_or_else(|| {
         Failure::new(
             ErrorCode::ProtocolInvalidRequest,
             "malformed HTTP request line",
@@ -465,25 +556,21 @@ fn validate_raw_header_block(header_block: &[u8]) -> Result<u64, Failure> {
             None,
         )
     })?;
-    if parts.next().is_some() || version != "HTTP/1.1" || !target.starts_with('/') {
+    if parts.next().is_some()
+        || version != "HTTP/1.1"
+        || !target.starts_with('/')
+        || http::Method::from_bytes(method.as_bytes()).is_err()
+    {
         return Err(Failure::new(
             ErrorCode::ProtocolInvalidRequest,
             "only HTTP/1.1 origin-form requests are supported",
             None,
         ));
     }
-    // The HTTP URI parser drops fragments before routing sees the target.
-    if target.contains('#') {
-        return Err(Failure::new(
-            ErrorCode::ProtocolInvalidRequest,
-            "HTTP request target must not contain a fragment",
-            None,
-        ));
-    }
-
     let mut cl_count = 0usize;
     let mut body_len = 0;
     let mut te_count = 0usize;
+    let mut host_count = 0usize;
 
     for line in lines {
         if line.is_empty() {
@@ -506,6 +593,12 @@ fn validate_raw_header_block(header_block: &[u8]) -> Result<u64, Failure> {
         };
         let lower = name.trim().to_ascii_lowercase();
         match lower.as_str() {
+            "host" => {
+                host_count += 1;
+                if host_count != 1 || val.trim().is_empty() {
+                    return Err(invalid_request("expected one non-empty Host header"));
+                }
+            }
             "content-length" => {
                 cl_count += 1;
                 if cl_count > 1 {
@@ -558,6 +651,9 @@ fn validate_raw_header_block(header_block: &[u8]) -> Result<u64, Failure> {
             "Content-Length and Transfer-Encoding cannot both be present",
             None,
         ));
+    }
+    if host_count != 1 {
+        return Err(invalid_request("expected one non-empty Host header"));
     }
 
     Ok(if te_count > 0 { u64::MAX } else { body_len })
@@ -638,9 +734,36 @@ pub(crate) async fn serve_authenticated<S>(
         // Release unclassified permit once initial headers are read and ready for classification.
         drop(unclassified_permit);
 
+        // Inspect the exact, prechecked origin-form target before Hyper can normalize it.
+        let line = prefix
+            .split(|b| *b == b'\r')
+            .next()
+            .expect("prechecked request line");
+        let line = std::str::from_utf8(line).expect("prechecked UTF-8 request line");
+        let mut parts = line.split(' ');
+        let method = parts.next().expect("prechecked method");
+        let target = parts.next().expect("prechecked target");
+        let route = match kernel_route(method, target) {
+            Ok(route) => route,
+            Err(error) => {
+                write_raw_error(stream, &route_failure(&error), error.allow).await;
+                return;
+            }
+        };
+        if target.contains('#') {
+            write_raw_error(
+                stream,
+                &invalid_request("HTTP request target contains a fragment"),
+                None,
+            )
+            .await;
+            return;
+        }
+        let target = target.to_owned();
+
         let (flushed, done) = oneshot::channel();
         let reusable = Arc::new(AtomicBool::new(false));
-        let write_timeout = if prefix.starts_with(b"GET /v1/events?") {
+        let write_timeout = if route.operation == "events" {
             runtime.config.subscriber_write_timeout
         } else {
             runtime.config.stream_stall_timeout
@@ -658,11 +781,10 @@ pub(crate) async fn serve_authenticated<S>(
         let service = service_fn(move |req: Request<Incoming>| {
             let rt = Arc::clone(&runtime);
             let reusable = reusable.clone();
+            let target = target.clone();
+            let operation = route.operation;
+            let control = route.allow == "POST";
             async move {
-                let control = matches!(
-                    ipab_protocol::resolve_route(&map_http_method(req.method()), req.uri().path()),
-                    Ok(Route::Control(_))
-                );
                 let close = req.headers().get_all(CONNECTION).iter().any(|value| {
                     value
                         .to_str()
@@ -670,7 +792,7 @@ pub(crate) async fn serve_authenticated<S>(
                         .split(',')
                         .any(|v| v.trim().eq_ignore_ascii_case("close"))
                 });
-                let mut response = handle_request(req, rt).await;
+                let mut response = handle_request(req, rt, operation, &target).await;
                 if control && !close && response.status().is_success() {
                     reusable.store(true, Ordering::Release);
                 } else {
@@ -699,23 +821,20 @@ pub(crate) async fn serve_authenticated<S>(
     }
 }
 
-fn map_http_method(m: &Method) -> HttpMethod {
-    match *m {
-        Method::GET => HttpMethod::Get,
-        Method::POST => HttpMethod::Post,
-        Method::PUT => HttpMethod::Put,
-        Method::DELETE => HttpMethod::Delete,
-        Method::PATCH => HttpMethod::Patch,
-        Method::HEAD => HttpMethod::Head,
-        Method::OPTIONS => HttpMethod::Options,
-        _ => HttpMethod::Other(m.as_str().to_string()),
+fn kernel_route(method: &str, target: &str) -> Result<v2::Route, v2::RouteRejection> {
+    if target.split('?').next() == Some("/v2/gc/run") {
+        return Err(v2::RouteRejection {
+            error: v2::RootError {
+                status: 404,
+                code: "protocol.unknownRoute",
+            },
+            allow: None,
+        });
     }
+    v2::route(method, target)
 }
 
-fn check_content_type(headers: &http::HeaderMap, route: Route) -> Result<(), Failure> {
-    let Some(expected) = route.request_content_type() else {
-        return Ok(());
-    };
+fn check_content_type(headers: &http::HeaderMap, expected: &str) -> Result<(), Failure> {
     let mut vals = headers.get_all(CONTENT_TYPE).iter();
     let Some(first) = vals.next() else {
         return Err(Failure::new(
@@ -784,6 +903,8 @@ fn check_content_type(headers: &http::HeaderMap, route: Route) -> Result<(), Fai
 async fn handle_request(
     req: Request<Incoming>,
     runtime: Arc<KernelRuntime>,
+    operation: &'static str,
+    target: &str,
 ) -> Response<KernelBody> {
     // Verify Host header presence (RFC 9112 §3.2) and origin-form URI.
     if req.headers().get_all(HOST).iter().count() != 1
@@ -820,45 +941,6 @@ async fn handle_request(
         );
     }
 
-    let method = map_http_method(req.method());
-    let route = match ipab_protocol::resolve_route(&method, req.uri().path()) {
-        Ok(r) => r,
-        Err(err) => {
-            return failure_response(
-                Failure::new(err.error_code(), "route or method not allowed", None),
-                err.allow_header(),
-                None,
-                false,
-            );
-        }
-    };
-
-    // Enforce query presence rules.
-    if route.forbids_query() && req.uri().query().is_some() {
-        return failure_response(
-            Failure::new(
-                ErrorCode::ProtocolInvalidRequest,
-                "query parameters are not allowed on this route",
-                None,
-            ),
-            None,
-            None,
-            false,
-        );
-    }
-    if route.requires_query() && req.uri().query().is_none() {
-        return failure_response(
-            Failure::new(
-                ErrorCode::ProtocolInvalidRequest,
-                "missing required query parameters",
-                None,
-            ),
-            None,
-            None,
-            false,
-        );
-    }
-
     if req.headers().contains_key(http::header::CONTENT_ENCODING) {
         return failure_response(
             Failure::new(
@@ -871,18 +953,41 @@ async fn handle_request(
             true,
         );
     }
-    // Enforce media type on POST routes.
-    if let Err(f) = check_content_type(req.headers(), route) {
-        return failure_response(f, None, None, false);
+    if req.method() == http::Method::GET {
+        if let Err(f) = validate_bodyless_get(req.headers()) {
+            return failure_response(f, None, None, true);
+        }
+    } else {
+        if target.contains('?') {
+            return failure_response(invalid_request("unexpected query"), None, None, true);
+        }
+        let media = match operation {
+            "content.uploadFile" => MEDIA_TYPE_OCTET_STREAM,
+            "content.uploadCar" => MEDIA_TYPE_CAR_V1,
+            _ => MEDIA_TYPE_JSON,
+        };
+        if let Err(f) = check_content_type(req.headers(), media) {
+            return failure_response(f, None, None, true);
+        }
     }
 
-    match route {
-        Route::Control(ctrl) => handle_control(ctrl, req, runtime).await,
-        Route::ContentFileUpload => handle_upload(req, runtime, false).await,
-        Route::ContentCarUpload => handle_upload(req, runtime, true).await,
-        Route::ContentFileDownload => handle_file_download(req, runtime).await,
-        Route::ContentCarDownload => handle_car_download(req, runtime).await,
-        Route::Events => handle_events(req, runtime).await,
+    let is_control = req.method() == http::Method::POST
+        && !matches!(operation, "content.uploadFile" | "content.uploadCar");
+    if is_control {
+        return handle_control(operation, req, runtime, target).await;
+    }
+    let params = match v2::request(req.method().as_str(), target, None) {
+        Ok(request) => request.params,
+        Err(error) => return failure_response(route_failure(&error), error.allow, None, true),
+    };
+    match operation {
+        "content.uploadFile" | "content.uploadCar" => {
+            handle_upload(req, runtime, operation == "content.uploadCar").await
+        }
+        "content.file" => handle_file_download(req, runtime, params).await,
+        "content.car" => handle_car_download(runtime, params).await,
+        "events" => handle_events(req, runtime, params).await,
+        _ => unreachable!("v2 non-control route"),
     }
 }
 
@@ -962,34 +1067,91 @@ async fn read_bounded_control_body(
     Ok(out)
 }
 
+macro_rules! params_as {
+    ($params:expr) => {
+        match serde_json::from_value($params) {
+            Ok(value) => value,
+            Err(_) => {
+                return failure_response(
+                    invalid_request("invalid request parameters"),
+                    None,
+                    None,
+                    true,
+                )
+            }
+        }
+    };
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RootCreate {
+    initial_cid: Option<Cid>,
+    ttl_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RootId {
+    root_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RootRenew {
+    root_id: String,
+    ttl_ms: u64,
+}
+
+fn root_snapshot(snapshot: ipab_store::roots::RootSnapshot) -> v2::RootSnapshot {
+    v2::RootSnapshot {
+        root_id: snapshot.root.root_id,
+        head_cid: snapshot.root.head_cid,
+        expires_at: snapshot.root.expires_at,
+        cursor: snapshot.cursor,
+    }
+}
+
+async fn root_work<T: Serialize + Send + 'static>(
+    runtime: &KernelRuntime,
+    work: impl FnOnce() -> Result<T, RootOpError> + Send + 'static,
+) -> Response<KernelBody> {
+    match runtime.blocking(work).await {
+        Ok(Ok(value)) => json_ok_response(&value, false),
+        Ok(Err(error)) => root_failure(error),
+        Err(_) => failure_response(
+            Failure::new(ErrorCode::KernelInternalError, "worker join failed", None),
+            None,
+            None,
+            true,
+        ),
+    }
+}
+
 async fn handle_control(
-    ctrl: ControlMethod,
+    ctrl: &str,
     req: Request<Incoming>,
     runtime: Arc<KernelRuntime>,
+    target: &str,
 ) -> Response<KernelBody> {
     // Acquire per-class concurrency permit (ping has a dedicated reserved probe slot).
     let _permit = match ctrl {
-        ControlMethod::KernelPing => {
-            match Arc::clone(&runtime.budgets.short_control).try_acquire_owned() {
+        "kernel.ping" => match Arc::clone(&runtime.budgets.short_control).try_acquire_owned() {
+            Ok(p) => p,
+            Err(_) => match Arc::clone(&runtime.budgets.ping_slot).try_acquire_owned() {
                 Ok(p) => p,
-                Err(_) => match Arc::clone(&runtime.budgets.ping_slot).try_acquire_owned() {
-                    Ok(p) => p,
-                    Err(_) => {
-                        return failure_response(
-                            Failure::new(ErrorCode::KernelBusy, "probe slot saturated", None),
-                            None,
-                            None,
-                            false,
-                        );
-                    }
-                },
-            }
-        }
-        ControlMethod::ContentCommit
-        | ControlMethod::SessionStart
-        | ControlMethod::SessionRequest
-        | ControlMethod::TrustInstall
-        | ControlMethod::TrustApply => {
+                Err(_) => {
+                    return failure_response(
+                        Failure::new(ErrorCode::KernelBusy, "probe slot saturated", None),
+                        None,
+                        None,
+                        false,
+                    );
+                }
+            },
+        },
+        "root.create" | "root.renew" | "root.delete" | "content.commit" | "session.start"
+        | "session.request" | "trust.install" | "trust.apply" => {
             match Arc::clone(&runtime.budgets.slow_ops).try_acquire_owned() {
                 Ok(p) => p,
                 Err(_) => {
@@ -1045,83 +1207,86 @@ async fn handle_control(
         }
     };
 
+    let params = match v2::request("POST", target, Some(&body)) {
+        Ok(request) => request.params,
+        Err(error) => return failure_response(route_failure(&error), error.allow, None, true),
+    };
     match ctrl {
-        ControlMethod::KernelPing => {
-            let _: Empty = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
-            json_ok_response(&Empty {}, false)
-        }
-        ControlMethod::KernelInspect => {
-            let _: Empty = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
-            let store = Arc::clone(&runtime.store);
-            let head = match runtime.blocking(move || store.head()).await {
-                Ok(Ok(h)) => h,
-                Ok(Err(e)) => return failure_response(e.into_failure(), None, None, false),
-                Err(_) => {
-                    return failure_response(
-                        Failure::new(ErrorCode::KernelInternalError, "worker join failed", None),
-                        None,
-                        None,
-                        false,
-                    );
-                }
-            };
-            let info = KernelInfo {
-                head_cid: head.head_cid,
-                cursor: head.cursor,
-                abi_version: SemVer::parse(ABI_VERSION).expect("valid ABI_VERSION"),
+        "kernel.ping" => json_ok_response(&Empty {}, false),
+        "kernel.inspect" => json_ok_response(
+            &v2::KernelInfo {
+                abi_version: SemVer::parse(v2::ABI_VERSION).expect("valid ABI version"),
                 implementation: ImplementationInfo {
-                    name: "ipab-kernel".to_string(),
+                    name: "ipab-kernel".to_owned(),
                     version: SemVer::parse(env!("CARGO_PKG_VERSION")).expect("valid crate version"),
                 },
                 device_id: runtime.device_id.clone(),
-            };
-            json_ok_response(&info, false)
-        }
-        ControlMethod::ContentInspect => {
-            let parsed: ContentInspectRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+                cursor: runtime.events.current_cursor(),
+            },
+            false,
+        ),
+        "root.create" => {
+            let parsed: RootCreate = params_as!(params);
             let store = Arc::clone(&runtime.store);
-            match runtime.blocking(move || store.inspect(&parsed)).await {
-                Ok(Ok(resp)) => json_ok_response(&resp, false),
-                Ok(Err(e)) => failure_response(e.into_failure(), None, None, false),
-                Err(_) => failure_response(
-                    Failure::new(ErrorCode::KernelInternalError, "worker join failed", None),
-                    None,
-                    None,
-                    false,
-                ),
-            }
+            root_work(&runtime, move || {
+                store
+                    .root_create(parsed.initial_cid.as_ref(), parsed.ttl_ms)
+                    .map(root_snapshot)
+            })
+            .await
         }
-        ControlMethod::ContentList => {
-            let parsed: ContentListRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "root.inspect" => {
+            let parsed: RootId = params_as!(params);
             let store = Arc::clone(&runtime.store);
-            match runtime.blocking(move || store.list(&parsed)).await {
-                Ok(Ok(resp)) => json_ok_response(&resp, false),
-                Ok(Err(e)) => failure_response(e.into_failure(), None, None, false),
-                Err(_) => failure_response(
-                    Failure::new(ErrorCode::KernelInternalError, "worker join failed", None),
-                    None,
-                    None,
-                    false,
-                ),
-            }
+            root_work(&runtime, move || {
+                store.root_inspect(&parsed.root_id).map(root_snapshot)
+            })
+            .await
         }
-        ControlMethod::ContentProbe => {
-            let parsed: ContentProbeRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "root.list" => {
+            let store = Arc::clone(&runtime.store);
+            root_work(&runtime, move || {
+                let list = store.root_list()?;
+                let roots: Vec<_> = list.roots.into_iter().map(|root| json!({
+                    "rootId": root.root_id, "headCid": root.head_cid, "expiresAt": root.expires_at,
+                })).collect();
+                Ok(json!({"roots": roots, "cursor": list.cursor}))
+            })
+            .await
+        }
+        "root.renew" => {
+            let parsed: RootRenew = params_as!(params);
+            let store = Arc::clone(&runtime.store);
+            root_work(&runtime, move || {
+                store
+                    .root_renew(&parsed.root_id, parsed.ttl_ms)
+                    .map(root_snapshot)
+            })
+            .await
+        }
+        "root.delete" => {
+            let parsed: RootId = params_as!(params);
+            let store = Arc::clone(&runtime.store);
+            root_work(&runtime, move || {
+                store.root_delete(&parsed.root_id).map(|()| Empty {})
+            })
+            .await
+        }
+        "content.inspect" => {
+            let parsed: v2::ContentInspectRequest = params_as!(params);
+            let store = Arc::clone(&runtime.store);
+            root_work(&runtime, move || store.inspect_target(&parsed.target)).await
+        }
+        "content.list" => {
+            let parsed: v2::ContentListRequest = params_as!(params);
+            let store = Arc::clone(&runtime.store);
+            root_work(&runtime, move || {
+                store.list_target(&parsed.target, parsed.after.as_deref(), parsed.limit)
+            })
+            .await
+        }
+        "content.probe" => {
+            let parsed: ContentProbeRequest = params_as!(params);
             let store = Arc::clone(&runtime.store);
             match runtime.blocking(move || store.probe(&parsed)).await {
                 Ok(Ok(resp)) => json_ok_response(&resp, false),
@@ -1134,35 +1299,26 @@ async fn handle_control(
                 ),
             }
         }
-        ControlMethod::ContentCommit => {
-            let parsed: ContentCommitRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "content.commit" => {
+            let parsed: v2::ContentCommitRequest = params_as!(params);
             let store = Arc::clone(&runtime.store);
-            match runtime.blocking(move || store.commit(&parsed)).await {
-                Ok(Ok(outcome)) => {
-                    let resp = ContentCommitResponse {
-                        previous_head: outcome.previous_head,
-                        head_cid: outcome.head_cid,
-                        cursor: outcome.cursor,
-                    };
-                    json_ok_response(&resp, false)
-                }
-                Ok(Err(e)) => failure_response(e.into_failure(), None, None, false),
-                Err(_) => failure_response(
-                    Failure::new(ErrorCode::KernelInternalError, "worker join failed", None),
-                    None,
-                    None,
-                    false,
-                ),
-            }
+            root_work(&runtime, move || {
+                let outcome = store.commit_root(RootCommit {
+                    root_id: &parsed.root_id,
+                    expected_head: parsed.expected_head.as_ref(),
+                    changes: &parsed.changes,
+                })?;
+                Ok(v2::ContentCommitResponse {
+                    root_id: outcome.root_id,
+                    previous_head: outcome.previous_head,
+                    head_cid: outcome.head_cid,
+                    cursor: outcome.cursor,
+                })
+            })
+            .await
         }
-        ControlMethod::SessionStart => {
-            let parsed: SessionStartRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "session.start" => {
+            let parsed: SessionStartRequest = params_as!(params);
             let Some(sessions) = &runtime.sessions else {
                 return failure_response(
                     Failure::new(
@@ -1180,11 +1336,8 @@ async fn handle_control(
                 Err(e) => failure_response(e.into_failure(), None, None, false),
             }
         }
-        ControlMethod::SessionInspect => {
-            let parsed: SessionInspectRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "session.inspect" => {
+            let parsed: SessionInspectRequest = params_as!(params);
             let Some(sessions) = &runtime.sessions else {
                 return failure_response(
                     Failure::new(ErrorCode::SessionNotFound, "session not found", None),
@@ -1198,11 +1351,8 @@ async fn handle_control(
                 Err(e) => failure_response(e.into_failure(), None, None, false),
             }
         }
-        ControlMethod::SessionList => {
-            let parsed: SessionListRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "session.list" => {
+            let parsed: SessionListRequest = params_as!(params);
             let Some(sessions) = &runtime.sessions else {
                 return failure_response(
                     Failure::new(ErrorCode::KernelInternalError, "no session manager", None),
@@ -1216,11 +1366,8 @@ async fn handle_control(
                 Err(e) => failure_response(e.into_failure(), None, None, false),
             }
         }
-        ControlMethod::SessionStop => {
-            let parsed: SessionStopRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "session.stop" => {
+            let parsed: SessionStopRequest = params_as!(params);
             let Some(sessions) = &runtime.sessions else {
                 return failure_response(
                     Failure::new(ErrorCode::SessionNotFound, "session not found", None),
@@ -1234,11 +1381,8 @@ async fn handle_control(
                 Err(e) => failure_response(e.into_failure(), None, None, false),
             }
         }
-        ControlMethod::SessionKill => {
-            let parsed: SessionKillRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "session.kill" => {
+            let parsed: SessionKillRequest = params_as!(params);
             let Some(sessions) = &runtime.sessions else {
                 return failure_response(
                     Failure::new(ErrorCode::SessionNotFound, "session not found", None),
@@ -1252,11 +1396,8 @@ async fn handle_control(
                 Err(e) => failure_response(e.into_failure(), None, None, false),
             }
         }
-        ControlMethod::SessionRequest => {
-            let parsed: SessionRequestParams = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "session.request" => {
+            let parsed: SessionRequestParams = params_as!(params);
             let Some(sessions) = &runtime.sessions else {
                 return failure_response(
                     Failure::new(ErrorCode::SessionNotFound, "session not found", None),
@@ -1270,11 +1411,8 @@ async fn handle_control(
                 Err(e) => failure_response(e.into_failure(), None, None, false),
             }
         }
-        ControlMethod::SessionNotify => {
-            let parsed: SessionNotifyRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "session.notify" => {
+            let parsed: SessionNotifyRequest = params_as!(params);
             let Some(sessions) = &runtime.sessions else {
                 return failure_response(
                     Failure::new(ErrorCode::SessionNotFound, "session not found", None),
@@ -1288,11 +1426,8 @@ async fn handle_control(
                 Err(e) => failure_response(e.into_failure(), None, None, false),
             }
         }
-        ControlMethod::SessionReadLogs => {
-            let parsed: SessionReadLogsRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "session.readLogs" => {
+            let parsed: SessionReadLogsRequest = params_as!(params);
             let Some(sessions) = &runtime.sessions else {
                 return failure_response(
                     Failure::new(ErrorCode::SessionNotFound, "session not found", None),
@@ -1306,11 +1441,7 @@ async fn handle_control(
                 Err(e) => failure_response(e.into_failure(), None, None, false),
             }
         }
-        ControlMethod::TrustInspect => {
-            let _: Empty = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "trust.inspect" => {
             let trust = Arc::clone(&runtime.trust);
             match runtime.blocking(move || trust.inspect()).await {
                 Ok(Ok(auth)) => json_ok_response(&auth, false),
@@ -1323,11 +1454,8 @@ async fn handle_control(
                 ),
             }
         }
-        ControlMethod::TrustInstall => {
-            let parsed: TrustInstallRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "trust.install" => {
+            let parsed: TrustInstallRequest = params_as!(params);
             let trust = Arc::clone(&runtime.trust);
             match runtime.blocking(move || trust.install(&parsed)).await {
                 Ok(Ok(auth)) => json_ok_response(&auth, false),
@@ -1340,11 +1468,8 @@ async fn handle_control(
                 ),
             }
         }
-        ControlMethod::TrustEvaluate => {
-            let parsed: TrustEvaluateRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "trust.evaluate" => {
+            let parsed: TrustEvaluateRequest = params_as!(params);
             let trust = Arc::clone(&runtime.trust);
             match runtime.blocking(move || trust.evaluate(&parsed)).await {
                 Ok(Ok(verdict)) => json_ok_response(&verdict, false),
@@ -1357,11 +1482,8 @@ async fn handle_control(
                 ),
             }
         }
-        ControlMethod::TrustApply => {
-            let parsed: TrustApplyRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "trust.apply" => {
+            let parsed: TrustApplyRequest = params_as!(params);
             let trust = Arc::clone(&runtime.trust);
             match runtime.blocking(move || trust.apply(&parsed)).await {
                 Ok(Ok(resp)) => json_ok_response(&resp, false),
@@ -1374,11 +1496,8 @@ async fn handle_control(
                 ),
             }
         }
-        ControlMethod::TrustList => {
-            let parsed: TrustListRequest = match from_slice_strict(&body) {
-                Ok(v) => v,
-                Err(e) => return failure_response(e.into_failure(), None, None, false),
-            };
+        "trust.list" => {
+            let parsed: TrustListRequest = params_as!(params);
             let trust = Arc::clone(&runtime.trust);
             match runtime.blocking(move || trust.list(&parsed)).await {
                 Ok(Ok(ev)) => json_ok_response(&ev, false),
@@ -1391,6 +1510,7 @@ async fn handle_control(
                 ),
             }
         }
+        _ => unreachable!("v2 control route"),
     }
 }
 
@@ -1547,11 +1667,8 @@ fn validate_bodyless_get(headers: &http::HeaderMap) -> Result<(), Failure> {
 async fn handle_file_download(
     req: Request<Incoming>,
     runtime: Arc<KernelRuntime>,
+    params: Value,
 ) -> Response<KernelBody> {
-    if let Err(f) = validate_bodyless_get(req.headers()) {
-        return failure_response(f, None, None, true);
-    }
-
     let permit = match Arc::clone(&runtime.budgets.data_streams).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1564,10 +1681,7 @@ async fn handle_file_download(
         }
     };
 
-    let target = match parse_get_target_query(req.uri().query().unwrap_or("")) {
-        Ok(t) => t,
-        Err(e) => return failure_response(e.into_failure(), None, None, true),
-    };
+    let target: v2::Target = params_as!(params);
 
     let mut range_vals = req.headers().get_all(RANGE).iter();
     let range = match (range_vals.next(), range_vals.next()) {
@@ -1609,33 +1723,31 @@ async fn handle_file_download(
 
     // Pin snapshot & inspect target metadata before sending success headers.
     let store = Arc::clone(&runtime.store);
-    let target_clone = target.clone();
     let range_clone = range.clone();
     let prepared = runtime
         .blocking(move || {
-            let (root_cid, pin) = store.pin_snapshot(target_clone.root.as_ref())?;
-            let insp = store.inspect(&ContentInspectRequest {
-                target: Target {
-                    root: Some(root_cid.clone()),
-                    path: target_clone.path,
-                },
+            let captured = store.capture(&target)?;
+            let insp = store.inspect_target(&v2::Target::Cid {
+                cid: captured.cid().clone(),
+                path: IpabPath::parse("/").expect("root path"),
             })?;
             let total_len = match insp.node {
                 Node::File { size } | Node::Block { size, .. } => size.get(),
                 Node::Directory { .. } | Node::Bundle { .. } => {
                     return Err(ipab_store::error::StoreError::wrong_kind(
                         "target is a directory or bundle, not a file or raw block",
-                    ));
+                    )
+                    .into());
                 }
             };
             let resolution = resolve_range(range_clone.as_ref(), total_len);
-            Ok((root_cid, insp.cid, pin, resolution))
+            Ok((captured, resolution))
         })
         .await;
 
-    let (root_cid, node_cid, pin, resolution) = match prepared {
+    let (captured, resolution) = match prepared {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => return failure_response(e.into_failure(), None, None, true),
+        Ok(Err(e)) => return root_failure(e),
         Err(_) => {
             return failure_response(
                 Failure::new(
@@ -1666,22 +1778,14 @@ async fn handle_file_download(
     let status = StatusCode::from_u16(resolution.http_status()).unwrap_or(StatusCode::OK);
     let content_len = resolution.content_length().unwrap_or(0);
     let content_range = resolution.content_range_header();
+    let root_cid = captured.root_cid().clone();
+    let node_cid = captured.cid().clone();
     let etag = format!("\"{}\"", node_cid.as_str());
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_CHANNEL_DEPTH);
-    let store_stream = Arc::clone(&runtime.store);
-    let node_cid_stream = node_cid.clone();
+    let mut writer = ChannelWriter::for_download(tx.clone(), &runtime);
     runtime.blocking(move || {
-        let _pin = pin;
-        let mut writer = ChannelWriter::new(tx.clone());
-        let res = store_stream.download_file_to_writer(
-            &Target {
-                root: Some(node_cid_stream),
-                path: IpabPath::parse("/").expect("root path"),
-            },
-            range.as_ref(),
-            &mut writer,
-        );
+        let res = captured.download_to_writer(range.as_ref(), &mut writer);
         match res {
             Ok(_) => {
                 let _ = writer.flush();
@@ -1712,14 +1816,7 @@ async fn handle_file_download(
         .expect("valid file download response")
 }
 
-async fn handle_car_download(
-    req: Request<Incoming>,
-    runtime: Arc<KernelRuntime>,
-) -> Response<KernelBody> {
-    if let Err(f) = validate_bodyless_get(req.headers()) {
-        return failure_response(f, None, None, true);
-    }
-
+async fn handle_car_download(runtime: Arc<KernelRuntime>, params: Value) -> Response<KernelBody> {
     let permit = match Arc::clone(&runtime.budgets.data_streams).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1732,29 +1829,12 @@ async fn handle_car_download(
         }
     };
 
-    let target = match parse_get_target_query(req.uri().query().unwrap_or("")) {
-        Ok(t) => t,
-        Err(e) => return failure_response(e.into_failure(), None, None, true),
-    };
+    let target: v2::Target = params_as!(params);
 
     let store = Arc::clone(&runtime.store);
-    let target_clone = target.clone();
-    let prepared = runtime
-        .blocking(move || {
-            let (root_cid, pin) = store.pin_snapshot(target_clone.root.as_ref())?;
-            let insp = store.inspect(&ContentInspectRequest {
-                target: Target {
-                    root: Some(root_cid.clone()),
-                    path: target_clone.path,
-                },
-            })?;
-            Ok::<_, ipab_store::error::StoreError>((root_cid, insp.cid, pin))
-        })
-        .await;
-
-    let (root_cid, node_cid, pin) = match prepared {
+    let captured = match runtime.blocking(move || store.capture(&target)).await {
         Ok(Ok(v)) => v,
-        Ok(Err(e)) => return failure_response(e.into_failure(), None, None, true),
+        Ok(Err(e)) => return root_failure(e),
         Err(_) => {
             return failure_response(
                 Failure::new(ErrorCode::KernelInternalError, "CAR worker failed", None),
@@ -1765,19 +1845,12 @@ async fn handle_car_download(
         }
     };
 
+    let root_cid = captured.root_cid().clone();
+    let node_cid = captured.cid().clone();
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_CHANNEL_DEPTH);
-    let store_stream = Arc::clone(&runtime.store);
-    let node_cid_stream = node_cid.clone();
+    let mut writer = ChannelWriter::for_download(tx.clone(), &runtime);
     runtime.blocking(move || {
-        let _pin = pin;
-        let mut writer = ChannelWriter::new(tx.clone());
-        let res = store_stream.export_car_to_writer(
-            &Target {
-                root: Some(node_cid_stream),
-                path: IpabPath::parse("/").expect("root path"),
-            },
-            &mut writer,
-        );
+        let res = captured.export_to_writer(&mut writer);
         match res {
             Ok(_) => {
                 let _ = writer.flush();
@@ -1802,11 +1875,8 @@ async fn handle_car_download(
 async fn handle_events(
     req: Request<Incoming>,
     runtime: Arc<KernelRuntime>,
+    params: Value,
 ) -> Response<KernelBody> {
-    if let Err(f) = validate_bodyless_get(req.headers()) {
-        return failure_response(f, None, None, true);
-    }
-
     let permit = match Arc::clone(&runtime.budgets.subscriptions).try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1823,10 +1893,7 @@ async fn handle_events(
         }
     };
 
-    let query = match parse_event_subscription_query(req.uri().query().unwrap_or("")) {
-        Ok(q) => q,
-        Err(e) => return failure_response(e.into_failure(), None, None, true),
-    };
+    let query = params_as!(params);
 
     let last_event_id_header = HeaderName::from_static("last-event-id");
     let mut id_vals = req.headers().get_all(&last_event_id_header).iter();
@@ -1870,22 +1937,32 @@ async fn handle_events(
     let max_pending_bytes = runtime.config.subscriber_max_pending_bytes;
     let write_timeout = runtime.config.subscriber_write_timeout;
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(1);
+    let aborted = Arc::new(AtomicBool::new(false));
+    let stalled = aborted.clone();
 
     tokio::spawn(async move {
         loop {
             // Reserve the only slot before reading from the shared ring.
-            let Ok(Ok(slot)) = tokio::time::timeout(write_timeout, tx.reserve()).await else {
-                return;
+            let slot = match tokio::time::timeout(write_timeout, tx.reserve()).await {
+                Ok(Ok(slot)) => slot,
+                Ok(Err(_)) => return,
+                Err(_) => {
+                    stalled.store(true, Ordering::Release);
+                    return;
+                }
             };
             let frame = tokio::select! {
                 _ = tx.closed() => return,
                 frame = subscription.next_frame() => frame,
             };
-            let Some(frame) = frame else { return };
-            let Ok(formatted) = frame.format() else {
-                return;
+            let chunk = match frame {
+                Ok(Some(frame)) => frame.wire,
+                Ok(None) => return,
+                Err(err) => {
+                    slot.send(Err(err));
+                    return;
+                }
             };
-            let chunk = Bytes::from(formatted);
             if chunk.len() > max_pending_bytes {
                 slot.send(Err(io::Error::other("SSE pending byte limit exceeded")));
                 return;
@@ -1899,6 +1976,10 @@ async fn handle_events(
         .header(CONTENT_TYPE, MEDIA_TYPE_SSE)
         .header(CACHE_CONTROL, CACHE_CONTROL_NO_STORE)
         .header(CONNECTION, "close")
-        .body(KernelBody::stream(rx, Some(permit)))
+        .body(KernelBody::Stream {
+            rx,
+            _permit: Some(permit),
+            aborted: Some(aborted),
+        })
         .expect("valid SSE response")
 }

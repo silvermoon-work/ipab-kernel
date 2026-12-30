@@ -25,7 +25,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-pub use crate::events::{EventBus, EventRingConfig, EventSubscription, PublishedEvent};
+pub use crate::events::{EventBus, EventQuery, EventRingConfig, EventSubscription, PublishedEvent};
 pub use crate::ipc::{
     canonicalize_state_dir, compute_state_hash, derive_endpoint, harden_state_dir, Endpoint,
     IpcListener, StateDirLock,
@@ -43,6 +43,18 @@ pub use crate::wiring::{
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct StoreClockHook(pub Arc<dyn ipab_store::gc::Clock>);
+
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct DownloadBufferHook(pub Arc<dyn Fn(usize, usize, bool) + Send + Sync>);
+
+#[cfg(feature = "fault-injection")]
+impl std::fmt::Debug for DownloadBufferHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DownloadBufferHook(..)")
+    }
+}
 
 #[cfg(feature = "fault-injection")]
 impl std::fmt::Debug for StoreClockHook {
@@ -136,10 +148,13 @@ pub struct KernelConfig {
     #[cfg(feature = "fault-injection")]
     #[doc(hidden)]
     pub store_sweep_batch_size: Option<usize>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub download_buffer_hook: Option<DownloadBufferHook>,
 }
 
 impl KernelConfig {
-    /// Construct a [`KernelConfig`] with ABI 1.0.0 normative defaults.
+    /// Construct a [`KernelConfig`] with ABI 2.0.0 normative defaults.
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),
@@ -178,6 +193,8 @@ impl KernelConfig {
             store_old_head_grace: None,
             #[cfg(feature = "fault-injection")]
             store_sweep_batch_size: None,
+            #[cfg(feature = "fault-injection")]
+            download_buffer_hook: None,
         }
     }
 }

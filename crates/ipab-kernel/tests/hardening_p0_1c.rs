@@ -5,8 +5,9 @@ mod common;
 use std::time::{Duration, Instant};
 
 use ipab_kernel::{Endpoint, KernelConfig, KernelDaemon};
+use ipab_protocol::v2::KernelInfo;
 use ipab_protocol::{
-    to_string_canonical, Authority, Cid, Empty, ErrorCode, Id, KernelInfo, SessionListRequest,
+    to_string_canonical, Authority, Cid, Empty, ErrorCode, Id, SessionListRequest,
     SessionListResponse, SessionStartRequest, Snapshot, State, TrustApplyRequest,
     TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest, TrustInstallRequest, Verdict,
 };
@@ -18,7 +19,7 @@ const UNAPPROVED_APP_SCRIPT: &str = "// steady-unapproved-app\nprocess.exit(0);\
 const REQUEST_DEADLINE: Duration = Duration::from_secs(5);
 const BURST_APPLY_MUTATIONS: usize = 600;
 const BURST_INSTALL_MUTATIONS: usize = 600;
-const TRUST_QUERY: &str = "topics=trust.*&sessions=*";
+const TRUST_QUERY: &str = "topics=trust.*&sessions=*&roots=*";
 
 async fn connect(endpoint: &Endpoint) -> Result<common::SseClient, common::RawHttpResponse> {
     timeout(
@@ -110,10 +111,10 @@ async fn assert_eviction(
 
 async fn probe_launch(endpoint: &Endpoint, approved: &Cid, unapproved: &Cid, launch: bool) {
     let (_, auth, rej, ok) = tokio::join!(
-        post_control_bounded::<_, Empty>(endpoint, "/v1/kernel/ping", &Empty {}, REQUEST_DEADLINE),
+        post_control_bounded::<_, Empty>(endpoint, "/v2/kernel/ping", &Empty {}, REQUEST_DEADLINE),
         post_control_bounded::<_, Authority>(
             endpoint,
-            "/v1/trust/inspect",
+            "/v2/trust/inspect",
             &Empty {},
             REQUEST_DEADLINE
         ),
@@ -172,13 +173,13 @@ async fn post_session_start_bounded(
         deadline,
         common::post_raw(
             endpoint,
-            "/v1/session/start",
+            "/v2/session/start",
             "application/json",
             body.as_bytes(),
         ),
     )
     .await
-    .unwrap_or_else(|_| panic!("POST /v1/session/start exceeded bounded deadline ({deadline:?})"))
+    .unwrap_or_else(|_| panic!("POST /v2/session/start exceeded bounded deadline ({deadline:?})"))
 }
 
 async fn wait_for_no_running_sessions(endpoint: &Endpoint, deadline: Duration) {
@@ -186,7 +187,7 @@ async fn wait_for_no_running_sessions(endpoint: &Endpoint, deadline: Duration) {
     loop {
         let list: SessionListResponse = post_control_bounded(
             endpoint,
-            "/v1/session/list",
+            "/v2/session/list",
             &SessionListRequest {},
             REQUEST_DEADLINE,
         )
@@ -238,7 +239,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_apply_burst_without_bl
     let boot_id = running.boot_id().to_string();
 
     let info: KernelInfo =
-        post_control_bounded(&endpoint, "/v1/kernel/inspect", &Empty {}, REQUEST_DEADLINE).await;
+        post_control_bounded(&endpoint, "/v2/kernel/inspect", &Empty {}, REQUEST_DEADLINE).await;
     let local_device: Id = info.device_id;
 
     // Upload three real executable Node bundles:
@@ -261,7 +262,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_apply_burst_without_bl
     let roster = keys.sign_roster(1, 1, &[(&local_device, &keys.device_jwk)]);
     let auth: Authority = post_control_bounded(
         &endpoint,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster },
         REQUEST_DEADLINE,
     )
@@ -279,7 +280,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_apply_burst_without_bl
     );
     let steady_resp: TrustApplyResponse = post_control_bounded(
         &endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: approve_steady,
         },
@@ -289,7 +290,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_apply_burst_without_bl
     assert!(steady_resp.changed);
     let base_revision = 2u64;
 
-    // Connect TWO SSE subscribers to `GET /v1/events?topics=trust.*&sessions=*`:
+    // Connect TWO SSE subscribers to `GET /v2/events?topics=trust.*&sessions=*&roots=*`:
     // 1. Stalled subscriber: reads HTTP 200 + initial checkpoint, then performs ZERO reads.
     let mut stalled = connect(&endpoint).await.expect("stalled SSE 200");
     let stalled_initial_seq = checkpoint(&mut stalled, &boot_id).await;
@@ -352,7 +353,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_apply_burst_without_bl
         let decision = if i % 2 == 0 {
             let verdict: Verdict = post_control_bounded(
                 &endpoint,
-                "/v1/trust/evaluate",
+                "/v2/trust/evaluate",
                 &TrustEvaluateRequest {
                     app_cid: burst_app_cid.clone(),
                     device_id: local_device.clone(),
@@ -377,7 +378,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_apply_burst_without_bl
 
         let resp: TrustApplyResponse = post_control_bounded(
             &endpoint,
-            "/v1/trust/apply",
+            "/v2/trust/apply",
             &TrustApplyRequest { decision },
             REQUEST_DEADLINE,
         )
@@ -425,7 +426,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_apply_burst_without_bl
     // 2. Apply one final approve (counter = BURST_APPLY_MUTATIONS + 1) -> must authorize 200 OK.
     let post_verdict: Verdict = post_control_bounded(
         &endpoint,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: burst_app_cid.clone(),
             device_id: local_device.clone(),
@@ -443,7 +444,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_apply_burst_without_bl
     );
     let final_apply: TrustApplyResponse = post_control_bounded(
         &endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: final_approve,
         },
@@ -534,14 +535,14 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_install_burst_without_
     let boot_id = running.boot_id().to_string();
 
     let info: KernelInfo =
-        post_control_bounded(&endpoint, "/v1/kernel/inspect", &Empty {}, REQUEST_DEADLINE).await;
+        post_control_bounded(&endpoint, "/v2/kernel/inspect", &Empty {}, REQUEST_DEADLINE).await;
     let local_device: Id = info.device_id;
 
     // Initial roster install (gen=1, epoch=1, rev=1).
     let r1 = keys.sign_roster(1, 1, &[(&local_device, &keys.device_jwk)]);
     let _: Authority = post_control_bounded(
         &endpoint,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r1 },
         REQUEST_DEADLINE,
     )
@@ -598,7 +599,7 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_install_burst_without_
         let req = TrustInstallRequest { roster };
         let install = post_control_bounded::<_, Authority>(
             &endpoint,
-            "/v1/trust/install",
+            "/v2/trust/install",
             &req,
             REQUEST_DEADLINE,
         );
@@ -607,13 +608,13 @@ async fn p0_1c_stalled_sse_subscriber_evicted_under_trust_install_burst_without_
                 install,
                 post_control_bounded::<_, Empty>(
                     &endpoint,
-                    "/v1/kernel/ping",
+                    "/v2/kernel/ping",
                     &Empty {},
                     REQUEST_DEADLINE
                 ),
                 post_control_bounded::<_, Authority>(
                     &endpoint,
-                    "/v1/trust/inspect",
+                    "/v2/trust/inspect",
                     &Empty {},
                     REQUEST_DEADLINE
                 )

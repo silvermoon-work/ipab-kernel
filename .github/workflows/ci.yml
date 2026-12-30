@@ -35,7 +35,7 @@ jobs:
       - name: Run workspace tests and require seven non-empty native suites
         shell: bash
         run: |
-          cargo test --workspace --color never 2>&1 | tee cargo-test.log
+          cargo test --workspace --no-fail-fast --color never 2>&1 | tee cargo-test.log
           awk '
             /Running tests[\/\\]suite[1-7]_/ {
               match($0, /suite[1-7]_/)
@@ -54,4 +54,24 @@ jobs:
             }
           ' cargo-test.log
       - run: npm run typecheck
-      - run: npm test
+      # K4 is v2-only; until K7, preserve the v1 SDK's success tests against K3.
+      - uses: actions/checkout@v7
+        with:
+          ref: 6cb2a266a20bb8bf7434a93ea37e78d71b7b2da2
+          path: target/k3-baseline
+      - name: Build K3 and run the existing v1 SDK and subprocess callback regressions
+        shell: bash
+        run: |
+          baseline="$PWD/target/k3-baseline"
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=".exe"; fi
+          (
+            cd "$baseline"
+            cargo build -p ipab-kernel
+            npm install --omit=optional --no-package-lock --no-audit --no-fund
+            npm run build
+            cargo test -p ipab-conformance --test suite8_p1_consumer_integration p1_xr_01_endpoint_isolation_and_unique_env_injection
+          )
+          legacy="$baseline/target/debug/ipab-kernel$suffix"
+          if [[ "$RUNNER_OS" == Windows ]]; then legacy="$(cygpath -w "$legacy")"; fi
+          IPAB_KERNEL_BIN="$legacy" npm test

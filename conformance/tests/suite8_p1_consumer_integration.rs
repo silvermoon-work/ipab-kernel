@@ -30,12 +30,14 @@ use common::{
     upload_and_commit_node_bundle, workspace_root, DaemonProcess, SpawnOptions, SseClient,
     SseEvent, TestTrustFixture, WorkspaceTempDir,
 };
+use ipab_protocol::v2::{
+    ContentCommitRequest, ContentCommitResponse, ContentInspectRequest, KernelInfo, Target,
+};
 use ipab_protocol::{
-    from_slice_strict, to_string_canonical, Authority, Bytes, Change, Cid, Condition,
-    ContentCommitRequest, ContentCommitResponse, ContentInspectRequest, Cursor, Empty, ErrorCode,
-    Evidence, Id, Inspection, KernelInfo, Node, Path as IpabPath, Payload, Receipt,
+    from_slice_strict, to_string_canonical, Authority, Bytes, Change, Cid, Condition, Cursor,
+    Empty, ErrorCode, Evidence, Id, Inspection, Node, Path as IpabPath, Payload, Receipt,
     SessionIdRequest, SessionListResponse, SessionRequestParams, SessionStartRequest, Signed,
-    Snapshot, State, Target, TrustApplyRequest, TrustApplyResponse, TrustChangedEvent,
+    Snapshot, State, TrustApplyRequest, TrustApplyResponse, TrustChangedEvent,
     TrustEvaluateRequest, TrustInstallRequest, TrustListRequest, UInt, Verdict, U64,
 };
 
@@ -230,7 +232,7 @@ async fn wait_for_session_exited(sock: &Path, session_id: &Id, timeout: Duration
     loop {
         let snap: Snapshot = post_control(
             sock,
-            "/v1/session/inspect",
+            "/v2/session/inspect",
             &SessionIdRequest {
                 session_id: session_id.clone(),
             },
@@ -253,7 +255,7 @@ async fn wait_for_session_exited(sock: &Path, session_id: &Id, timeout: Duration
 async fn send_session_request(sock: &Path, session_id: &Id, body: &serde_json::Value) -> Payload {
     post_control(
         sock,
-        "/v1/session/request",
+        "/v2/session/request",
         &SessionRequestParams {
             session_id: session_id.clone(),
             payload: make_payload(body),
@@ -264,13 +266,14 @@ async fn send_session_request(sock: &Path, session_id: &Id, body: &serde_json::V
 }
 
 async fn commit_file(sock: &Path, path: &str, bytes: &[u8]) -> ContentCommitResponse {
-    let rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", bytes)
+    let rec: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", bytes)
         .await
         .json();
     post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse(path).unwrap(),
@@ -292,7 +295,7 @@ async fn approve_app_global(
 ) {
     let v: Verdict = post_control(
         sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: device_id.clone(),
@@ -309,7 +312,7 @@ async fn approve_app_global(
     );
     let resp: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: approve },
     )
     .await;
@@ -333,17 +336,17 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
             .await;
     let sock = daemon.socket_path();
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let boot = info.cursor.boot().to_string();
     let dev_a = info.device_id.clone();
     let dev_b = Id::parse("22222222-2222-4222-8222-222222222222").unwrap();
 
-    let app_rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"app")
+    let app_rec: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"app")
         .await
         .json();
     let app_cid = app_rec.cid;
 
-    let mut sse = SseClient::connect(sock, "topics=*&sessions=*", None)
+    let mut sse = SseClient::connect(sock, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
     let init_cp = sse.next_event(Duration::from_secs(3)).await.unwrap();
@@ -409,8 +412,8 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     let r1 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
     let install_r1 = TrustInstallRequest { roster: r1 };
     let (a1, a2): (Authority, Authority) = tokio::join!(
-        post_control(sock, "/v1/trust/install", &install_r1),
-        post_control(sock, "/v1/trust/install", &install_r1),
+        post_control(sock, "/v2/trust/install", &install_r1),
+        post_control(sock, "/v2/trust/install", &install_r1),
     );
     assert_eq!(a1, a2);
     let ev1 = sse.next_event(Duration::from_secs(3)).await.unwrap();
@@ -425,7 +428,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     );
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r2.clone() },
     )
     .await;
@@ -437,7 +440,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     let r3 = fixture.sign_roster(4, 3, &[(&dev_a, &fixture.hot_a.jwk)]);
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r3.clone() },
     )
     .await;
@@ -450,8 +453,8 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     let appr10 = fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 10, &empty_barrier);
     let req_appr10 = TrustApplyRequest { decision: appr10 };
     let (res1, res2): (TrustApplyResponse, TrustApplyResponse) = tokio::join!(
-        post_control(sock, "/v1/trust/apply", &req_appr10),
-        post_control(sock, "/v1/trust/apply", &req_appr10),
+        post_control(sock, "/v2/trust/apply", &req_appr10),
+        post_control(sock, "/v2/trust/apply", &req_appr10),
     );
     assert_ne!(
         res1.changed, res2.changed,
@@ -465,7 +468,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     let rev1 = fixture.sign_revoke(&fixture.hot_a, 3, &app_cid, None, 1);
     let rev_resp: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: rev1 },
     )
     .await;
@@ -478,7 +481,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     let appr11 = fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 11, &empty_barrier);
     let appr11_resp: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: appr11.clone(),
         },
@@ -487,7 +490,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     assert!(appr11_resp.changed);
     let v_still_untrusted: Verdict = post_control(
         sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: dev_a.clone(),
@@ -503,13 +506,13 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     //    rollback conflict, TAMPERED signature bits, and NON-MEMBER issuer -> ZERO trust.changed events.
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r3 },
     )
     .await;
     let dup_apply: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: appr11 },
     )
     .await;
@@ -518,7 +521,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     let lower_counter = fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 5, &empty_barrier);
     let lower_resp: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: lower_counter,
         },
@@ -528,7 +531,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
 
     let rollback = post_raw(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         "application/json",
         to_string_canonical(&TrustInstallRequest { roster: r2 })
             .unwrap()
@@ -542,7 +545,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     let tampered_sig = tamper_jws_signature(&valid_fresh);
     let tampered_resp = post_raw(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         "application/json",
         to_string_canonical(&TrustApplyRequest {
             decision: tampered_sig,
@@ -561,7 +564,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     let non_member_issuer = fixture.sign_revoke(&fixture.hot_b, 3, &app_cid, None, 99);
     let non_member_resp = post_raw(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         "application/json",
         to_string_canonical(&TrustApplyRequest {
             decision: non_member_issuer,
@@ -598,7 +601,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
     // Revision at quiescent point remains strictly 6.
     let evidence: Evidence = post_control(
         sock,
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid,
             device_id: None,
@@ -676,7 +679,7 @@ async fn p1_tru_01_02_03_trust_changed_semantics_silence_and_closed_payload() {
         .as_ref()
         .expect("preserved cursor")
         .to_string();
-    let mut resumed_sse = SseClient::connect(sock, "topics=*&sessions=*", Some(&resume_id))
+    let mut resumed_sse = SseClient::connect(sock, "topics=*&sessions=*&roots=*", Some(&resume_id))
         .await
         .expect("SSE reconnect with preserved cursor 200");
     let resumed_ev = resumed_sse
@@ -708,7 +711,7 @@ async fn p1_tru_04_05_consumer_recheck_kill_running_and_stopping_block_start_and
     .await;
     let sock = daemon.socket_path();
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let dev_a = info.device_id.clone();
     let dev_b = Id::parse("33333333-3333-4333-8333-333333333333").unwrap();
 
@@ -753,7 +756,7 @@ rl.on("line", (line) => {
     let r1 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r1 },
     )
     .await;
@@ -762,7 +765,7 @@ rl.on("line", (line) => {
 
     let sess_running: Snapshot = post_control(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: app_a_cid.clone(),
             argv: vec![],
@@ -771,7 +774,7 @@ rl.on("line", (line) => {
     .await;
     let sess_stopping: Snapshot = post_control(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: app_a_cid.clone(),
             argv: vec!["--ignore-stop".to_string()],
@@ -780,7 +783,7 @@ rl.on("line", (line) => {
     .await;
     let sess_unaffected: Snapshot = post_control(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: app_b_cid.clone(),
             argv: vec![],
@@ -820,7 +823,7 @@ rl.on("line", (line) => {
     assert!(is_pid_alive(pid_stopping));
     assert!(is_pid_alive(pid_unaffected));
 
-    let mut sse = SseClient::connect(sock, "topics=trust.changed&sessions=*", None)
+    let mut sse = SseClient::connect(sock, "topics=trust.changed&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
     let _ = sse.next_event(Duration::from_secs(3)).await.unwrap();
@@ -833,7 +836,7 @@ rl.on("line", (line) => {
     );
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r2 },
     )
     .await;
@@ -841,12 +844,12 @@ rl.on("line", (line) => {
     assert_eq!(expand_ev.event, "trust.changed");
 
     let list_after_expand: SessionListResponse =
-        post_control(sock, "/v1/session/list", &Empty {}).await;
+        post_control(sock, "/v2/session/list", &Empty {}).await;
     for proc in &list_after_expand.processes {
         if !matches!(proc.state, State::Exited { .. }) {
             let verdict: Verdict = post_control(
                 sock,
-                "/v1/trust/evaluate",
+                "/v2/trust/evaluate",
                 &TrustEvaluateRequest {
                     app_cid: proc.app_cid.clone(),
                     device_id: dev_a.clone(),
@@ -869,7 +872,7 @@ rl.on("line", (line) => {
     let stop_t0 = Instant::now();
     let stopping_snap: Snapshot = post_control(
         sock,
-        "/v1/session/stop",
+        "/v2/session/stop",
         &SessionIdRequest {
             session_id: sess_stopping.process.session_id.clone(),
         },
@@ -886,7 +889,7 @@ rl.on("line", (line) => {
     let rev_a = fixture.sign_revoke(&fixture.hot_a, 1, &app_a_cid, None, 1);
     let rev_resp: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: rev_a },
     )
     .await;
@@ -896,7 +899,7 @@ rl.on("line", (line) => {
     assert_eq!(rev_ev.event, "trust.changed");
 
     // Simulated L1 Host consumer recheck loop across ALL non-terminal sessions (Running + Stopping).
-    let active_list: SessionListResponse = post_control(sock, "/v1/session/list", &Empty {}).await;
+    let active_list: SessionListResponse = post_control(sock, "/v2/session/list", &Empty {}).await;
     let mut killed_ids = Vec::new();
     for proc in &active_list.processes {
         if matches!(proc.state, State::Running | State::Stopping) {
@@ -913,7 +916,7 @@ rl.on("line", (line) => {
             }
             let verdict: Verdict = post_control(
                 sock,
-                "/v1/trust/evaluate",
+                "/v2/trust/evaluate",
                 &TrustEvaluateRequest {
                     app_cid: proc.app_cid.clone(),
                     device_id: dev_a.clone(),
@@ -923,7 +926,7 @@ rl.on("line", (line) => {
             if !verdict.trusted {
                 let _: Snapshot = post_control(
                     sock,
-                    "/v1/session/kill",
+                    "/v2/session/kill",
                     &SessionIdRequest {
                         session_id: proc.session_id.clone(),
                     },
@@ -974,7 +977,7 @@ rl.on("line", (line) => {
     // Subsequent session.start for revoked App A must be rejected with 403 trust.untrusted.
     let start_revoked = post_raw(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         "application/json",
         to_string_canonical(&SessionStartRequest {
             app_cid: app_a_cid,
@@ -993,7 +996,7 @@ rl.on("line", (line) => {
     // Unaffected App B remains Running, alive, and responsive.
     let unaffected_snap: Snapshot = post_control(
         sock,
-        "/v1/session/inspect",
+        "/v2/session/inspect",
         &SessionIdRequest {
             session_id: sess_unaffected.process.session_id.clone(),
         },
@@ -1012,7 +1015,7 @@ rl.on("line", (line) => {
     // Clean up App B.
     let _: Snapshot = post_control(
         sock,
-        "/v1/session/kill",
+        "/v2/session/kill",
         &SessionIdRequest {
             session_id: sess_unaffected.process.session_id,
         },
@@ -1042,7 +1045,7 @@ async fn p1_rec_02_03_04_reconnect_replay_reconcile_409_invalid_cursor_and_reboo
     .await;
     let sock = daemon.socket_path().to_path_buf();
 
-    let info0: KernelInfo = post_control(&sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info0: KernelInfo = post_control(&sock, "/v2/kernel/inspect", &Empty {}).await;
     let boot1 = info0.cursor.boot().to_string();
     let dev_a = info0.device_id.clone();
 
@@ -1062,7 +1065,7 @@ rl.on("line", (line) => {
     let r1 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
     let _: Authority = post_control(
         &sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r1 },
     )
     .await;
@@ -1070,7 +1073,7 @@ rl.on("line", (line) => {
 
     let started: Snapshot = post_control(
         &sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: app_cid.clone(),
             argv: vec![],
@@ -1090,7 +1093,7 @@ rl.on("line", (line) => {
     assert!(is_pid_alive(old_child_pid));
 
     // Subscribe SSE, capture last_cursor, then disconnect.
-    let mut sse = SseClient::connect(&sock, "topics=*&sessions=*", None)
+    let mut sse = SseClient::connect(&sock, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
     let cp0 = sse.next_event(Duration::from_secs(3)).await.unwrap();
@@ -1104,17 +1107,20 @@ rl.on("line", (line) => {
     let rev = fixture.sign_revoke(&fixture.hot_a, 1, &app_cid, None, 1);
     let rev_resp: TrustApplyResponse = post_control(
         &sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: rev },
     )
     .await;
     assert!(rev_resp.changed);
 
     // Branch A: Reconnect with valid Last-Event-ID -> replays strictly newer same-boot events without 409.
-    let mut reconnected =
-        SseClient::connect(&sock, "topics=*&sessions=*", Some(&last_cursor.to_string()))
-            .await
-            .expect("valid cursor replay 200");
+    let mut reconnected = SseClient::connect(
+        &sock,
+        "topics=*&sessions=*&roots=*",
+        Some(&last_cursor.to_string()),
+    )
+    .await
+    .expect("valid cursor replay 200");
     let ev_a = reconnected
         .next_event(Duration::from_secs(3))
         .await
@@ -1135,13 +1141,18 @@ rl.on("line", (line) => {
     assert!(cur_b.sequence().get() > cur_a.sequence().get());
 
     // Unconditional snapshot + full trust.evaluate reconciliation on reconnect (even without 409).
-    let snap_k: KernelInfo = post_control(&sock, "/v1/kernel/inspect", &Empty {}).await;
-    let snap_s: SessionListResponse = post_control(&sock, "/v1/session/list", &Empty {}).await;
+    let snap_k: ipab_protocol::v2::RootSnapshot = post_control(
+        &sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
+    let snap_s: SessionListResponse = post_control(&sock, "/v2/session/list", &Empty {}).await;
     assert_eq!(snap_k.head_cid, c_while_off.head_cid);
     assert_eq!(snap_s.processes.len(), 1);
     let verdict: Verdict = post_control(
         &sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: snap_s.processes[0].app_cid.clone(),
             device_id: dev_a.clone(),
@@ -1154,7 +1165,7 @@ rl.on("line", (line) => {
     // Branch B: Ahead cursor -> 409 events.invalidCursor before SSE, then rebuild from min watermark
     // with a REAL mutation occurring between kernel.inspect and session.list (distinct snapshot watermarks).
     let ahead_cursor = format!("{boot1}:999999");
-    let err_ahead = SseClient::connect(&sock, "topics=*&sessions=*", Some(&ahead_cursor))
+    let err_ahead = SseClient::connect(&sock, "topics=*&sessions=*&roots=*", Some(&ahead_cursor))
         .await
         .err()
         .expect("ahead cursor must reject with 409");
@@ -1165,11 +1176,11 @@ rl.on("line", (line) => {
     );
 
     // Step 1: Take kernel.inspect snapshot.
-    let rebuild_k: KernelInfo = post_control(&sock, "/v1/kernel/inspect", &Empty {}).await;
+    let rebuild_k: KernelInfo = post_control(&sock, "/v2/kernel/inspect", &Empty {}).await;
     // Step 2: Mutate content BETWEEN the two snapshot reads so their watermarks diverge.
     let gap_commit = commit_file(&sock, "/gap-between-snapshots.txt", b"gap").await;
     // Step 3: Take session.list snapshot at a strictly higher same-boot sequence.
-    let rebuild_s: SessionListResponse = post_control(&sock, "/v1/session/list", &Empty {}).await;
+    let rebuild_s: SessionListResponse = post_control(&sock, "/v2/session/list", &Empty {}).await;
     assert_eq!(rebuild_k.cursor.boot(), boot1.as_str());
     assert_eq!(rebuild_s.cursor.boot(), boot1.as_str());
     assert!(
@@ -1189,7 +1200,7 @@ rl.on("line", (line) => {
     assert_eq!(rebuild_s.processes.len(), 1);
     let post_409_verdict: Verdict = post_control(
         &sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: rebuild_s.processes[0].app_cid.clone(),
             device_id: dev_a.clone(),
@@ -1200,7 +1211,7 @@ rl.on("line", (line) => {
 
     let mut rebuilt_sse = SseClient::connect(
         &sock,
-        "topics=*&sessions=*",
+        "topics=*&sessions=*&roots=*",
         Some(&min_watermark.to_string()),
     )
     .await
@@ -1243,7 +1254,12 @@ rl.on("line", (line) => {
         saw_live,
         "rebuilt subscription from min watermark must converge onto subsequent live event"
     );
-    let converged_k: KernelInfo = post_control(&sock, "/v1/kernel/inspect", &Empty {}).await;
+    let converged_k: ipab_protocol::v2::RootSnapshot = post_control(
+        &sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(converged_k.head_cid, c_live.head_cid);
     assert_eq!(converged_k.cursor, c_live.cursor);
     drop(rebuilt_sse);
@@ -1251,7 +1267,7 @@ rl.on("line", (line) => {
     // Capture exact persistent trust evidence (revision + decision records) BEFORE restart.
     let evidence_before_reboot: Evidence = post_control(
         &sock,
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid: app_cid.clone(),
             device_id: None,
@@ -1283,17 +1299,18 @@ rl.on("line", (line) => {
     .await;
     let sock2 = daemon2.socket_path();
 
-    let info2: KernelInfo = post_control(sock2, "/v1/kernel/inspect", &Empty {}).await;
+    let info2: KernelInfo = post_control(sock2, "/v2/kernel/inspect", &Empty {}).await;
     assert_ne!(
         info2.cursor.boot(),
         boot1.as_str(),
         "restarted daemon must allocate a fresh boot UUID"
     );
 
-    let err_old_boot = SseClient::connect(sock2, "topics=*&sessions=*", Some(&old_boot_cursor))
-        .await
-        .err()
-        .expect("old boot cursor must reject with 409");
+    let err_old_boot =
+        SseClient::connect(sock2, "topics=*&sessions=*&roots=*", Some(&old_boot_cursor))
+            .await
+            .err()
+            .expect("old boot cursor must reject with 409");
     assert_eq!(err_old_boot.status, 409);
     assert_eq!(
         err_old_boot.failure().error.code,
@@ -1303,7 +1320,7 @@ rl.on("line", (line) => {
     // Persistent trust state, exact revision, and item-by-item decision records survive reboot.
     let verdict_after_reboot: Verdict = post_control(
         sock2,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: dev_a,
@@ -1313,7 +1330,7 @@ rl.on("line", (line) => {
     assert!(!verdict_after_reboot.trusted);
     let evidence_after_reboot: Evidence = post_control(
         sock2,
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid,
             device_id: None,
@@ -1332,7 +1349,7 @@ rl.on("line", (line) => {
     );
 
     // New boot does not resurrect old session.
-    let list2: SessionListResponse = post_control(sock2, "/v1/session/list", &Empty {}).await;
+    let list2: SessionListResponse = post_control(sock2, "/v2/session/list", &Empty {}).await;
     assert!(list2.processes.is_empty());
 }
 
@@ -1364,9 +1381,8 @@ async fn p1_xr_01_endpoint_isolation_and_unique_env_injection() {
     let sock_b = daemon_b.socket_path();
     assert_ne!(sock_a, sock_b);
 
-    // Shared real `@ipab/kernel-client` consumer callback helper used by BOTH the positive
-    // child-bundle branch and the negative unavailable-endpoint branch (constructed strictly from
-    // `process.env.IPAB_KERNEL_ENDPOINT` with no `stateDir` fallback).
+    // The v2 callback uses only the injected endpoint. The old SDK is exercised separately
+    // against this same live endpoint to demonstrate the intentional wire break.
     let client_dist = workspace_root()
         .join("packages")
         .join("kernel-client")
@@ -1383,16 +1399,44 @@ async fn p1_xr_01_endpoint_isolation_and_unique_env_injection() {
     let shared_consumer_fn = format!(
         r#"
 import {{ pathToFileURL }} from "node:url";
+import http from "node:http";
 
-async function runRealKernelClientConsumer(markerPath) {{
+function post(endpoint, path, input, media = "application/json") {{
+  const body = Buffer.isBuffer(input) ? input : Buffer.from(JSON.stringify(input));
+  return new Promise((resolve, reject) => {{
+    const req = http.request({{
+      socketPath: endpoint, path, method: "POST",
+      headers: {{ "Content-Type": media, "Content-Length": body.length }},
+    }}, async (res) => {{
+      try {{
+        const chunks = [];
+        for await (const chunk of res) chunks.push(chunk);
+        const value = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+        if (res.statusCode !== 200) throw new Error(value.error.code);
+        resolve(value);
+      }} catch (err) {{ reject(err); }}
+    }});
+    req.on("error", reject);
+    req.end(body);
+  }});
+}}
+
+async function runV2Consumer(markerPath, verifyLegacy = false) {{
   const endpoint = process.env.IPAB_KERNEL_ENDPOINT ?? "";
   const ipabKeys = Object.keys(process.env).filter((k) => k.startsWith("IPAB_")).sort();
-  const {{ KernelClient }} = await import(pathToFileURL({client_dist_json}).href);
-  const client = new KernelClient({{ endpoint }});
-  const inspected = await client.kernel.inspect();
-  const receipt = await client.uploadFile(Buffer.from("callback-marker-a"));
-  const committed = await client.content.commit({{
-    expectedHead: null,
+  let legacyCode;
+  if (verifyLegacy) {{
+    const {{ KernelClient }} = await import(pathToFileURL({client_dist_json}).href);
+    try {{
+      await new KernelClient({{ endpoint }}).kernel.inspect();
+    }} catch (err) {{
+      legacyCode = err.code;
+    }}
+  }}
+  const inspected = await post(endpoint, "/v2/kernel/inspect", {{}});
+  const receipt = await post(endpoint, "/v2/content/file", Buffer.from("callback-marker-a"), "application/octet-stream");
+  const committed = await post(endpoint, "/v2/content/commit", {{
+    rootId: "main", expectedHead: null,
     changes: [{{ kind: "bind", path: markerPath, cid: receipt.cid, expect: {{ kind: "any" }} }}],
   }});
   return {{
@@ -1400,6 +1444,7 @@ async function runRealKernelClientConsumer(markerPath) {{
     ipabKeys,
     callbackDeviceId: inspected.deviceId,
     callbackHeadCid: committed.headCid,
+    legacyCode,
   }};
 }}
 "#
@@ -1414,7 +1459,7 @@ rl.on("line", async (line) => {{
   if (!line.trim()) return;
   const msg = JSON.parse(line);
   if (msg.kind === "request") {{
-    const result = await runRealKernelClientConsumer("/child-callback-marker.txt");
+    const result = await runV2Consumer("/child-callback-marker.txt", true);
     const reply = Buffer.from(JSON.stringify(result)).toString("base64url");
     process.stdout.write(JSON.stringify({{ kind: "response", id: msg.id, payload: {{ data: reply }} }}) + "\n");
   }} else if (msg.kind === "stop") {{
@@ -1424,12 +1469,18 @@ rl.on("line", async (line) => {{
 "#
     );
     let app_cid = upload_and_commit_node_bundle(sock_a, "/apps/env-probe", &env_script).await;
-    let info_a: KernelInfo = post_control(sock_a, "/v1/kernel/inspect", &Empty {}).await;
-    let info_b_before: KernelInfo = post_control(sock_b, "/v1/kernel/inspect", &Empty {}).await;
+    let info_a: KernelInfo = post_control(sock_a, "/v2/kernel/inspect", &Empty {}).await;
+    let info_b_before: KernelInfo = post_control(sock_b, "/v2/kernel/inspect", &Empty {}).await;
+    let info_b_before_root: ipab_protocol::v2::RootSnapshot = post_control(
+        sock_b,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     let r_a = fix_a.sign_roster(1, 1, &[(&info_a.device_id, &fix_a.hot_a.jwk)]);
     let _: Authority = post_control(
         sock_a,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r_a },
     )
     .await;
@@ -1437,7 +1488,7 @@ rl.on("line", async (line) => {{
 
     let started: Snapshot = post_control(
         sock_a,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid,
             argv: vec![],
@@ -1468,7 +1519,7 @@ rl.on("line", async (line) => {{
     assert_eq!(
         parsed["callbackDeviceId"].as_str(),
         Some(info_a.device_id.as_str()),
-        "real KernelClient callback over IPAB_KERNEL_ENDPOINT must hit workbench A"
+        "v2 callback over IPAB_KERNEL_ENDPOINT must hit workbench A"
     );
     assert_ne!(
         parsed["callbackDeviceId"].as_str(),
@@ -1476,16 +1527,17 @@ rl.on("line", async (line) => {{
     );
     assert!(
         parsed["callbackHeadCid"].as_str().is_some(),
-        "real KernelClient commit over IPAB_KERNEL_ENDPOINT must succeed on workbench A"
+        "v2 commit over IPAB_KERNEL_ENDPOINT must succeed on workbench A"
     );
+    assert_eq!(parsed["legacyCode"], "protocol.unknownRoute");
 
     // Verify marker committed by child is visible on workbench A and absent (404) on workbench B.
     let marker_a: Inspection = post_control(
         sock_a,
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         &ContentInspectRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse("/child-callback-marker.txt").unwrap(),
             },
         },
@@ -1495,11 +1547,11 @@ rl.on("line", async (line) => {{
 
     let marker_b = post_raw(
         sock_b,
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         "application/json",
         to_string_canonical(&ContentInspectRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse("/child-callback-marker.txt").unwrap(),
             },
         })
@@ -1510,23 +1562,31 @@ rl.on("line", async (line) => {{
     assert_eq!(marker_b.status, 404);
 
     // Workbench B remains completely isolated: zero sessions, unchanged headCid.
-    let list_b: SessionListResponse = post_control(sock_b, "/v1/session/list", &Empty {}).await;
+    let list_b: SessionListResponse = post_control(sock_b, "/v2/session/list", &Empty {}).await;
     assert!(list_b.processes.is_empty());
-    let info_b_after: KernelInfo = post_control(sock_b, "/v1/kernel/inspect", &Empty {}).await;
-    assert_eq!(info_b_after.head_cid, info_b_before.head_cid);
+    let info_b_after: ipab_protocol::v2::RootSnapshot = post_control(
+        sock_b,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
+    assert_eq!(info_b_after.head_cid, info_b_before_root.head_cid);
 
-    // Explicit unavailable endpoint negative branch using the EXACT SAME `runRealKernelClientConsumer`
-    // entry point (`@ipab/kernel-client` `KernelClient` initialized solely from `IPAB_KERNEL_ENDPOINT`):
+    // Explicit unavailable endpoint negative branch using the exact same v2 callback:
     // must fail explicitly without silently falling back to workbench A, workbench B, or default instance.
-    let info_a_before_dead: KernelInfo =
-        post_control(sock_a, "/v1/kernel/inspect", &Empty {}).await;
+    let info_a_before_dead: ipab_protocol::v2::RootSnapshot = post_control(
+        sock_a,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId": "main"}),
+    )
+    .await;
     let dead_state_dir = tmp.path().join("wb-unstarted").tap_mkdir();
     let dead_endpoint = derive_endpoint_path(&dead_state_dir);
     let dead_probe_script = format!(
         r#"
 {shared_consumer_fn}
 try {{
-  await runRealKernelClientConsumer("/dead-endpoint-marker.txt");
+  await runV2Consumer("/dead-endpoint-marker.txt");
   process.exit(0);
 }} catch (err) {{
   process.stderr.write(`ENDPOINT_ERROR:${{err.code || err.message}}\n`);
@@ -1540,29 +1600,39 @@ try {{
         .arg(&dead_probe_script)
         .env("IPAB_KERNEL_ENDPOINT", &dead_endpoint)
         .output()
-        .expect("spawn real KernelClient consumer against unavailable endpoint");
+        .expect("spawn v2 consumer against unavailable endpoint");
     assert!(
         !dead_output.status.success(),
-        "real KernelClient consumer must exit non-zero when IPAB_KERNEL_ENDPOINT is unavailable"
+        "v2 consumer must exit non-zero when IPAB_KERNEL_ENDPOINT is unavailable"
     );
     let dead_stderr = String::from_utf8_lossy(&dead_output.stderr);
     assert!(
         dead_stderr.contains("ENDPOINT_ERROR:"),
-        "real KernelClient consumer must surface explicit endpoint error on stderr, got: {dead_stderr:?}"
+        "v2 consumer must surface explicit endpoint error on stderr, got: {dead_stderr:?}"
     );
 
     // Neither workbench A nor workbench B experienced any side effects from the failed consumer.
-    let info_a_after_dead: KernelInfo = post_control(sock_a, "/v1/kernel/inspect", &Empty {}).await;
+    let info_a_after_dead: ipab_protocol::v2::RootSnapshot = post_control(
+        sock_a,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(info_a_after_dead.head_cid, info_a_before_dead.head_cid);
-    let info_b_post_fail: KernelInfo = post_control(sock_b, "/v1/kernel/inspect", &Empty {}).await;
-    assert_eq!(info_b_post_fail.head_cid, info_b_before.head_cid);
+    let info_b_post_fail: ipab_protocol::v2::RootSnapshot = post_control(
+        sock_b,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
+    assert_eq!(info_b_post_fail.head_cid, info_b_before_root.head_cid);
     let list_b_post_fail: SessionListResponse =
-        post_control(sock_b, "/v1/session/list", &Empty {}).await;
+        post_control(sock_b, "/v2/session/list", &Empty {}).await;
     assert!(list_b_post_fail.processes.is_empty());
 
     let _: Snapshot = post_control(
         sock_a,
-        "/v1/session/kill",
+        "/v2/session/kill",
         &SessionIdRequest {
             session_id: started.process.session_id,
         },
@@ -1588,12 +1658,12 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     .await;
     let sock = daemon.socket_path();
 
-    let dummy_file: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"{}")
+    let dummy_file: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"{}")
         .await
         .json();
     let type_file: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"version: 0\ncontentType: application/json\n",
     )
@@ -1604,7 +1674,7 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     let full_yaml = b"version: 0\ntitle: Full Bundle\ndescription: Complete manifest\nentry: index.mjs\ntype: type.yaml\npreview: preview.png\n";
     let full_m: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         full_yaml,
     )
@@ -1612,8 +1682,9 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     .json();
     let _: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![
                 Change::Bind {
@@ -1642,10 +1713,10 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     .await;
     let insp_full: Inspection = post_control(
         sock,
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         &ContentInspectRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse("/xr02/full").unwrap(),
             },
         },
@@ -1682,7 +1753,7 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     let min_yaml = b"title: Minimal\nentry: index.mjs\ntype: type.yaml\n";
     let min_m: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         min_yaml,
     )
@@ -1690,8 +1761,9 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     .json();
     let _: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![
                 Change::Bind {
@@ -1715,10 +1787,10 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     .await;
     let insp_min: Inspection = post_control(
         sock,
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         &ContentInspectRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse("/xr02/min").unwrap(),
             },
         },
@@ -1739,7 +1811,7 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     // resolves to an actual file if traversal were not rejected.
     let escape_file: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"console.log('escaped');\n",
     )
@@ -1747,8 +1819,9 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
     .json();
     let _: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/xr02/escape.mjs").unwrap(),
@@ -1787,17 +1860,17 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
         ),
     ];
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let r1 = fixture.sign_roster(1, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r1 },
     )
     .await;
 
     for (idx, (name, yaml, bind_index)) in invalids.iter().enumerate() {
-        let m_rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", yaml)
+        let m_rec: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", yaml)
             .await
             .json();
         let mount = format!("/xr02/invalid-{name}");
@@ -1822,8 +1895,9 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
         }
         let _: ContentCommitResponse = post_control(
             sock,
-            "/v1/content/commit",
+            "/v2/content/commit",
             &ContentCommitRequest {
+                root_id: "main".into(),
                 expected_head: None,
                 changes,
             },
@@ -1831,10 +1905,10 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
         .await;
         let insp: Inspection = post_control(
             sock,
-            "/v1/content/inspect",
+            "/v2/content/inspect",
             &ContentInspectRequest {
-                target: Target {
-                    root: None,
+                target: Target::Root {
+                    root_id: "main".into(),
                     path: IpabPath::parse(&mount).unwrap(),
                 },
             },
@@ -1865,7 +1939,7 @@ async fn p1_xr_02_bundle_manifest_five_fields_and_rejection() {
         .await;
         let start_resp = post_raw(
             sock,
-            "/v1/session/start",
+            "/v2/session/start",
             "application/json",
             to_string_canonical(&SessionStartRequest {
                 app_cid: invalid_cid,
@@ -1930,11 +2004,11 @@ rl.on("line", (line) => {
 });
 "#;
     let app_cid = upload_and_commit_node_bundle(sock, "/apps/bad-frame", bad_frame_script).await;
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let r1 = fixture.sign_roster(1, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r1 },
     )
     .await;
@@ -1942,7 +2016,7 @@ rl.on("line", (line) => {
 
     let started: Snapshot = post_control(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid,
             argv: vec![],
@@ -1972,7 +2046,7 @@ rl.on("line", (line) => {
     .unwrap();
     let corrupt_resp = post_raw(
         sock,
-        "/v1/session/request",
+        "/v2/session/request",
         "application/json",
         corrupt_body.as_bytes(),
     )
@@ -2005,7 +2079,7 @@ rl.on("line", (line) => {
     .unwrap();
     let reuse_resp = post_raw(
         sock,
-        "/v1/session/request",
+        "/v2/session/request",
         "application/json",
         reuse_body.as_bytes(),
     )
@@ -2033,7 +2107,7 @@ async fn p1_wat_01_02_session_and_trust_events_not_coalesced_or_starved_by_conte
     .await;
     let sock = daemon.socket_path();
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let boot = info.cursor.boot().to_string();
     let dev_a = info.device_id.clone();
 
@@ -2052,12 +2126,12 @@ rl.on("line", (line) => {
     let r1 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r1 },
     )
     .await;
 
-    let mut sse = SseClient::connect(sock, "topics=*&sessions=*", None)
+    let mut sse = SseClient::connect(sock, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
     let init_cp = sse.next_event(Duration::from_secs(3)).await.unwrap();
@@ -2151,7 +2225,7 @@ rl.on("line", (line) => {
     approve_app_global(sock, &fixture, 1, &app_cid, &dev_a, 1).await;
     let started: Snapshot = post_control(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: app_cid.clone(),
             argv: vec![],
@@ -2166,13 +2240,13 @@ rl.on("line", (line) => {
     let rev = fixture.sign_revoke(&fixture.hot_a, 1, &app_cid, None, 1);
     let _: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: rev },
     )
     .await;
     let _: Snapshot = post_control(
         sock,
-        "/v1/session/stop",
+        "/v2/session/stop",
         &SessionIdRequest {
             session_id: target_sid.clone(),
         },

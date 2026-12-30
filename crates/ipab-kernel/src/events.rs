@@ -1,15 +1,20 @@
 //! Authoritative monotonic `<boot>:<seq>` event bus, bounded replay ring,
 //! `Last-Event-ID` cursor validation, and SSE subscriber management (ABI §6).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
+use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use bytes::Bytes;
 use ipab_protocol::{
-    evaluate_last_event_id, Cursor, Empty, EventName, EventPayload, EventSubscriptionQuery,
-    Failure, Id, LastEventIdCheck, SseFrame, U64,
+    evaluate_last_event_id, v2, Cid, Cursor, EventName, EventPayload, Failure, LastEventIdCheck,
+    U64,
 };
+use serde::Deserialize;
+use serde_json::{json, Value};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// Configuration for the bounded SSE replay ring and subscriber backpressure.
 #[derive(Debug, Clone)]
@@ -38,26 +43,74 @@ impl Default for EventRingConfig {
 /// Single business event stored in the authoritative replay ring.
 #[derive(Debug, Clone)]
 pub struct PublishedEvent {
-    pub root_id: Option<String>,
-    pub cursor: Cursor,
-    pub payload: EventPayload,
-    pub frame: SseFrame,
+    pub id: Cursor,
+    pub event: EventName,
+    pub(crate) wire: Bytes,
+}
+
+impl PublishedEvent {
+    fn new(id: Cursor, event: EventName, data: &str) -> Self {
+        let wire = Bytes::from(format!(
+            "id: {id}\nevent: {}\ndata: {data}\n\n",
+            event.as_str()
+        ));
+        Self { id, event, wire }
+    }
 }
 
 struct RingEntry {
     seq: u64,
     published_at: Instant,
-    byte_len: usize,
-    event: PublishedEvent,
+    frame: PublishedEvent,
+    subject: Option<String>,
 }
 
-impl RingEntry {
-    fn matches_legacy(&self, query: &EventSubscriptionQuery) -> bool {
-        self.event.root_id.as_deref().is_none_or(|id| id == "main")
-            && query.matches(
-                self.event.frame.event,
-                payload_session_id(&self.event.payload),
-            )
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+enum Filter {
+    All(Wildcard),
+    Set(HashSet<String>),
+}
+
+#[derive(Clone, Deserialize)]
+enum Wildcard {
+    #[serde(rename = "*")]
+    All,
+}
+
+impl Filter {
+    fn matches(&self, value: &str) -> bool {
+        match self {
+            Self::All(Wildcard::All) => true,
+            Self::Set(values) => values.contains(value),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct EventQuery {
+    topics: Filter,
+    sessions: Filter,
+    roots: Filter,
+}
+
+impl EventQuery {
+    fn matches(&self, entry: &RingEntry) -> bool {
+        let (domain, subject_filter) = match entry.frame.event {
+            EventName::ContentHeadChanged => ("content.*", Some(&self.roots)),
+            EventName::SessionStateChanged | EventName::SessionMessage | EventName::SessionLog => {
+                ("session.*", Some(&self.sessions))
+            }
+            EventName::TrustChanged => ("trust.*", None),
+            EventName::EventsCheckpoint => return true,
+        };
+        (self.topics.matches(entry.frame.event.as_str()) || self.topics.matches(domain))
+            && subject_filter.is_none_or(|filter| {
+                entry
+                    .subject
+                    .as_deref()
+                    .is_some_and(|id| filter.matches(id))
+            })
     }
 }
 
@@ -84,7 +137,7 @@ impl EventBusInner {
             let over_bytes = state.total_bytes > self.config.max_bytes;
             if expired || over_count || over_bytes {
                 if let Some(removed) = state.ring.pop_front() {
-                    state.total_bytes = state.total_bytes.saturating_sub(removed.byte_len);
+                    state.total_bytes -= removed.frame.wire.len();
                     state.max_evicted_seq = state.max_evicted_seq.max(removed.seq);
                 }
             } else {
@@ -97,30 +150,15 @@ impl EventBusInner {
         Cursor::new(&self.boot_id, U64::new(seq)).expect("valid boot cursor")
     }
 
-    fn checkpoint_frame(&self, seq: u64) -> SseFrame {
-        SseFrame {
-            id: self.make_cursor(seq),
-            event: EventName::EventsCheckpoint,
-            data: EventPayload::EventsCheckpoint(Empty {}),
-        }
-    }
-}
-
-fn payload_session_id(payload: &EventPayload) -> Option<&Id> {
-    match payload {
-        EventPayload::SessionStateChanged(p) => Some(&p.session_id),
-        EventPayload::SessionMessage(m) => Some(&m.session_id),
-        EventPayload::SessionLog(l) => Some(&l.session_id),
-        EventPayload::ContentHeadChanged(_)
-        | EventPayload::TrustChanged(_)
-        | EventPayload::EventsCheckpoint(_) => None,
+    fn checkpoint_frame(&self, seq: u64) -> PublishedEvent {
+        PublishedEvent::new(self.make_cursor(seq), EventName::EventsCheckpoint, "{}")
     }
 }
 
 /// Live SSE subscription handle yielding formatted frames (`events.checkpoint` + matched events).
 pub struct EventSubscription {
     inner: Arc<EventBusInner>,
-    query: EventSubscriptionQuery,
+    query: EventQuery,
     cursor_seq: u64,
     initial_checkpoint_pending: bool,
     catchup_target: Option<u64>,
@@ -128,8 +166,8 @@ pub struct EventSubscription {
 }
 
 impl EventSubscription {
-    /// Receive the next formatted SSE frame, or `None` if disconnected (slow subscriber / shutdown).
-    pub async fn next_frame(&mut self) -> Option<SseFrame> {
+    /// Receive the next frame, `None` on shutdown, or an error when replay is no longer possible.
+    pub async fn next_frame(&mut self) -> io::Result<Option<PublishedEvent>> {
         loop {
             let notified = self.inner.notify.notified();
             tokio::pin!(notified);
@@ -141,12 +179,14 @@ impl EventSubscription {
                 self.inner.evict_limits(&mut state, now);
 
                 if state.closed {
-                    return None;
+                    return Ok(None);
                 }
 
                 // Slow-subscriber detection: unread events were evicted from the ring.
                 if self.cursor_seq < state.max_evicted_seq {
-                    return None;
+                    return Err(io::Error::other(
+                        "SSE subscriber fell behind the replay ring",
+                    ));
                 }
 
                 // Subscription, not the first socket write, fixes the initial watermark.
@@ -156,14 +196,14 @@ impl EventSubscription {
                 {
                     self.initial_checkpoint_pending = false;
                     self.last_checkpoint = now;
-                    return Some(self.inner.checkpoint_frame(self.cursor_seq));
+                    return Ok(Some(self.inner.checkpoint_frame(self.cursor_seq)));
                 }
 
                 if let Some(target) = self.catchup_target {
                     if self.cursor_seq >= target {
                         self.catchup_target = None;
                         self.last_checkpoint = now;
-                        return Some(self.inner.checkpoint_frame(self.cursor_seq));
+                        return Ok(Some(self.inner.checkpoint_frame(self.cursor_seq)));
                     }
 
                     for entry in &state.ring {
@@ -174,8 +214,8 @@ impl EventSubscription {
                             break;
                         }
                         self.cursor_seq = entry.seq;
-                        if entry.matches_legacy(&self.query) {
-                            return Some(entry.event.frame.clone());
+                        if self.query.matches(entry) {
+                            return Ok(Some(entry.frame.clone()));
                         }
                     }
 
@@ -183,7 +223,7 @@ impl EventSubscription {
                     self.cursor_seq = self.cursor_seq.max(target);
                     self.catchup_target = None;
                     self.last_checkpoint = now;
-                    return Some(self.inner.checkpoint_frame(self.cursor_seq));
+                    return Ok(Some(self.inner.checkpoint_frame(self.cursor_seq)));
                 }
 
                 // Live follow mode: deliver next matching event strictly after cursor_seq.
@@ -192,15 +232,13 @@ impl EventSubscription {
                         continue;
                     }
                     self.cursor_seq = entry.seq;
-                    if entry.matches_legacy(&self.query) {
-                        return Some(entry.event.frame.clone());
+                    if self.query.matches(entry) {
+                        return Ok(Some(entry.frame.clone()));
                     }
                 }
             }
 
-            let next_checkpoint = tokio::time::Instant::from_std(
-                self.last_checkpoint + self.inner.config.checkpoint_interval,
-            );
+            let next_checkpoint = self.last_checkpoint + self.inner.config.checkpoint_interval;
 
             tokio::select! {
                 _ = &mut notified => {}
@@ -256,45 +294,64 @@ impl EventBus {
     /// Atomically assign the next sequence number, append `payload` to the ring,
     /// notify subscribers, and return the assigned [`Cursor`].
     pub fn publish(&self, payload: EventPayload) -> Cursor {
-        self.append(payload, None)
+        let event = payload.event_name();
+        let data = match payload {
+            EventPayload::SessionStateChanged(value) => serde_json::to_value(value),
+            EventPayload::SessionMessage(value) => serde_json::to_value(value),
+            EventPayload::SessionLog(value) => serde_json::to_value(value),
+            EventPayload::TrustChanged(value) => serde_json::to_value(value),
+            EventPayload::ContentHeadChanged(_) | EventPayload::EventsCheckpoint(_) => {
+                tracing::error!(
+                    event = event.as_str(),
+                    "cannot publish SSE event without its v2 source"
+                );
+                return self.current_cursor();
+            }
+        };
+        match data {
+            Ok(data) => self.append(event, data),
+            Err(error) => {
+                tracing::error!(%error, event = event.as_str(), "cannot encode SSE event");
+                self.current_cursor()
+            }
+        }
     }
 
-    pub(crate) fn publish_head_changed(
+    pub fn publish_head_changed(
         &self,
         root_id: &str,
-        change: ipab_protocol::HeadChangedEvent,
+        previous_head: &Cid,
+        head_cid: &Cid,
     ) -> Cursor {
         self.append(
-            EventPayload::ContentHeadChanged(change),
-            Some(root_id.to_owned()),
+            EventName::ContentHeadChanged,
+            json!({"rootId": root_id, "previousHead": previous_head, "headCid": head_cid}),
         )
     }
 
-    fn append(&self, payload: EventPayload, root_id: Option<String>) -> Cursor {
-        let now = Instant::now();
+    fn append(&self, event: EventName, data: Value) -> Cursor {
+        let subject = data["rootId"]
+            .as_str()
+            .or_else(|| data["sessionId"].as_str())
+            .map(str::to_owned);
+        let data = data.to_string();
+        if v2::event(event.as_str(), data.as_bytes()).is_err() {
+            tracing::error!(event = event.as_str(), "invalid v2 SSE publication");
+            return self.current_cursor();
+        }
         let cursor = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let now = Instant::now();
             let next_seq = state.current_seq.saturating_add(1);
             state.current_seq = next_seq;
             let cursor = self.inner.make_cursor(next_seq);
-            let frame = SseFrame {
-                id: cursor.clone(),
-                event: payload.event_name(),
-                data: payload.clone(),
-            };
-            let byte_len = frame.format().map(|s| s.len()).unwrap_or(128)
-                + root_id.as_ref().map_or(0, String::len);
-            state.total_bytes = state.total_bytes.saturating_add(byte_len);
+            let frame = PublishedEvent::new(cursor.clone(), event, &data);
+            state.total_bytes += frame.wire.len();
             state.ring.push_back(RingEntry {
                 seq: next_seq,
                 published_at: now,
-                byte_len,
-                event: PublishedEvent {
-                    root_id,
-                    cursor: cursor.clone(),
-                    payload,
-                    frame,
-                },
+                frame,
+                subject,
             });
             self.inner.evict_limits(&mut state, now);
             cursor
@@ -318,7 +375,7 @@ impl EventBus {
     /// `400 protocol.invalidRequest` for malformed syntax) prior to streaming.
     pub fn subscribe(
         &self,
-        query: EventSubscriptionQuery,
+        query: EventQuery,
         last_event_id: Option<&str>,
     ) -> Result<EventSubscription, Failure> {
         let now = Instant::now();
@@ -351,11 +408,61 @@ impl EventBus {
 mod tests {
     use super::*;
     use crate::wiring::EventBusSink;
-    use ipab_protocol::{parse_event_subscription_query, Change, Condition, Path};
+    use ipab_protocol::{Change, Condition, Path};
     use ipab_store::{ContentStore, RootCommit, StoreConfig};
 
+    #[tokio::test(start_paused = true)]
+    async fn default_checkpoint_does_not_skip_matching_frames_while_publishing() {
+        let bus = EventBus::new(EventRingConfig::default());
+        let query = serde_json::from_value(json!({
+            "topics":"*", "sessions":"*", "roots":["main"]
+        }))
+        .unwrap();
+        let mut sub = bus.subscribe(query, None).unwrap();
+        let initial = sub.next_frame().await.unwrap().unwrap();
+        assert_eq!(initial.id, bus.current_cursor());
+        assert_eq!(initial.event, EventName::EventsCheckpoint);
+        let cid =
+            Cid::parse("bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku").unwrap();
+        let next =
+            Cid::parse("bafybeiatqrf5qpcdvxj4bh574zy2fjx6u373pnxb3jhnus4mtodpg4w4f4").unwrap();
+        let mut reversed = false;
+        let mut publish = || {
+            reversed = !reversed;
+            let (before, after) = if reversed {
+                (&cid, &next)
+            } else {
+                (&next, &cid)
+            };
+            bus.publish_head_changed("main", before, after)
+        };
+        for _ in 1..15 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let committed = publish();
+            let frame = sub.next_frame().await.unwrap().unwrap();
+            assert_eq!(frame.event, EventName::ContentHeadChanged);
+            assert_eq!(frame.id, committed);
+        }
+        tokio::time::advance(Duration::from_millis(999)).await;
+        let last = publish();
+        assert_eq!(sub.next_frame().await.unwrap().unwrap().id, last);
+        let pending = publish();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let checkpoint = sub.next_frame().await.unwrap().unwrap();
+        assert_eq!(checkpoint.event, EventName::EventsCheckpoint);
+        assert_eq!(checkpoint.id, last);
+        assert_eq!(
+            checkpoint.wire,
+            PublishedEvent::new(last, EventName::EventsCheckpoint, "{}").wire
+        );
+        assert_eq!(bus.current_cursor(), pending);
+        let frame = sub.next_frame().await.unwrap().unwrap();
+        assert_eq!(frame.event, EventName::ContentHeadChanged);
+        assert_eq!(frame.id, pending);
+    }
+
     #[tokio::test]
-    async fn private_switch_advances_watermark_but_is_not_replayed_to_legacy_sse() {
+    async fn private_switch_advances_watermark_but_main_filter_excludes_it() {
         let dir = tempfile::tempdir().unwrap();
         let bus = Arc::new(EventBus::new(EventRingConfig::default()));
         let mut config = StoreConfig::new(dir.path());
@@ -368,10 +475,12 @@ mod tests {
             cid: raw,
             expect: Condition::Absent,
         }];
-        let query = parse_event_subscription_query("topics=*&sessions=*").unwrap();
+        let query: EventQuery =
+            serde_json::from_value(json!({"topics": "*", "sessions": "*", "roots": ["main"]}))
+                .unwrap();
         let initial = bus.current_cursor();
         let mut live = bus.subscribe(query.clone(), None).unwrap();
-        assert_eq!(live.next_frame().await.unwrap().id, initial);
+        assert_eq!(live.next_frame().await.unwrap().unwrap().id, initial);
         let private_commit = store
             .commit_root(RootCommit {
                 root_id: &private.root_id,
@@ -388,8 +497,7 @@ mod tests {
                 .ring
                 .back()
                 .unwrap()
-                .event
-                .root_id
+                .subject
                 .as_deref(),
             Some(private.root_id.as_str())
         );
@@ -404,6 +512,7 @@ mod tests {
         for subscriber in [&mut live, &mut replay] {
             let frame = tokio::time::timeout(Duration::from_secs(3), subscriber.next_frame())
                 .await
+                .unwrap()
                 .unwrap()
                 .unwrap();
             assert_eq!(frame.id, main.cursor);

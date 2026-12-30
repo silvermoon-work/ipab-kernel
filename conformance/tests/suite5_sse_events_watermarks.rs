@@ -11,14 +11,299 @@ use common::{
     connect_ipc, find_node_binary, post_control, post_raw, upload_and_commit_node_bundle,
     DaemonProcess, SpawnOptions, SseClient, TestTrustFixture, WorkspaceTempDir,
 };
+use ipab_protocol::v2::{
+    ContentCommitRequest, ContentCommitResponse, HeadChangedEvent, KernelInfo,
+};
 use ipab_protocol::{
-    to_string_canonical, Authority, Change, Condition, ContentCommitRequest, ContentCommitResponse,
-    Detail, Empty, ErrorCode, Evidence, HeadChangedEvent, Id, KernelInfo, Path as IpabPath,
-    Receipt, SessionIdRequest, SessionStartRequest, Snapshot, TrustApplyRequest,
+    to_string_canonical, Authority, Change, Condition, Detail, Empty, ErrorCode, Evidence, Id,
+    Path as IpabPath, Receipt, SessionIdRequest, SessionStartRequest, Snapshot, TrustApplyRequest,
     TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest, TrustInstallRequest,
     TrustListRequest, UInt, Verdict, U64,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[tokio::test]
+async fn v2_interleaved_sessions_trust_and_heads_are_filtered_independently() {
+    use ipab_protocol::v2::{self, RootSnapshot};
+    use serde_json::json;
+
+    let tmp = WorkspaceTempDir::new("s5-v2-mixed");
+    let fixture = TestTrustFixture::generate(64);
+    let root_jwk = fixture.write_root_jwk_file(tmp.path());
+    let daemon =
+        DaemonProcess::spawn(SpawnOptions::new(tmp.path().join("wb")).with_trust_root(&root_jwk))
+            .await;
+    let sock = daemon.socket_path();
+    let app = upload_and_commit_node_bundle(sock, "/app", "setInterval(() => {}, 1000);\n").await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
+    let roster =
+        |generation| fixture.sign_roster(generation, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
+    let _: Authority = post_control(
+        sock,
+        "/v2/trust/install",
+        &TrustInstallRequest { roster: roster(1) },
+    )
+    .await;
+    let verdict: Verdict = post_control(
+        sock,
+        "/v2/trust/evaluate",
+        &TrustEvaluateRequest {
+            app_cid: app.clone(),
+            device_id: info.device_id.clone(),
+        },
+    )
+    .await;
+    let decision = fixture.sign_approve(
+        &fixture.hot_a,
+        1,
+        &app,
+        None,
+        1,
+        &verdict.barrier.to_base64url(),
+    );
+    let _: TrustApplyResponse =
+        post_control(sock, "/v2/trust/apply", &TrustApplyRequest { decision }).await;
+    let a: RootSnapshot = post_control(
+        sock,
+        "/v2/root/create",
+        &json!({"initialCid":null,"ttlMs":null}),
+    )
+    .await;
+    let b: RootSnapshot = post_control(
+        sock,
+        "/v2/root/create",
+        &json!({"initialCid":null,"ttlMs":null}),
+    )
+    .await;
+    let start_cursor = b.cursor.to_string();
+    let start = || {
+        let body = SessionStartRequest {
+            app_cid: app.clone(),
+            argv: vec![],
+        };
+        async move { post_control::<_, Snapshot>(sock, "/v2/session/start", &body).await }
+    };
+    let commit = |id: &str, path: &str| {
+        let body = ContentCommitRequest {
+            root_id: id.into(),
+            expected_head: None,
+            changes: vec![Change::Bind {
+                path: IpabPath::parse(path).unwrap(),
+                cid: app.clone(),
+                expect: Condition::Absent,
+            }],
+        };
+        async move { post_control::<_, ContentCommitResponse>(sock, "/v2/content/commit", &body).await }
+    };
+
+    let a1 = commit(&a.root_id, "/first").await;
+    let matching = start().await.process.session_id;
+    let b1 = commit(&b.root_id, "/other").await;
+    let nonmatching = start().await.process.session_id;
+    assert_ne!(matching, nonmatching);
+    let _: Authority = post_control(
+        sock,
+        "/v2/trust/install",
+        &TrustInstallRequest { roster: roster(2) },
+    )
+    .await;
+    let fence = commit(&a.root_id, "/last").await;
+
+    let mut all = SseClient::connect(sock, "topics=*&sessions=*&roots=*", Some(&start_cursor))
+        .await
+        .unwrap();
+    let mut reference = Vec::new();
+    loop {
+        let frame = all.next_event(Duration::from_secs(3)).await.unwrap();
+        if frame.event == "events.checkpoint" {
+            assert_eq!(frame.id.as_deref(), Some(fence.cursor.to_string().as_str()));
+            assert_eq!(frame.data, "{}");
+            break;
+        }
+        let data = v2::event(&frame.event, frame.data.as_bytes()).unwrap();
+        reference.push((frame, data));
+    }
+    let head_frames: Vec<_> = reference
+        .iter()
+        .filter(|(frame, _)| frame.event == "content.headChanged")
+        .collect();
+    assert_eq!(head_frames.len(), 3);
+    for ((frame, data), (commit, previous)) in head_frames.into_iter().zip([
+        (&a1, &a.head_cid),
+        (&b1, &b.head_cid),
+        (&fence, &a1.head_cid),
+    ]) {
+        assert_eq!(
+            frame.id.as_deref(),
+            Some(commit.cursor.to_string().as_str())
+        );
+        assert_eq!(
+            *data,
+            json!({"rootId":commit.root_id,"previousHead":previous,"headCid":commit.head_cid})
+        );
+    }
+    assert_eq!(
+        reference
+            .iter()
+            .filter(|(frame, _)| frame.event == "trust.changed")
+            .count(),
+        1
+    );
+    for id in [&matching, &nonmatching] {
+        assert!(reference
+            .iter()
+            .any(|(frame, data)| frame.event == "session.stateChanged"
+                && data["sessionId"] == id.as_str()));
+    }
+    let topics =
+        "content.*,content.headChanged,session.*,session.stateChanged,trust.*,trust.changed";
+    for (roots, heads) in [
+        (a.root_id.as_str(), 2),
+        ("*", 3),
+        ("33333333-3333-4333-8333-333333333333", 0),
+    ] {
+        let query = format!("topics={topics}&sessions={matching}&roots={roots}");
+        let params = v2::request("GET", &format!("/v2/events?{query}"), None)
+            .unwrap()
+            .params;
+        let expected: Vec<_> = reference
+            .iter()
+            .filter(|(frame, data)| v2::delivers(&params, &frame.event, data))
+            .collect();
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|(f, _)| f.event == "content.headChanged")
+                .count(),
+            heads
+        );
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|(f, _)| f.event == "trust.changed")
+                .count(),
+            1
+        );
+        assert!(expected
+            .iter()
+            .any(|(f, data)| f.event == "session.stateChanged"
+                && data["sessionId"] == matching.as_str()));
+        assert!(!expected
+            .iter()
+            .any(|(_, data)| data["sessionId"] == nonmatching.as_str()));
+        let mut filtered = SseClient::connect(sock, &query, Some(&start_cursor))
+            .await
+            .unwrap();
+        for (frame, _) in expected {
+            assert_eq!(
+                &filtered.next_event(Duration::from_secs(3)).await.unwrap(),
+                frame
+            );
+        }
+        let checkpoint = filtered.next_event(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(checkpoint.event, "events.checkpoint");
+        assert_eq!(
+            checkpoint.id.as_deref(),
+            Some(fence.cursor.to_string().as_str())
+        );
+        assert_eq!(checkpoint.data, "{}");
+    }
+}
+
+#[tokio::test]
+async fn v2_root_snapshot_replay_and_live_filter_share_one_watermark() {
+    use ipab_protocol::v2::{self, RootSnapshot};
+    use serde_json::json;
+
+    let tmp = WorkspaceTempDir::new("s5-v2-roots");
+    let daemon = DaemonProcess::spawn(SpawnOptions::new(tmp.path().join("wb"))).await;
+    let sock = daemon.socket_path();
+    let created: RootSnapshot = post_control(
+        sock,
+        "/v2/root/create",
+        &json!({"initialCid":null,"ttlMs":null}),
+    )
+    .await;
+    let listed = post_raw(sock, "/v2/root/list", "application/json", b"{}").await;
+    let list = v2::success("root.list", &listed.body).unwrap();
+    assert_eq!(list["roots"][0]["rootId"], created.root_id);
+    assert_eq!(list["cursor"], created.cursor.to_string());
+
+    let receipt: Receipt = post_raw(
+        sock,
+        "/v2/content/file",
+        "application/octet-stream",
+        b"rooted",
+    )
+    .await
+    .json();
+    let commit = |id: &str, path: &str| ContentCommitRequest {
+        root_id: id.into(),
+        expected_head: None,
+        changes: vec![Change::Bind {
+            path: IpabPath::parse(path).unwrap(),
+            cid: receipt.cid.clone(),
+            expect: Condition::Any,
+        }],
+    };
+    let hidden: ContentCommitResponse =
+        post_control(sock, "/v2/content/commit", &commit("main", "/main")).await;
+    let first: ContentCommitResponse = post_control(
+        sock,
+        "/v2/content/commit",
+        &commit(&created.root_id, "/first"),
+    )
+    .await;
+    let query = format!(
+        "topics=content.*,content.headChanged&sessions=*&roots={}",
+        created.root_id
+    );
+    let mut replay = SseClient::connect(sock, &query, Some(&created.cursor.to_string()))
+        .await
+        .unwrap();
+    let second: ContentCommitResponse = post_control(
+        sock,
+        "/v2/content/commit",
+        &commit(&created.root_id, "/second"),
+    )
+    .await;
+    assert!(hidden.cursor.sequence().get() < first.cursor.sequence().get());
+    for (expected, previous) in [(&first, &created.head_cid), (&second, &first.head_cid)] {
+        let frame = loop {
+            let frame = replay.next_event(Duration::from_secs(3)).await.unwrap();
+            if frame.event != "events.checkpoint" {
+                break frame;
+            }
+            assert_eq!(frame.id.as_deref(), Some(first.cursor.to_string().as_str()));
+        };
+        assert_eq!(
+            frame.id.as_deref(),
+            Some(expected.cursor.to_string().as_str())
+        );
+        let data = v2::event(&frame.event, frame.data.as_bytes()).unwrap();
+        assert_eq!(
+            data,
+            json!({
+                "rootId": created.root_id, "previousHead": previous, "headCid": expected.head_cid,
+            })
+        );
+    }
+
+    let root_url = format!("/v2/content/file?rootId={}&path=%2Ffirst", created.root_id);
+    let cid_url = format!("/v2/content/file?cid={}&path=%2Ffirst", second.head_cid);
+    for url in [&root_url, &cid_url] {
+        let file = common::get_raw(sock, url, &[("Range", "bytes=1-3")]).await;
+        assert_eq!(
+            (file.status, file.body.as_slice()),
+            (206, b"oot".as_slice())
+        );
+        assert_eq!(file.header("ipab-root-cid"), Some(second.head_cid.as_str()));
+        assert_eq!(file.header("ipab-node-cid"), Some(receipt.cid.as_str()));
+    }
+    let _: Empty = post_control(sock, "/v2/root/delete", &json!({"rootId": created.root_id})).await;
+    assert_eq!(common::get_raw(sock, &root_url, &[]).await.status, 404);
+    assert_eq!(common::get_raw(sock, &cid_url, &[]).await.body, b"rooted");
+}
 
 #[tokio::test]
 async fn events_01_02_06_live_delivery_replay_checkpoint_and_snapshot_watermark() {
@@ -26,10 +311,10 @@ async fn events_01_02_06_live_delivery_replay_checkpoint_and_snapshot_watermark(
     let daemon = DaemonProcess::spawn(SpawnOptions::new(tmp.path().join("wb"))).await;
     let sock = daemon.socket_path();
 
-    let info0: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info0: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let boot = info0.cursor.boot().to_string();
 
-    let mut sse = SseClient::connect(sock, "topics=*&sessions=*", None)
+    let mut sse = SseClient::connect(sock, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
 
@@ -43,13 +328,14 @@ async fn events_01_02_06_live_delivery_replay_checkpoint_and_snapshot_watermark(
     assert_eq!(cp.id.as_deref(), Some(format!("{boot}:0").as_str()));
 
     // Commit #1 and #2.
-    let r1: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"e1")
+    let r1: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"e1")
         .await
         .json();
     let c1: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/e1.txt").unwrap(),
@@ -74,13 +360,14 @@ async fn events_01_02_06_live_delivery_replay_checkpoint_and_snapshot_watermark(
     let p1: HeadChangedEvent = serde_json::from_str(&ev1.data).unwrap();
     assert_eq!(p1.head_cid, c1.head_cid);
 
-    let r2: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"e2")
+    let r2: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"e2")
         .await
         .json();
     let c2: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: Some(c1.head_cid.clone()),
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/e2.txt").unwrap(),
@@ -97,9 +384,13 @@ async fn events_01_02_06_live_delivery_replay_checkpoint_and_snapshot_watermark(
     assert_eq!(ev2.id.as_deref(), Some(c2.cursor.to_string().as_str()));
 
     // Replay from Last-Event-ID = c1.cursor must deliver strictly later event c2, then live c3!
-    let mut replay = SseClient::connect(sock, "topics=*&sessions=*", Some(&c1.cursor.to_string()))
-        .await
-        .expect("SSE replay 200");
+    let mut replay = SseClient::connect(
+        sock,
+        "topics=*&sessions=*&roots=*",
+        Some(&c1.cursor.to_string()),
+    )
+    .await
+    .expect("SSE replay 200");
 
     let replayed = replay
         .next_event(Duration::from_secs(3))
@@ -108,13 +399,14 @@ async fn events_01_02_06_live_delivery_replay_checkpoint_and_snapshot_watermark(
     assert_eq!(replayed.event, "content.headChanged");
     assert_eq!(replayed.id.as_deref(), Some(c2.cursor.to_string().as_str()));
 
-    let r3: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"e3")
+    let r3: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"e3")
         .await
         .json();
     let c3: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: Some(c2.head_cid),
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/e3.txt").unwrap(),
@@ -140,7 +432,12 @@ async fn events_01_02_06_live_delivery_replay_checkpoint_and_snapshot_watermark(
     assert_eq!(live3.id.as_deref(), Some(c3.cursor.to_string().as_str()));
 
     // Snapshot-event watermark consistency: kernel.inspect reflects c3's exact headCid and cursor.
-    let info_final: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info_final: ipab_protocol::v2::RootSnapshot = post_control(
+        sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(info_final.head_cid, c3.head_cid);
     assert_eq!(info_final.cursor, c3.cursor);
 }
@@ -152,11 +449,11 @@ async fn events_03_invalid_ahead_and_old_boot_cursors_reject_before_sse() {
     let daemon = DaemonProcess::spawn(SpawnOptions::new(&state_dir)).await;
     let sock = daemon.socket_path();
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let old_boot = info.cursor.boot().to_string();
 
     // Malformed cursor syntax -> 400 before SSE
-    let bad_syntax = SseClient::connect(sock, "topics=*&sessions=*", Some("not-a-cursor"))
+    let bad_syntax = SseClient::connect(sock, "topics=*&sessions=*&roots=*", Some("not-a-cursor"))
         .await
         .err()
         .expect("malformed cursor must fail before SSE");
@@ -168,7 +465,7 @@ async fn events_03_invalid_ahead_and_old_boot_cursors_reject_before_sse() {
 
     // Ahead cursor -> 409 events.invalidCursor with Detail::Cursor
     let ahead_id = format!("{old_boot}:99999");
-    let ahead_err = SseClient::connect(sock, "topics=*&sessions=*", Some(&ahead_id))
+    let ahead_err = SseClient::connect(sock, "topics=*&sessions=*&roots=*", Some(&ahead_id))
         .await
         .err()
         .expect("ahead cursor must fail with 409 before SSE");
@@ -183,7 +480,7 @@ async fn events_03_invalid_ahead_and_old_boot_cursors_reject_before_sse() {
     let old_boot_cursor = format!("{old_boot}:0");
     let wrong_boot = SseClient::connect(
         restarted.socket_path(),
-        "topics=*&sessions=*",
+        "topics=*&sessions=*&roots=*",
         Some(&old_boot_cursor),
     )
     .await
@@ -202,14 +499,14 @@ async fn events_04_topic_session_filters_and_catchup_checkpoint_watermark() {
     let daemon = DaemonProcess::spawn(SpawnOptions::new(tmp.path().join("wb"))).await;
     let sock = daemon.socket_path();
 
-    let info0: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info0: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let boot = info0.cursor.boot().to_string();
 
     // Commit two content changes (sequences 1 and 2).
     for name in ["/f1.txt", "/f2.txt"] {
         let r: Receipt = post_raw(
             sock,
-            "/v1/content/file",
+            "/v2/content/file",
             "application/octet-stream",
             name.as_bytes(),
         )
@@ -217,8 +514,9 @@ async fn events_04_topic_session_filters_and_catchup_checkpoint_watermark() {
         .json();
         let _: ContentCommitResponse = post_control(
             sock,
-            "/v1/content/commit",
+            "/v2/content/commit",
             &ContentCommitRequest {
+                root_id: "main".into(),
                 expected_head: None,
                 changes: vec![Change::Bind {
                     path: IpabPath::parse(name).unwrap(),
@@ -235,7 +533,7 @@ async fn events_04_topic_session_filters_and_catchup_checkpoint_watermark() {
     // carrying safe watermark <boot>:2 without allocating sequence 3!
     let mut filtered = SseClient::connect(
         sock,
-        "topics=session.*&sessions=*",
+        "topics=session.*&sessions=*&roots=*",
         Some(&format!("{boot}:0")),
     )
     .await
@@ -249,13 +547,14 @@ async fn events_04_topic_session_filters_and_catchup_checkpoint_watermark() {
     assert_eq!(catchup.id.as_deref(), Some(format!("{boot}:2").as_str()));
 
     // Next business event must still get sequence 3 (checkpoint did NOT advance sequence).
-    let r3: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"f3")
+    let r3: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"f3")
         .await
         .json();
     let c3: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/f3.txt").unwrap(),
@@ -293,7 +592,9 @@ async fn events_05_slow_subscriber_disconnect_without_blocking_healthy_clients()
     // Open a slow subscriber that connects to SSE, reads the 200 headers, and then NEVER reads again.
     let mut slow_stream = connect_ipc(sock).await.expect("connect slow SSE");
     slow_stream
-        .write_all(b"GET /v1/events?topics=*&sessions=* HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .write_all(
+            b"GET /v2/events?topics=*&sessions=*&roots=* HTTP/1.1\r\nHost: localhost\r\n\r\n",
+        )
         .await
         .unwrap();
     slow_stream.flush().await.unwrap();
@@ -305,7 +606,7 @@ async fn events_05_slow_subscriber_disconnect_without_blocking_healthy_clients()
     );
 
     // Also open a healthy subscriber.
-    let mut healthy = SseClient::connect(sock, "topics=*&sessions=*", None)
+    let mut healthy = SseClient::connect(sock, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("healthy SSE 200");
     let _ = healthy.next_event(Duration::from_secs(3)).await;
@@ -329,13 +630,13 @@ for (let i = 0; i < 2350; i++) {
 process.exit(0);
 "#;
     let app_cid = upload_and_commit_node_bundle(sock, "/apps/noisy", noisy_script).await;
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let roster = fixture.sign_roster(1, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
     let _: Authority =
-        post_control(sock, "/v1/trust/install", &TrustInstallRequest { roster }).await;
+        post_control(sock, "/v2/trust/install", &TrustInstallRequest { roster }).await;
     let v: Verdict = post_control(
         sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: info.device_id,
@@ -352,14 +653,14 @@ process.exit(0);
     );
     let _: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: approve },
     )
     .await;
 
     let started: Snapshot = post_control(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid,
             argv: vec![],
@@ -384,11 +685,11 @@ process.exit(0);
         healthy_events >= 20,
         "healthy subscriber must keep receiving events (got {healthy_events})"
     );
-    let _: Empty = post_control(sock, "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = post_control(sock, "/v2/kernel/ping", &Empty {}).await;
 
     let _ = post_raw(
         sock,
-        "/v1/session/kill",
+        "/v2/session/kill",
         "application/json",
         ipab_protocol::to_string_canonical(&SessionIdRequest {
             session_id: started.process.session_id,
@@ -427,17 +728,17 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
             .await;
     let sock = daemon.socket_path();
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let dev_a = info.device_id.clone();
     let dev_b = Id::parse("22222222-2222-4222-8222-222222222222").unwrap();
 
     // Seed a content file to use as an appCid.
-    let app_rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"app")
+    let app_rec: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"app")
         .await
         .json();
     let app_cid = app_rec.cid;
 
-    let mut sse = SseClient::connect(sock, "topics=*&sessions=*", None)
+    let mut sse = SseClient::connect(sock, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
     let init_cp = sse.next_event(Duration::from_secs(3)).await.unwrap();
@@ -447,8 +748,8 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     let r1 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
     let install = TrustInstallRequest { roster: r1 };
     let (auth1, duplicate): (Authority, Authority) = tokio::join!(
-        post_control(sock, "/v1/trust/install", &install),
-        post_control(sock, "/v1/trust/install", &install),
+        post_control(sock, "/v2/trust/install", &install),
+        post_control(sock, "/v2/trust/install", &install),
     );
     assert_eq!(auth1, duplicate);
     assert_eq!(auth1.generation.get(), 1);
@@ -482,7 +783,7 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     );
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r2.clone() },
     )
     .await;
@@ -501,7 +802,7 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     let r3 = fixture.sign_roster(4, 3, &[(&dev_a, &fixture.hot_a.jwk)]);
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r3.clone() },
     )
     .await;
@@ -521,8 +822,8 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     let appr10 = fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 10, &empty_barrier);
     let apply = TrustApplyRequest { decision: appr10 };
     let (first, second): (TrustApplyResponse, TrustApplyResponse) = tokio::join!(
-        post_control(sock, "/v1/trust/apply", &apply),
-        post_control(sock, "/v1/trust/apply", &apply),
+        post_control(sock, "/v2/trust/apply", &apply),
+        post_control(sock, "/v2/trust/apply", &apply),
     );
     assert_ne!(first.changed, second.changed);
     let ev4 = sse.next_event(Duration::from_secs(3)).await.unwrap();
@@ -540,7 +841,7 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     let rev1 = fixture.sign_revoke(&fixture.hot_a, 3, &app_cid, None, 1);
     let rev_resp: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: rev1 },
     )
     .await;
@@ -560,7 +861,7 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     let appr11 = fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 11, &empty_barrier);
     let appr11_resp: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: appr11.clone(),
         },
@@ -581,7 +882,7 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     // Verify public trust.list revision matches committed revision 6 at quiescent point.
     let evidence: Evidence = post_control(
         sock,
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid: app_cid.clone(),
             device_id: None,
@@ -596,13 +897,13 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     // stale lower counter, and failed rollback write -> ZERO trust.changed events.
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r3 },
     )
     .await;
     let dup_apply: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: appr11 },
     )
     .await;
@@ -612,7 +913,7 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
         fixture.sign_approve(&fixture.hot_a, 3, &app_cid, None, 2, &empty_barrier);
     let stale_apply: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: stale_apply_jws,
         },
@@ -622,7 +923,7 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
 
     let rollback = post_raw(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         "application/json",
         to_string_canonical(&TrustInstallRequest { roster: r2 })
             .unwrap()
@@ -634,7 +935,7 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     let old_epoch = fixture.sign_revoke(&fixture.hot_a, 1, &app_cid, None, 50);
     let rejected = post_raw(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         "application/json",
         to_string_canonical(&TrustApplyRequest {
             decision: old_epoch,
@@ -646,13 +947,14 @@ async fn trust_changed_01_02_03_install_apply_metadata_and_noop_silence() {
     assert_eq!(rejected.status, 409);
 
     // Fence: commit a content file and assert content.headChanged is the very next event.
-    let fence_rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"f")
+    let fence_rec: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"f")
         .await
         .json();
     let fence: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/silence-fence.txt").unwrap(),
@@ -685,34 +987,48 @@ async fn trust_changed_04_05_06_07_filters_replay_checkpoint_and_restart() {
         DaemonProcess::spawn(SpawnOptions::new(&state_dir).with_trust_root(&root_jwk)).await;
     let sock = daemon.socket_path();
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
+    let info_root: ipab_protocol::v2::RootSnapshot = post_control(
+        sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     let dev_a = info.device_id.clone();
     let pre_cursor = info.cursor.to_string();
     let unrelated_sid = "33333333-3333-4333-8333-333333333333";
 
     let mut sub_exact = SseClient::connect(
         sock,
-        &format!("topics=trust.changed&sessions={unrelated_sid}"),
+        &format!("topics=trust.changed&sessions={unrelated_sid}&roots={unrelated_sid}"),
         None,
     )
     .await
     .expect("exact");
     let mut sub_wild = SseClient::connect(
         sock,
-        &format!("topics=trust.*&sessions={unrelated_sid}"),
+        &format!("topics=trust.*&sessions={unrelated_sid}&roots={unrelated_sid}"),
         None,
     )
     .await
     .expect("wild");
-    let mut sub_all = SseClient::connect(sock, &format!("topics=*&sessions={unrelated_sid}"), None)
-        .await
-        .expect("all");
-    let mut sub_content = SseClient::connect(sock, "topics=content.*&sessions=*", None)
+    let mut sub_all = SseClient::connect(
+        sock,
+        &format!("topics=*&sessions={unrelated_sid}&roots=*"),
+        None,
+    )
+    .await
+    .expect("all");
+    let mut sub_content = SseClient::connect(sock, "topics=content.*&sessions=*&roots=*", None)
         .await
         .expect("content");
-    let mut sub_session = SseClient::connect(sock, "topics=session.*&sessions=*", None)
-        .await
-        .expect("session");
+    let mut sub_session = SseClient::connect(
+        sock,
+        &format!("topics=session.*&sessions=*&roots={unrelated_sid}"),
+        None,
+    )
+    .await
+    .expect("session");
 
     for s in [
         &mut sub_exact,
@@ -729,7 +1045,7 @@ async fn trust_changed_04_05_06_07_filters_replay_checkpoint_and_restart() {
     let r1 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
     let _: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r1 },
     )
     .await;
@@ -744,13 +1060,14 @@ async fn trust_changed_04_05_06_07_filters_replay_checkpoint_and_restart() {
     }
 
     // Content fence verifies content.* did not get trust.changed.
-    let rec: Receipt = post_raw(sock, "/v1/content/file", "application/octet-stream", b"x")
+    let rec: Receipt = post_raw(sock, "/v2/content/file", "application/octet-stream", b"x")
         .await
         .json();
     let commit: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/f.txt").unwrap(),
@@ -783,7 +1100,7 @@ async fn trust_changed_04_05_06_07_filters_replay_checkpoint_and_restart() {
     }
 
     // Replay from pre_cursor -> trust.changed, then content.headChanged, then checkpoint at commit.cursor.
-    let mut replay = SseClient::connect(sock, "topics=*&sessions=*", Some(&pre_cursor))
+    let mut replay = SseClient::connect(sock, "topics=*&sessions=*&roots=*", Some(&pre_cursor))
         .await
         .expect("replay");
     let r_ev1 = replay.next_event(Duration::from_secs(3)).await.unwrap();
@@ -797,9 +1114,10 @@ async fn trust_changed_04_05_06_07_filters_replay_checkpoint_and_restart() {
 
     // Replay from trust.changed cursor excludes trust.changed itself.
     let tc_id = ev_exact.id.clone().unwrap();
-    let mut replay_after = SseClient::connect(sock, "topics=trust.*&sessions=*", Some(&tc_id))
-        .await
-        .expect("replay after tc");
+    let mut replay_after =
+        SseClient::connect(sock, "topics=trust.*&sessions=*&roots=*", Some(&tc_id))
+            .await
+            .expect("replay after tc");
     let cp_after = replay_after
         .next_event(Duration::from_secs(3))
         .await
@@ -824,7 +1142,7 @@ async fn trust_changed_04_05_06_07_filters_replay_checkpoint_and_restart() {
         DaemonProcess::spawn(SpawnOptions::new(&state_dir).with_trust_root(&root_jwk)).await;
     let sock2 = daemon2.socket_path();
 
-    let err_old_boot = SseClient::connect(sock2, "topics=trust.*&sessions=*", Some(&tc_id))
+    let err_old_boot = SseClient::connect(sock2, "topics=trust.*&sessions=*&roots=*", Some(&tc_id))
         .await
         .err()
         .expect("old-boot cursor must return 409");
@@ -834,14 +1152,14 @@ async fn trust_changed_04_05_06_07_filters_replay_checkpoint_and_restart() {
         ErrorCode::EventsInvalidCursor
     );
 
-    let auth_after: Authority = post_control(sock2, "/v1/trust/inspect", &Empty {}).await;
+    let auth_after: Authority = post_control(sock2, "/v2/trust/inspect", &Empty {}).await;
     assert_eq!(auth_after.generation.get(), 1);
     assert_eq!(auth_after.epoch.get(), 1);
     let evidence: Evidence = post_control(
         sock2,
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
-            app_cid: info.head_cid,
+            app_cid: info_root.head_cid,
             device_id: None,
             after: None,
             limit: UInt::new(16),
@@ -870,21 +1188,21 @@ async fn trust_changed_08_concurrent_revoke_vs_session_start() {
         "setTimeout(() => process.exit(0), 150);\n",
     )
     .await;
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let roster = fixture.sign_roster(1, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
     let _: Authority =
-        post_control(sock, "/v1/trust/install", &TrustInstallRequest { roster }).await;
+        post_control(sock, "/v2/trust/install", &TrustInstallRequest { roster }).await;
 
     let empty_barrier = common::compute_barrier(&[], &[]);
     let approve = fixture.sign_approve(&fixture.hot_a, 1, &app_cid, None, 1, &empty_barrier);
     let _: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: approve },
     )
     .await;
 
-    let mut sse = SseClient::connect(sock, "topics=trust.*,session.*&sessions=*", None)
+    let mut sse = SseClient::connect(sock, "topics=trust.*,session.*&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
     let _ = sse.next_event(Duration::from_secs(3)).await.unwrap();
@@ -901,13 +1219,13 @@ async fn trust_changed_08_concurrent_revoke_vs_session_start() {
     let (rev_resp, start_resp) = tokio::join!(
         post_raw(
             sock,
-            "/v1/trust/apply",
+            "/v2/trust/apply",
             "application/json",
             rev_body.as_bytes()
         ),
         post_raw(
             sock,
-            "/v1/session/start",
+            "/v2/session/start",
             "application/json",
             start_body.as_bytes()
         ),
@@ -923,7 +1241,7 @@ async fn trust_changed_08_concurrent_revoke_vs_session_start() {
     // Subsequent session.start after revocation MUST fail with 403 trust.untrusted.
     let after_resp = post_raw(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         "application/json",
         start_body.as_bytes(),
     )

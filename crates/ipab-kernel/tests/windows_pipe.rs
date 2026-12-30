@@ -25,7 +25,7 @@ async fn ipc_09_10_identification_pipe_authenticates_after_first_byte() {
     assert_ne!(ok, 0);
     assert_eq!(pid, std::process::id());
     client.write_all(b"P").await.unwrap();
-    client.write_all(b"OST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+    client.write_all(b"OST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
     let mut status = [0; 12];
     tokio::time::timeout(Duration::from_secs(5), client.read_exact(&mut status))
         .await

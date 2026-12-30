@@ -11,11 +11,13 @@ use common::{
     get_raw, post_control, post_raw, verify_car_v1, workspace_root, DaemonProcess, SpawnOptions,
     WorkspaceTempDir,
 };
+use ipab_protocol::v2::{
+    ContentCommitRequest, ContentCommitResponse, ContentInspectRequest, ContentListRequest, Target,
+};
 use ipab_protocol::{
-    Availability, Change, Cid, Condition, ContentCommitRequest, ContentCommitResponse,
-    ContentInspectRequest, ContentListRequest, ContentProbeRequest, ErrorCode, Inspection, Node,
-    Page, Path as IpabPath, Presence, Receipt, Target, UInt, HEADER_IPAB_NODE_CID,
-    HEADER_IPAB_ROOT_CID, MEDIA_TYPE_CAR_V1,
+    Availability, Change, Cid, Condition, ContentProbeRequest, ErrorCode, Inspection, Node, Page,
+    Path as IpabPath, Presence, Receipt, UInt, HEADER_IPAB_NODE_CID, HEADER_IPAB_ROOT_CID,
+    MEDIA_TYPE_CAR_V1,
 };
 
 const MANDATORY_JSON_TID: &str = "bafyreih6dqouekbhhaxm6vzlueav7k3dw37mxjmhsybbn5qzgv37mq57am";
@@ -54,7 +56,7 @@ async fn content_01_unixfs_golden_vectors_black_box() {
 
         let data = generate_pattern_bytes(byte_len);
         let receipt: Receipt =
-            post_raw(sock, "/v1/content/file", "application/octet-stream", &data)
+            post_raw(sock, "/v2/content/file", "application/octet-stream", &data)
                 .await
                 .json();
         assert_eq!(
@@ -66,8 +68,9 @@ async fn content_01_unixfs_golden_vectors_black_box() {
         let mount = format!("/{id}.bin");
         let _: ContentCommitResponse = post_control(
             sock,
-            "/v1/content/commit",
+            "/v2/content/commit",
             &ContentCommitRequest {
+                root_id: "main".into(),
                 expected_head: None,
                 changes: vec![Change::Bind {
                     path: IpabPath::parse(&mount).unwrap(),
@@ -81,7 +84,7 @@ async fn content_01_unixfs_golden_vectors_black_box() {
         // Export CARv1 and independently verify block count, digests, and exact root block bytes.
         let car_resp = get_raw(
             sock,
-            &format!("/v1/content/car?root=head&path=%2F{id}.bin"),
+            &format!("/v2/content/car?rootId=main&path=%2F{id}.bin"),
             &[],
         )
         .await;
@@ -108,7 +111,7 @@ async fn content_01_unixfs_golden_vectors_black_box() {
         if let Some(range_hdr) = v["input"]["range"].as_str() {
             let range_resp = get_raw(
                 sock,
-                &format!("/v1/content/file?root=head&path=%2F{id}.bin"),
+                &format!("/v2/content/file?rootId=main&path=%2F{id}.bin"),
                 &[("Range", range_hdr)],
             )
             .await;
@@ -141,13 +144,13 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
 
     // Shared entry file for all type vectors.
     let entry_receipt: Receipt =
-        post_raw(sock, "/v1/content/file", "application/octet-stream", b"{}")
+        post_raw(sock, "/v2/content/file", "application/octet-stream", b"{}")
             .await
             .json();
     let default_manifest = b"title: ' Demo '\nentry: index.json\ntype: type.yaml\n";
     let manifest_receipt: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         default_manifest,
     )
@@ -167,7 +170,7 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
             let expected_tid = v["expected"]["tid"].as_str().unwrap();
             let type_receipt: Receipt = post_raw(
                 sock,
-                "/v1/content/file",
+                "/v2/content/file",
                 "application/octet-stream",
                 yaml.as_bytes(),
             )
@@ -177,8 +180,9 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
             let mount = format!("/types/{id}");
             let _: ContentCommitResponse = post_control(
                 sock,
-                "/v1/content/commit",
+                "/v2/content/commit",
                 &ContentCommitRequest {
+                    root_id: "main".into(),
                     expected_head: None,
                     changes: vec![
                         Change::Bind {
@@ -203,10 +207,10 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
 
             let insp: Inspection = post_control(
                 sock,
-                "/v1/content/inspect",
+                "/v2/content/inspect",
                 &ContentInspectRequest {
-                    target: Target {
-                        root: None,
+                    target: Target::Root {
+                        root_id: "main".into(),
                         path: IpabPath::parse(&mount).unwrap(),
                     },
                 },
@@ -228,7 +232,7 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
         } else if kind == "manifest" {
             let m_receipt: Receipt = post_raw(
                 sock,
-                "/v1/content/file",
+                "/v2/content/file",
                 "application/octet-stream",
                 yaml.as_bytes(),
             )
@@ -236,7 +240,7 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
             .json();
             let t_receipt: Receipt = post_raw(
                 sock,
-                "/v1/content/file",
+                "/v2/content/file",
                 "application/octet-stream",
                 b"contentType: application/json\n",
             )
@@ -272,8 +276,9 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
             }
             let _: ContentCommitResponse = post_control(
                 sock,
-                "/v1/content/commit",
+                "/v2/content/commit",
                 &ContentCommitRequest {
+                    root_id: "main".into(),
                     expected_head: None,
                     changes,
                 },
@@ -282,10 +287,10 @@ async fn content_03_04_bundle_tid_golden_vectors_and_schema_distinction() {
 
             let insp: Inspection = post_control(
                 sock,
-                "/v1/content/inspect",
+                "/v2/content/inspect",
                 &ContentInspectRequest {
-                    target: Target {
-                        root: None,
+                    target: Target::Root {
+                        root_id: "main".into(),
                         path: IpabPath::parse(&mount).unwrap(),
                     },
                 },
@@ -357,7 +362,7 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
 
     let file1: Receipt = post_raw(
         daemon_a.socket_path(),
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"alpha-content",
     )
@@ -365,7 +370,7 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
     .json();
     let file2: Receipt = post_raw(
         daemon_a.socket_path(),
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"beta-content",
     )
@@ -374,8 +379,9 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
 
     let commit_a: ContentCommitResponse = post_control(
         daemon_a.socket_path(),
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![
                 Change::Bind {
@@ -396,10 +402,10 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
     // Directory pagination check via content.list
     let page1: Page = post_control(
         daemon_a.socket_path(),
-        "/v1/content/list",
+        "/v2/content/list",
         &ContentListRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse("/dir").unwrap(),
             },
             after: None,
@@ -414,7 +420,7 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
     // Export entire HEAD tree as CARv1 from A.
     let car_resp = get_raw(
         daemon_a.socket_path(),
-        "/v1/content/car?root=head&path=%2F",
+        "/v2/content/car?rootId=main&path=%2F",
         &[],
     )
     .await;
@@ -426,7 +432,7 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
     // Probe on B before import -> Missing.
     let before_probe: Availability = post_control(
         daemon_b.socket_path(),
-        "/v1/content/probe",
+        "/v2/content/probe",
         &ContentProbeRequest {
             cids: vec![commit_a.head_cid.clone(), file1.cid.clone()],
         },
@@ -440,7 +446,7 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
     // Import CARv1 into B; verify identical root CID and Complete probe.
     let import_resp = post_raw(
         daemon_b.socket_path(),
-        "/v1/content/car",
+        "/v2/content/car",
         MEDIA_TYPE_CAR_V1,
         &car_resp.body,
     )
@@ -451,7 +457,7 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
 
     let after_probe: Availability = post_control(
         daemon_b.socket_path(),
-        "/v1/content/probe",
+        "/v2/content/probe",
         &ContentProbeRequest {
             cids: vec![commit_a.head_cid.clone(), file1.cid.clone()],
         },
@@ -466,7 +472,7 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
     let truncated = &car_resp.body[..car_resp.body.len() / 2];
     let bad_car = post_raw(
         daemon_b.socket_path(),
-        "/v1/content/car",
+        "/v2/content/car",
         MEDIA_TYPE_CAR_V1,
         truncated,
     )
@@ -476,6 +482,57 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
         "truncated CAR must be rejected, got {}",
         bad_car.status
     );
+
+    let updated: ContentCommitResponse = post_control(
+        daemon_a.socket_path(),
+        "/v2/content/commit",
+        &ContentCommitRequest {
+            root_id: "main".into(),
+            expected_head: Some(commit_a.head_cid.clone()),
+            changes: vec![Change::Remove {
+                path: IpabPath::parse("/dir/b.txt").unwrap(),
+                expect: Condition::Equal {
+                    cid: file2.cid.clone(),
+                },
+            }],
+        },
+    )
+    .await;
+    assert_eq!(updated.previous_head, commit_a.head_cid);
+    assert_ne!(updated.head_cid, commit_a.head_cid);
+    let current: Page = post_control(
+        daemon_a.socket_path(),
+        "/v2/content/list",
+        &ContentListRequest {
+            target: Target::Root {
+                root_id: "main".into(),
+                path: IpabPath::parse("/dir").unwrap(),
+            },
+            after: page1.next.clone(),
+            limit: UInt::new(1),
+        },
+    )
+    .await;
+    assert!(current.entries.is_empty() && current.next.is_none());
+    assert_ne!(current.cid, page1.cid);
+    let page2: Page = post_control(
+        daemon_a.socket_path(),
+        "/v2/content/list",
+        &ContentListRequest {
+            target: Target::Cid {
+                cid: page1.cid.clone(),
+                path: IpabPath::parse("/").unwrap(),
+            },
+            after: page1.next,
+            limit: UInt::new(1),
+        },
+    )
+    .await;
+    assert_eq!(page2.cid, page1.cid);
+    assert_eq!(page2.entries.len(), 1);
+    assert_eq!(page2.entries[0].name, "b.txt");
+    assert_eq!(page2.entries[0].cid, file2.cid);
+    assert!(page2.next.is_none());
 }
 
 #[tokio::test]
@@ -487,18 +544,19 @@ async fn content_08_09_http_range_206_416_400_and_cross_leaf_slices() {
     // 300 KiB multi-leaf file (crosses 262144-byte UnixFS leaf boundary) + empty file.
     let data = generate_pattern_bytes(300 * 1024);
     let file_receipt: Receipt =
-        post_raw(sock, "/v1/content/file", "application/octet-stream", &data)
+        post_raw(sock, "/v2/content/file", "application/octet-stream", &data)
             .await
             .json();
     let empty_receipt: Receipt =
-        post_raw(sock, "/v1/content/file", "application/octet-stream", b"")
+        post_raw(sock, "/v2/content/file", "application/octet-stream", b"")
             .await
             .json();
 
     let commit: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![
                 Change::Bind {
@@ -517,7 +575,7 @@ async fn content_08_09_http_range_206_416_400_and_cross_leaf_slices() {
     .await;
 
     // 200 full download + headers
-    let full = get_raw(sock, "/v1/content/file?root=head&path=%2Fmulti.bin", &[]).await;
+    let full = get_raw(sock, "/v2/content/file?rootId=main&path=%2Fmulti.bin", &[]).await;
     assert_eq!(full.status, 200);
     assert_eq!(full.body, data);
     assert_eq!(full.header("accept-ranges"), Some("bytes"));
@@ -537,7 +595,7 @@ async fn content_08_09_http_range_206_416_400_and_cross_leaf_slices() {
     // 206 cross-leaf closed range
     let cross = get_raw(
         sock,
-        "/v1/content/file?root=head&path=%2Fmulti.bin",
+        "/v2/content/file?rootId=main&path=%2Fmulti.bin",
         &[("Range", "bytes=262130-262160")],
     )
     .await;
@@ -551,7 +609,7 @@ async fn content_08_09_http_range_206_416_400_and_cross_leaf_slices() {
     // 206 suffix range
     let suffix = get_raw(
         sock,
-        "/v1/content/file?root=head&path=%2Fmulti.bin",
+        "/v2/content/file?rootId=main&path=%2Fmulti.bin",
         &[("Range", "bytes=-32")],
     )
     .await;
@@ -565,7 +623,7 @@ async fn content_08_09_http_range_206_416_400_and_cross_leaf_slices() {
     // 206 clipped end range
     let clipped = get_raw(
         sock,
-        "/v1/content/file?root=head&path=%2Fmulti.bin",
+        "/v2/content/file?rootId=main&path=%2Fmulti.bin",
         &[("Range", "bytes=307190-999999")],
     )
     .await;
@@ -579,7 +637,7 @@ async fn content_08_09_http_range_206_416_400_and_cross_leaf_slices() {
     // 416 unsatisfiable range (start beyond EOF, zero suffix, range on empty file)
     let r416_eof = get_raw(
         sock,
-        "/v1/content/file?root=head&path=%2Fmulti.bin",
+        "/v2/content/file?rootId=main&path=%2Fmulti.bin",
         &[("Range", "bytes=307200-307210")],
     )
     .await;
@@ -592,7 +650,7 @@ async fn content_08_09_http_range_206_416_400_and_cross_leaf_slices() {
 
     let r416_empty = get_raw(
         sock,
-        "/v1/content/file?root=head&path=%2Fempty.bin",
+        "/v2/content/file?rootId=main&path=%2Fempty.bin",
         &[("Range", "bytes=0-0")],
     )
     .await;
@@ -603,7 +661,7 @@ async fn content_08_09_http_range_206_416_400_and_cross_leaf_slices() {
     for bad in ["bytes=100-50", "bytes=0-1,2-3", "bytes=not-a-range"] {
         let r400 = get_raw(
             sock,
-            "/v1/content/file?root=head&path=%2Fmulti.bin",
+            "/v2/content/file?rootId=main&path=%2Fmulti.bin",
             &[("Range", bad)],
         )
         .await;

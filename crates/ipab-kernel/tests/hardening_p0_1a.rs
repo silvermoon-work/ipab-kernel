@@ -13,10 +13,11 @@ use ipab_kernel::{
     canonicalize_state_dir, derive_endpoint, Endpoint, KernelConfig, KernelDaemon,
     TrustApplyFaultHook, TrustApplyFaultPoint,
 };
+use ipab_protocol::v2::KernelInfo;
 use ipab_protocol::{
-    to_string_canonical, Authority, Cid, Empty, ErrorCode, Evidence, Id, KernelInfo,
-    SessionStartRequest, Snapshot, TrustApplyRequest, TrustApplyResponse, TrustChangedEvent,
-    TrustEvaluateRequest, TrustInstallRequest, TrustListRequest, UInt, Verdict,
+    to_string_canonical, Authority, Cid, Empty, ErrorCode, Evidence, Id, SessionStartRequest,
+    Snapshot, TrustApplyRequest, TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest,
+    TrustInstallRequest, TrustListRequest, UInt, Verdict,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixStream;
@@ -58,7 +59,7 @@ struct QuiescentPreState {
 impl QuiescentPreState {
     async fn assert_unpublished(&self, endpoint: &Endpoint) {
         // A fresh subscription snapshots the ring head, unlike a buffered periodic checkpoint.
-        let mut probe = common::SseClient::connect(endpoint, "topics=*&sessions=*", None)
+        let mut probe = common::SseClient::connect(endpoint, "topics=*&sessions=*&roots=*", None)
             .await
             .expect("SSE probe while paused");
         let checkpoint = probe
@@ -93,7 +94,7 @@ async fn setup_quiescent_approved_state(
     boot_id: &str,
     keys: &common::TestTrustKeys,
 ) -> QuiescentPreState {
-    let info: KernelInfo = common::post_control(endpoint, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = common::post_control(endpoint, "/v2/kernel/inspect", &Empty {}).await;
     let local_device = info.device_id;
 
     let app_cid =
@@ -102,7 +103,7 @@ async fn setup_quiescent_approved_state(
     let roster = keys.sign_roster(1, 1, &[(&local_device, &keys.device_jwk)]);
     let auth: Authority = common::post_control(
         endpoint,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster },
     )
     .await;
@@ -113,7 +114,7 @@ async fn setup_quiescent_approved_state(
     let approve = keys.sign_approve(1, &app_cid, None, 1, ipab_trust::EMPTY_BARRIER_B64);
     let approve_resp: TrustApplyResponse = common::post_control(
         endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: approve },
     )
     .await;
@@ -121,7 +122,7 @@ async fn setup_quiescent_approved_state(
 
     let evidence: Evidence = common::post_control(
         endpoint,
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid: app_cid.clone(),
             device_id: None,
@@ -139,7 +140,7 @@ async fn setup_quiescent_approved_state(
 
     let verdict: Verdict = common::post_control(
         endpoint,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: local_device.clone(),
@@ -148,7 +149,7 @@ async fn setup_quiescent_approved_state(
     .await;
     assert!(verdict.trusted, "pre-state app must be approved");
 
-    let mut sse = common::SseClient::connect(endpoint, "topics=*&sessions=*", None)
+    let mut sse = common::SseClient::connect(endpoint, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
     let ckpt = sse
@@ -173,7 +174,7 @@ async fn setup_quiescent_approved_state(
 async fn write_raw_trust_apply_request(endpoint: &Endpoint, req: &TrustApplyRequest) -> UnixStream {
     let body = to_string_canonical(req).expect("canonicalize TrustApplyRequest");
     let mut raw = format!(
-        "POST /v1/trust/apply HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "POST /v2/trust/apply HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
@@ -314,14 +315,14 @@ async fn p0_1a_path_a_caller_http_disconnect_after_commit_before_event_append() 
 
     // Verify trust.inspect, trust.list (revision = R+1), and trust.evaluate (revoked).
     let authority: Authority =
-        common::post_control(running.endpoint(), "/v1/trust/inspect", &Empty {}).await;
+        common::post_control(running.endpoint(), "/v2/trust/inspect", &Empty {}).await;
     assert_eq!(authority.generation.get(), 1);
     assert_eq!(authority.epoch.get(), 1);
     assert!(authority.roster.is_some());
 
     let evidence: Evidence = common::post_control(
         running.endpoint(),
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid: pre.app_cid.clone(),
             device_id: None,
@@ -335,7 +336,7 @@ async fn p0_1a_path_a_caller_http_disconnect_after_commit_before_event_append() 
 
     let verdict: Verdict = common::post_control(
         running.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: pre.app_cid.clone(),
             device_id: pre.local_device.clone(),
@@ -352,7 +353,7 @@ async fn p0_1a_path_a_caller_http_disconnect_after_commit_before_event_append() 
     .unwrap();
     let start_resp = common::post_raw(
         running.endpoint(),
-        "/v1/session/start",
+        "/v2/session/start",
         "application/json",
         start_body.as_bytes(),
     )
@@ -478,14 +479,14 @@ async fn p0_1a_path_b_post_commit_sigkill_before_event_append_and_restart() {
 
     // 1. Durable revocation survived SIGKILL: trust.inspect valid, trust.list reports revision R+1.
     let authority: Authority =
-        common::post_control(restarted.endpoint(), "/v1/trust/inspect", &Empty {}).await;
+        common::post_control(restarted.endpoint(), "/v2/trust/inspect", &Empty {}).await;
     assert_eq!(authority.generation.get(), 1);
     assert_eq!(authority.epoch.get(), 1);
     assert!(authority.roster.is_some());
 
     let evidence: Evidence = common::post_control(
         restarted.endpoint(),
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid: pre.app_cid.clone(),
             device_id: None,
@@ -504,7 +505,7 @@ async fn p0_1a_path_b_post_commit_sigkill_before_event_append_and_restart() {
     // 2. trust.evaluate reflects revoked verdict, and session.start is rejected with 403 trust.untrusted.
     let verdict: Verdict = common::post_control(
         restarted.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: pre.app_cid.clone(),
             device_id: pre.local_device.clone(),
@@ -523,7 +524,7 @@ async fn p0_1a_path_b_post_commit_sigkill_before_event_append_and_restart() {
     .unwrap();
     let start_resp = common::post_raw(
         restarted.endpoint(),
-        "/v1/session/start",
+        "/v2/session/start",
         "application/json",
         start_body.as_bytes(),
     )
@@ -534,7 +535,7 @@ async fn p0_1a_path_b_post_commit_sigkill_before_event_append_and_restart() {
     // 3. Old boot's SSE Last-Event-ID cursor is rejected with 409 events.invalidCursor.
     let resume_err = common::SseClient::connect(
         restarted.endpoint(),
-        "topics=*&sessions=*",
+        "topics=*&sessions=*&roots=*",
         Some(&pre.checkpoint_id),
     )
     .await
@@ -549,7 +550,7 @@ async fn p0_1a_path_b_post_commit_sigkill_before_event_append_and_restart() {
     // 4. Fresh SSE subscription connects cleanly and reconciles with a new-boot checkpoint
     //    (no cross-boot event replay).
     let mut fresh_sse =
-        common::SseClient::connect(restarted.endpoint(), "topics=*&sessions=*", None)
+        common::SseClient::connect(restarted.endpoint(), "topics=*&sessions=*&roots=*", None)
             .await
             .expect("fresh SSE 200");
     let fresh_ckpt = fresh_sse
@@ -639,14 +640,14 @@ async fn p0_1a_path_c_pre_commit_abort_preserves_prior_state_and_emits_no_event(
 
     // 1. Revision remains R, prior approval remains effective, session.start succeeds.
     let authority: Authority =
-        common::post_control(restarted.endpoint(), "/v1/trust/inspect", &Empty {}).await;
+        common::post_control(restarted.endpoint(), "/v2/trust/inspect", &Empty {}).await;
     assert_eq!(authority.generation.get(), 1);
     assert_eq!(authority.epoch.get(), 1);
     assert!(authority.roster.is_some());
 
     let evidence: Evidence = common::post_control(
         restarted.endpoint(),
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid: pre.app_cid.clone(),
             device_id: None,
@@ -664,7 +665,7 @@ async fn p0_1a_path_c_pre_commit_abort_preserves_prior_state_and_emits_no_event(
 
     let verdict: Verdict = common::post_control(
         restarted.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: pre.app_cid.clone(),
             device_id: pre.local_device.clone(),
@@ -678,7 +679,7 @@ async fn p0_1a_path_c_pre_commit_abort_preserves_prior_state_and_emits_no_event(
 
     let started: Snapshot = common::post_control(
         restarted.endpoint(),
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: pre.app_cid.clone(),
             argv: vec![],

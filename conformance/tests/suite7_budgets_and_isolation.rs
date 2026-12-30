@@ -11,11 +11,11 @@ use common::{
     find_node_binary, post_control, post_raw, upload_and_commit_node_bundle, DaemonProcess,
     SpawnOptions, SseClient, TestTrustFixture, WorkspaceTempDir,
 };
+use ipab_protocol::v2::{ContentCommitRequest, ContentCommitResponse, KernelInfo};
 use ipab_protocol::{
-    Authority, Bytes, Change, Condition, ContentCommitRequest, ContentCommitResponse, Empty,
-    ErrorCode, KernelInfo, Path as IpabPath, Payload, Receipt, SessionRequestParams,
-    SessionStartRequest, Snapshot, TrustApplyRequest, TrustApplyResponse, TrustEvaluateRequest,
-    TrustInstallRequest, UInt, Verdict,
+    Authority, Bytes, Change, Condition, Empty, ErrorCode, Path as IpabPath, Payload, Receipt,
+    SessionRequestParams, SessionStartRequest, Snapshot, TrustApplyRequest, TrustApplyResponse,
+    TrustEvaluateRequest, TrustInstallRequest, UInt, Verdict,
 };
 
 #[tokio::test]
@@ -27,7 +27,7 @@ async fn budget_01_subscription_saturation_503_kernel_busy_while_ping_and_data_s
     // Fill the entire ABI §2.3 default subscription budget (32 active SSE streams).
     let mut subs = Vec::with_capacity(32);
     for i in 0..32usize {
-        let mut s = SseClient::connect(sock, "topics=*&sessions=*", None)
+        let mut s = SseClient::connect(sock, "topics=*&sessions=*&roots=*", None)
             .await
             .unwrap_or_else(|e| panic!("subscription #{i} should succeed, got {}", e.status));
         let cp = s
@@ -39,7 +39,7 @@ async fn budget_01_subscription_saturation_503_kernel_busy_while_ping_and_data_s
     }
 
     // 33rd SSE subscription must be rejected with 503 kernel.busy!
-    let overflow = SseClient::connect(sock, "topics=*&sessions=*", None)
+    let overflow = SseClient::connect(sock, "topics=*&sessions=*&roots=*", None)
         .await
         .err()
         .expect("33rd subscription must fail with 503 kernel.busy");
@@ -48,10 +48,10 @@ async fn budget_01_subscription_saturation_503_kernel_busy_while_ping_and_data_s
 
     // While subscription plane is 100% saturated, reserved kernel.ping and independent data plane
     // MUST remain immediately responsive!
-    let _: Empty = post_control(sock, "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = post_control(sock, "/v2/kernel/ping", &Empty {}).await;
     let rec: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"unblocked-data-plane",
     )
@@ -64,8 +64,9 @@ async fn budget_01_subscription_saturation_503_kernel_busy_while_ping_and_data_s
     drop(subs.pop());
     let _: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/wake-sse.txt").unwrap(),
@@ -78,7 +79,7 @@ async fn budget_01_subscription_saturation_503_kernel_busy_while_ping_and_data_s
 
     let mut recovered = None;
     for _ in 0..20 {
-        match SseClient::connect(sock, "topics=*&sessions=*", None).await {
+        match SseClient::connect(sock, "topics=*&sessions=*&roots=*", None).await {
             Ok(client) => {
                 recovered = Some(client);
                 break;
@@ -137,13 +138,13 @@ rl.on("line", (line) => {
 "#;
 
     let app_cid = upload_and_commit_node_bundle(&sock, "/apps/sleeper", sleeper_script).await;
-    let info: KernelInfo = post_control(&sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(&sock, "/v2/kernel/inspect", &Empty {}).await;
     let roster = fixture.sign_roster(1, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
     let _: Authority =
-        post_control(&sock, "/v1/trust/install", &TrustInstallRequest { roster }).await;
+        post_control(&sock, "/v2/trust/install", &TrustInstallRequest { roster }).await;
     let v: Verdict = post_control(
         &sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: info.device_id,
@@ -160,14 +161,14 @@ rl.on("line", (line) => {
     );
     let _: TrustApplyResponse = post_control(
         &sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: approve },
     )
     .await;
 
     let started: Snapshot = post_control(
         &sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid,
             argv: vec![],
@@ -177,7 +178,7 @@ rl.on("line", (line) => {
 
     let pids_payload: Payload = post_control(
         &sock,
-        "/v1/session/request",
+        "/v2/session/request",
         &SessionRequestParams {
             session_id: started.process.session_id,
             payload: Payload {
@@ -228,5 +229,5 @@ rl.on("line", (line) => {
 
     // Lock must be released: starting a new daemon on the same state_dir succeeds immediately.
     let restarted = DaemonProcess::spawn(SpawnOptions::new(&state_dir)).await;
-    let _: Empty = post_control(restarted.socket_path(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = post_control(restarted.socket_path(), "/v2/kernel/ping", &Empty {}).await;
 }

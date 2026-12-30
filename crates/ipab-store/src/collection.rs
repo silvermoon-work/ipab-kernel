@@ -21,6 +21,11 @@ impl Protection {
     pub(super) fn new(cid: Cid, kind: ProtectionKind) -> Self {
         Self { cid, kind }
     }
+
+    #[cfg(feature = "fault-injection")]
+    pub(super) fn cid(&self) -> &Cid {
+        &self.cid
+    }
 }
 
 #[derive(Default)]

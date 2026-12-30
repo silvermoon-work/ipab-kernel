@@ -8,10 +8,12 @@ mod common;
 use common::{
     get_raw, post_control, post_raw, verify_car_v1, DaemonProcess, SpawnOptions, WorkspaceTempDir,
 };
+use ipab_protocol::v2::{
+    ContentCommitRequest, ContentCommitResponse, ContentInspectRequest, KernelInfo, Target,
+};
 use ipab_protocol::{
-    to_string_canonical, Availability, Change, Condition, ContentCommitRequest,
-    ContentCommitResponse, ContentInspectRequest, ContentProbeRequest, Empty, ErrorCode,
-    Inspection, KernelInfo, Path as IpabPath, Presence, Receipt, Target,
+    to_string_canonical, Availability, Change, Condition, ContentProbeRequest, Empty, ErrorCode,
+    Inspection, Path as IpabPath, Presence, Receipt,
 };
 
 #[tokio::test]
@@ -20,11 +22,16 @@ async fn store_01_02_cas_expected_head_409_and_atomic_batch_rollback() {
     let daemon = DaemonProcess::spawn(SpawnOptions::new(tmp.path().join("wb"))).await;
     let sock = daemon.socket_path().to_path_buf();
 
-    let info0: KernelInfo = post_control(&sock, "/v1/kernel/inspect", &Empty {}).await;
-    let r1: Receipt = post_raw(&sock, "/v1/content/file", "application/octet-stream", b"v1")
+    let info0: ipab_protocol::v2::RootSnapshot = post_control(
+        &sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
+    let r1: Receipt = post_raw(&sock, "/v2/content/file", "application/octet-stream", b"v1")
         .await
         .json();
-    let r2: Receipt = post_raw(&sock, "/v1/content/file", "application/octet-stream", b"v2")
+    let r2: Receipt = post_raw(&sock, "/v2/content/file", "application/octet-stream", b"v2")
         .await
         .json();
 
@@ -39,6 +46,7 @@ async fn store_01_02_cas_expected_head_409_and_atomic_batch_rollback() {
     let (resp1, resp2) = tokio::join!(
         async move {
             let body = to_string_canonical(&ContentCommitRequest {
+                root_id: "main".into(),
                 expected_head: Some(h0_a),
                 changes: vec![Change::Bind {
                     path: IpabPath::parse("/race.txt").unwrap(),
@@ -49,7 +57,7 @@ async fn store_01_02_cas_expected_head_409_and_atomic_batch_rollback() {
             .unwrap();
             post_raw(
                 &sock1,
-                "/v1/content/commit",
+                "/v2/content/commit",
                 "application/json",
                 body.as_bytes(),
             )
@@ -57,6 +65,7 @@ async fn store_01_02_cas_expected_head_409_and_atomic_batch_rollback() {
         },
         async move {
             let body = to_string_canonical(&ContentCommitRequest {
+                root_id: "main".into(),
                 expected_head: Some(h0_b),
                 changes: vec![Change::Bind {
                     path: IpabPath::parse("/race.txt").unwrap(),
@@ -67,7 +76,7 @@ async fn store_01_02_cas_expected_head_409_and_atomic_batch_rollback() {
             .unwrap();
             post_raw(
                 &sock2,
-                "/v1/content/commit",
+                "/v2/content/commit",
                 "application/json",
                 body.as_bytes(),
             )
@@ -84,8 +93,14 @@ async fn store_01_02_cas_expected_head_409_and_atomic_batch_rollback() {
     assert_eq!(loser.failure().error.code, ErrorCode::ContentHeadConflict);
 
     // Late batch failure must leave HEAD completely unchanged (atomic rollback).
-    let head_before: KernelInfo = post_control(&sock, "/v1/kernel/inspect", &Empty {}).await;
+    let head_before: ipab_protocol::v2::RootSnapshot = post_control(
+        &sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     let bad_batch_body = to_string_canonical(&ContentCommitRequest {
+        root_id: "main".into(),
         expected_head: Some(head_before.head_cid.clone()),
         changes: vec![
             Change::Bind {
@@ -104,7 +119,7 @@ async fn store_01_02_cas_expected_head_409_and_atomic_batch_rollback() {
     .unwrap();
     let bad_batch = post_raw(
         &sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         "application/json",
         bad_batch_body.as_bytes(),
     )
@@ -115,7 +130,12 @@ async fn store_01_02_cas_expected_head_409_and_atomic_batch_rollback() {
         ErrorCode::ContentPathConflict
     );
 
-    let head_after: KernelInfo = post_control(&sock, "/v1/kernel/inspect", &Empty {}).await;
+    let head_after: ipab_protocol::v2::RootSnapshot = post_control(
+        &sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(
         head_before.head_cid, head_after.head_cid,
         "failed multi-change batch must not mutate HEAD"
@@ -131,7 +151,7 @@ async fn store_03_04_deduplication_across_head_replacement_and_concurrent_ops() 
     let payload = vec![0x5Au8; 64 * 1024];
     let r: Receipt = post_raw(
         &sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         &payload,
     )
@@ -141,8 +161,9 @@ async fn store_03_04_deduplication_across_head_replacement_and_concurrent_ops() 
     // Commit at /orig.bin, then remove /orig.bin (HEAD replacement).
     let _: ContentCommitResponse = post_control(
         &sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/orig.bin").unwrap(),
@@ -156,7 +177,7 @@ async fn store_03_04_deduplication_across_head_replacement_and_concurrent_ops() 
     // Probe protects the subtree across HEAD replacement!
     let probe: Availability = post_control(
         &sock,
-        "/v1/content/probe",
+        "/v2/content/probe",
         &ContentProbeRequest {
             cids: vec![r.cid.clone()],
         },
@@ -166,8 +187,9 @@ async fn store_03_04_deduplication_across_head_replacement_and_concurrent_ops() 
 
     let _: ContentCommitResponse = post_control(
         &sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Remove {
                 path: IpabPath::parse("/orig.bin").unwrap(),
@@ -180,8 +202,9 @@ async fn store_03_04_deduplication_across_head_replacement_and_concurrent_ops() 
     // Re-bind the same CID at /rebound.bin with ZERO file retransmission!
     let _: ContentCommitResponse = post_control(
         &sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/rebound.bin").unwrap(),
@@ -192,7 +215,12 @@ async fn store_03_04_deduplication_across_head_replacement_and_concurrent_ops() 
     )
     .await;
 
-    let dl = get_raw(&sock, "/v1/content/file?root=head&path=%2Frebound.bin", &[]).await;
+    let dl = get_raw(
+        &sock,
+        "/v2/content/file?rootId=main&path=%2Frebound.bin",
+        &[],
+    )
+    .await;
     assert_eq!(dl.status, 200);
     assert_eq!(dl.body, payload);
 
@@ -202,12 +230,12 @@ async fn store_03_04_deduplication_across_head_replacement_and_concurrent_ops() 
         let s = sock.clone();
         handles.push(tokio::spawn(async move {
             let data = format!("concurrent-worker-payload-{i}").into_bytes();
-            let rec: Receipt = post_raw(&s, "/v1/content/file", "application/octet-stream", &data)
+            let rec: Receipt = post_raw(&s, "/v2/content/file", "application/octet-stream", &data)
                 .await
                 .json();
             let p: Availability = post_control(
                 &s,
-                "/v1/content/probe",
+                "/v2/content/probe",
                 &ContentProbeRequest {
                     cids: vec![rec.cid.clone()],
                 },
@@ -216,8 +244,9 @@ async fn store_03_04_deduplication_across_head_replacement_and_concurrent_ops() 
             assert_eq!(p.states, vec![Presence::Complete]);
             let _: ContentCommitResponse = post_control(
                 &s,
-                "/v1/content/commit",
+                "/v2/content/commit",
                 &ContentCommitRequest {
+                    root_id: "main".into(),
                     expected_head: None,
                     changes: vec![Change::Bind {
                         path: IpabPath::parse(&format!("/concurrent/f{i}.txt")).unwrap(),
@@ -247,7 +276,7 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
 
     let ra: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         payload_a,
     )
@@ -255,7 +284,7 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
     .json();
     let rb: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         &payload_b,
     )
@@ -264,8 +293,9 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
 
     let commit: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![
                 Change::Bind {
@@ -283,8 +313,14 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
     )
     .await;
 
-    let info_before: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
-    assert_eq!(info_before.head_cid, commit.head_cid);
+    let info_before: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
+    let info_before_root: ipab_protocol::v2::RootSnapshot = post_control(
+        sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
+    assert_eq!(info_before_root.head_cid, commit.head_cid);
 
     // Abruptly terminate the real ipab-kernel OS process with SIGKILL!
     let kill_status = daemon.sigkill();
@@ -297,13 +333,19 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
     let recovered = DaemonProcess::spawn(SpawnOptions::new(&state_dir)).await;
     let rsock = recovered.socket_path();
 
-    let info_after: KernelInfo = post_control(rsock, "/v1/kernel/inspect", &Empty {}).await;
+    let info_after: KernelInfo = post_control(rsock, "/v2/kernel/inspect", &Empty {}).await;
+    let info_after_root: ipab_protocol::v2::RootSnapshot = post_control(
+        rsock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(
         info_after.device_id, info_before.device_id,
         "deviceId must survive SIGKILL"
     );
     assert_eq!(
-        info_after.head_cid, info_before.head_cid,
+        info_after_root.head_cid, info_before_root.head_cid,
         "committed HEAD must survive SIGKILL"
     );
     assert_ne!(
@@ -315,7 +357,7 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
     // Verify all committed blocks and full CAR closure are 100% intact.
     let dl_a = get_raw(
         rsock,
-        "/v1/content/file?root=head&path=%2Fdocs%2Falpha.txt",
+        "/v2/content/file?rootId=main&path=%2Fdocs%2Falpha.txt",
         &[],
     )
     .await;
@@ -324,22 +366,22 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
 
     let dl_b = get_raw(
         rsock,
-        "/v1/content/file?root=head&path=%2Fdocs%2Flarge.bin",
+        "/v2/content/file?rootId=main&path=%2Fdocs%2Flarge.bin",
         &[],
     )
     .await;
     assert_eq!(dl_b.status, 200);
     assert_eq!(dl_b.body, payload_b);
 
-    let car = get_raw(rsock, "/v1/content/car?root=head&path=%2F", &[]).await;
+    let car = get_raw(rsock, "/v2/content/car?rootId=main&path=%2F", &[]).await;
     assert_eq!(car.status, 200);
     let (ordered_cids, _blocks) = verify_car_v1(&car.body);
-    assert_eq!(ordered_cids[0], info_after.head_cid.as_str());
+    assert_eq!(ordered_cids[0], info_after_root.head_cid.as_str());
 
     // Verify new commits work cleanly after crash recovery.
     let rc: Receipt = post_raw(
         rsock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"post-recovery-commit",
     )
@@ -347,9 +389,10 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
     .json();
     let _: ContentCommitResponse = post_control(
         rsock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
-            expected_head: Some(info_after.head_cid),
+            root_id: "main".into(),
+            expected_head: Some(info_after_root.head_cid),
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/docs/post.txt").unwrap(),
                 cid: rc.cid.clone(),
@@ -361,10 +404,10 @@ async fn store_07_08_09_real_sigkill_crash_recovery_preserves_head_and_blocks() 
 
     let insp: Inspection = post_control(
         rsock,
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         &ContentInspectRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse("/docs/post.txt").unwrap(),
             },
         },

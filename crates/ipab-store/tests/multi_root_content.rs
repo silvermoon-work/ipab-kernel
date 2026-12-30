@@ -635,7 +635,7 @@ mod controlled {
             StoreIoCheckpoint::CarExport => {
                 outbound.fetch_add(1, Ordering::SeqCst);
             }
-            StoreIoCheckpoint::BlockDurable { .. } | StoreIoCheckpoint::ReuseVerified { .. } => {}
+            _ => {}
         });
         // Positive controls for the same instrumented store, before the measured window.
         let mut sample = Vec::new();

@@ -17,10 +17,10 @@ use std::time::Duration;
 use ipab_kernel::{
     canonicalize_state_dir, derive_endpoint, Endpoint, KernelConfig, KernelDaemon, StoreClockHook,
 };
+use ipab_protocol::v2::{ContentCommitRequest, ContentCommitResponse};
 use ipab_protocol::{
-    to_string_canonical, Availability, Change, Cid, Condition, ContentCommitRequest,
-    ContentCommitResponse, ContentProbeRequest, Detail, Empty, ErrorCode, KernelInfo,
-    Path as IpabPath, Presence, Receipt, Target,
+    to_string_canonical, Availability, Change, Cid, Condition, ContentProbeRequest, Detail,
+    ErrorCode, Path as IpabPath, Presence, Receipt,
 };
 use ipab_store::gc::{Clock, GcHooks, ManualClock};
 use ipab_store::unixfs::CHUNK_SIZE;
@@ -123,7 +123,7 @@ async fn read_child_marker(
 async fn upload_file_http(endpoint: &Endpoint, bytes: &[u8]) -> Receipt {
     let resp = common::post_raw(
         endpoint,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         bytes,
     )
@@ -138,7 +138,7 @@ async fn upload_file_http(endpoint: &Endpoint, bytes: &[u8]) -> Receipt {
 }
 
 async fn download_file_http(endpoint: &Endpoint, encoded_path: &str) -> Vec<u8> {
-    let url = format!("/v1/content/file?root=head&path={encoded_path}");
+    let url = format!("/v2/content/file?rootId=main&path={encoded_path}");
     let resp = common::get_raw(endpoint, &url, &[]).await;
     assert_eq!(
         resp.status,
@@ -156,7 +156,7 @@ async fn commit_raw_http(
     let body = to_string_canonical(req).expect("canonicalize ContentCommitRequest");
     common::post_raw(
         endpoint,
-        "/v1/content/commit",
+        "/v2/content/commit",
         "application/json",
         body.as_bytes(),
     )
@@ -171,7 +171,7 @@ async fn verify_full_car_export_closure(
     expected_head: &Cid,
     expected_files: &[(&str, &[u8])],
 ) {
-    let car_resp = common::get_raw(endpoint, "/v1/content/car?root=head&path=%2F", &[]).await;
+    let car_resp = common::get_raw(endpoint, "/v2/content/car?rootId=main&path=%2F", &[]).await;
     assert_eq!(
         car_resp.status,
         200,
@@ -195,7 +195,7 @@ async fn verify_full_car_export_closure(
     );
 
     for (path, expected_bytes) in expected_files {
-        let target = Target {
+        let target = ipab_protocol::Target {
             root: Some(imported.cid.clone()),
             path: IpabPath::parse(path).expect("valid path"),
         };
@@ -228,8 +228,12 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
     let old_endpoint = derive_endpoint(&canonical_dir).expect("derive child endpoint");
 
     // 1. Seed initial HEAD with multi-chunk `/work/a.bin` + `/receipt.json` (v1).
-    let info0: KernelInfo =
-        common::post_control(&old_endpoint, "/v1/kernel/inspect", &Empty {}).await;
+    let info0: ipab_protocol::v2::RootSnapshot = common::post_control(
+        &old_endpoint,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     let head0 = info0.head_cid;
 
     let work_a_bytes = pattern_bytes(11, 3 * CHUNK_SIZE + 137);
@@ -240,8 +244,9 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
 
     let c1: ContentCommitResponse = common::post_control(
         &old_endpoint,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: Some(head0.clone()),
             changes: vec![
                 Change::Bind {
@@ -336,8 +341,9 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
 
     let c2: ContentCommitResponse = common::post_control(
         &old_endpoint,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: Some(head1.clone()),
             changes: vec![
                 Change::Bind {
@@ -408,8 +414,12 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
     );
 
     // 8. Verify HEAD equals committed multi-path root `head2`.
-    let info_restarted: KernelInfo =
-        common::post_control(restarted.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    let info_restarted: ipab_protocol::v2::RootSnapshot = common::post_control(
+        restarted.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(
         info_restarted.head_cid, head2,
         "published multi-path HEAD must survive concurrent GC + SIGKILL"
@@ -462,7 +472,7 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
     assert_eq!((post_gc.swept_blocks, post_gc.reclaimed_bytes), (0, 0));
     let probe: Availability = common::post_control(
         restarted.endpoint(),
-        "/v1/content/probe",
+        "/v2/content/probe",
         &ContentProbeRequest {
             cids: vec![
                 victim1,
@@ -521,7 +531,7 @@ async fn p0_2_scenario_2_receipt_cid_text_is_not_a_dag_retention_link() {
     // Confirm `X` is initially staged and Complete.
     let probe_before: Availability = common::post_control(
         running.endpoint(),
-        "/v1/content/probe",
+        "/v2/content/probe",
         &ContentProbeRequest {
             cids: vec![x_cid.clone()],
         },
@@ -543,12 +553,17 @@ async fn p0_2_scenario_2_receipt_cid_text_is_not_a_dag_retention_link() {
         .await
         .cid;
 
-    let info0: KernelInfo =
-        common::post_control(running.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    let info0: ipab_protocol::v2::RootSnapshot = common::post_control(
+        running.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     let commit: ContentCommitResponse = common::post_control(
         running.endpoint(),
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: Some(info0.head_cid.clone()),
             changes: vec![
                 Change::Bind {
@@ -604,7 +619,7 @@ async fn p0_2_scenario_2_receipt_cid_text_is_not_a_dag_retention_link() {
     //    and direct download returns `404 content.notFound`).
     let probe_after: Availability = common::post_control(
         running.endpoint(),
-        "/v1/content/probe",
+        "/v2/content/probe",
         &ContentProbeRequest {
             cids: vec![x_cid.clone(), receipt_cid.clone(), live_cid.clone()],
         },
@@ -618,7 +633,7 @@ async fn p0_2_scenario_2_receipt_cid_text_is_not_a_dag_retention_link() {
 
     let x_dl = common::get_raw(
         running.endpoint(),
-        &format!("/v1/content/file?root={}&path=%2F", x_cid.as_str()),
+        &format!("/v2/content/file?cid={}&path=%2F", x_cid.as_str()),
         &[],
     )
     .await;
@@ -637,7 +652,7 @@ async fn p0_2_scenario_2_receipt_cid_text_is_not_a_dag_retention_link() {
     );
     let probe_restarted: Availability = common::post_control(
         restarted.endpoint(),
-        "/v1/content/probe",
+        "/v2/content/probe",
         &ContentProbeRequest {
             cids: vec![x_cid, receipt_cid, live_cid],
         },
@@ -676,8 +691,12 @@ async fn p0_2_scenario_3_competing_multipath_cas_conflict_and_sigkill_restart() 
     let old_endpoint = derive_endpoint(&canonical_dir).expect("derive child endpoint");
 
     // 1. Seed initial HEAD (`head1`) with `/work/a.bin` + `/receipt.json`.
-    let info0: KernelInfo =
-        common::post_control(&old_endpoint, "/v1/kernel/inspect", &Empty {}).await;
+    let info0: ipab_protocol::v2::RootSnapshot = common::post_control(
+        &old_endpoint,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     let work_a_bytes = pattern_bytes(5, CHUNK_SIZE + 55);
     let receipt_v1_bytes = br#"{"step":1,"branch":"init"}"#.to_vec();
     let a_cid = upload_file_http(&old_endpoint, &work_a_bytes).await.cid;
@@ -685,8 +704,9 @@ async fn p0_2_scenario_3_competing_multipath_cas_conflict_and_sigkill_restart() 
 
     let c1: ContentCommitResponse = common::post_control(
         &old_endpoint,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: Some(info0.head_cid),
             changes: vec![
                 Change::Bind {
@@ -723,6 +743,7 @@ async fn p0_2_scenario_3_competing_multipath_cas_conflict_and_sigkill_restart() 
     let branch_b_cid = upload_file_http(&old_endpoint, &branch_b_bytes).await.cid;
 
     let req_a = ContentCommitRequest {
+        root_id: "main".into(),
         expected_head: Some(head1.clone()),
         changes: vec![
             Change::Bind {
@@ -745,6 +766,7 @@ async fn p0_2_scenario_3_competing_multipath_cas_conflict_and_sigkill_restart() 
         ],
     };
     let req_b = ContentCommitRequest {
+        root_id: "main".into(),
         expected_head: Some(head1.clone()),
         changes: vec![
             Change::Bind {
@@ -841,8 +863,12 @@ async fn p0_2_scenario_3_competing_multipath_cas_conflict_and_sigkill_restart() 
         .expect("restart daemon after competing CAS + SIGKILL");
     assert_ne!(restarted.boot_id(), old_boot_id);
 
-    let info_restarted: KernelInfo =
-        common::post_control(restarted.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    let info_restarted: ipab_protocol::v2::RootSnapshot = common::post_control(
+        restarted.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(info_restarted.head_cid, winner_head);
 
     // 5. Verify winner's entire multi-path closure + CAR export survived uncorrupted,
@@ -866,7 +892,7 @@ async fn p0_2_scenario_3_competing_multipath_cas_conflict_and_sigkill_restart() 
 
     let loser_dl = common::get_raw(
         restarted.endpoint(),
-        &format!("/v1/content/file?root=head&path={loser_branch_encoded}"),
+        &format!("/v2/content/file?rootId=main&path={loser_branch_encoded}"),
         &[],
     )
     .await;
