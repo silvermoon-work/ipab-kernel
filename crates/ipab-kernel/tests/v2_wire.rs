@@ -374,6 +374,7 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
     use ipab_store::gc::ManualClock;
     use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
 
+    let (logs, _tracing) = gc_logs();
     fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         fs::read_dir(dir)
             .unwrap()
@@ -403,10 +404,11 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
             elapsed: ticks,
             completed: finished,
             store_hooks: None,
+            before_pressure_check: None,
         });
         let kernel = KernelDaemon::start(config).await.unwrap();
         let endpoint = kernel.endpoint();
-        assert_eq!(gc_completed(&mut rounds).await.sources, "startup");
+        let startup_generation = gc_success(&mut rounds, "startup").await.generation;
         let x = upload(endpoint, "orphan X").await;
         let s = upload(endpoint, "shared S").await;
         let y = upload(endpoint, "retained Y").await;
@@ -448,6 +450,14 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
                     (400, &json!("protocol.invalidRequest"))
                 );
             }
+            if manual {
+                let (code, error) =
+                    request(endpoint, "POST", "/v2/gc/run?forceExpire=true", "{}").await;
+                assert_eq!(
+                    (code, &error["error"]["code"]),
+                    (400, &json!("protocol.invalidRequest"))
+                );
+            }
         }
         let before = snapshot(&blocks);
         for (tick, expired) in [(900, false), (1800, true)] {
@@ -460,12 +470,21 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
                 ipab_protocol::v2::success("gc.run", body.to_string().as_bytes()).unwrap();
                 Some(body)
             } else {
+                time.send_replace(Duration::from_secs(tick - 1));
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), rounds.recv())
+                        .await
+                        .is_err()
+                );
                 time.send_replace(Duration::from_secs(tick));
                 None
             };
-            let round = gc_completed(&mut rounds).await;
-            assert_eq!(round.sources, if manual { "manual" } else { "timer" });
-            let report = round.report.unwrap();
+            let sources = if manual { "manual" } else { "timer" };
+            let report = gc_success(&mut rounds, sources).await;
+            assert_eq!(
+                report.generation,
+                startup_generation + if expired { 2 } else { 1 }
+            );
             if let Some(wire) = wire {
                 assert_eq!(
                     wire,
@@ -499,6 +518,24 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
                 expired
             );
             if expired {
+                let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+                let line = logs
+                    .lines()
+                    .find(|line| {
+                        line.contains(&format!("sources={sources} "))
+                            && line.contains(&format!("generation=Some({})", report.generation))
+                    })
+                    .expect("post-expiry physical bytes must appear in real completion logs");
+                assert!(line.contains("result=\"complete\""), "{line}");
+                assert!(
+                    line.contains(&format!("swept=Some({})", report.swept_blocks)),
+                    "{line}"
+                );
+                assert!(
+                    line.contains(&format!("bytes=Some({})", report.reclaimed_bytes)),
+                    "{line}"
+                );
+                assert_gc_elapsed(line);
                 assert!(!deleted.is_empty());
                 for cid in [&s, &y] {
                     assert!(after.keys().any(|path| path.contains(cid.as_str())));
@@ -531,7 +568,7 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
             }
             eprintln!(
                 "{} generation={} expired={expired} report={report:?} deleted={:?}",
-                round.sources,
+                sources,
                 report.generation,
                 deleted
                     .iter()
@@ -608,6 +645,18 @@ async fn gc_completed(
         .unwrap()
 }
 
+async fn gc_success(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<ipab_kernel::GcTestRound>,
+    sources: &str,
+) -> ipab_store::gc::GcReport {
+    let round = gc_completed(rx).await;
+    assert_eq!(
+        (round.sources.as_str(), round.outcome, round.retry_after),
+        (sources, "complete", None)
+    );
+    round.report.unwrap()
+}
+
 #[tokio::test]
 async fn gc_busy_precedes_slow_budget_and_disconnected_manual_round_drains() {
     use ipab_kernel::GcTestHooks;
@@ -648,6 +697,7 @@ async fn gc_busy_precedes_slow_budget_and_disconnected_manual_round_drains() {
             entered,
             release: Mutex::new(gate),
         })),
+        before_pressure_check: None,
     });
     let kernel = KernelDaemon::start(config.clone()).await.unwrap();
     let endpoint = kernel.endpoint();
@@ -720,18 +770,50 @@ async fn gc_busy_precedes_slow_budget_and_disconnected_manual_round_drains() {
     assert!(!followup.is_finished());
     release.send(()).unwrap();
     assert_eq!(followup.await.unwrap().0, 200);
-    assert_eq!(gc_completed(&mut rounds).await.sources, "manual");
-    kernel.shutdown().await.unwrap();
+    assert_eq!(
+        gc_success(&mut rounds, "manual").await.generation,
+        timer + 1
+    );
+
+    let mut observer = gc_shutdown_observer(kernel.endpoint()).await;
+    let mut waiting = connect(kernel.endpoint()).await;
+    waiting.write_all(b"POST /v2/gc/run HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
+    let draining = enter(&mut at_gate).await;
+    let shutdown = tokio::spawn(kernel.shutdown());
+    gc_wait_for_ipc_shutdown(&mut observer).await;
+    assert!(!shutdown.is_finished());
+    assert!(rounds.try_recv().is_err());
+    release.send(()).unwrap();
+    assert_eq!(gc_success(&mut rounds, "manual").await.generation, draining);
+    shutdown.await.unwrap().unwrap();
 
     config.allow_manual_gc = false;
     // Reset the isolated scheduling clock before reopening the same store.
     time.send_replace(Duration::ZERO);
     let reopen_config = KernelConfig::new(&config.state_dir);
     let kernel = KernelDaemon::start(config).await.unwrap();
-    enter(&mut at_gate).await;
+    assert_eq!(enter(&mut at_gate).await, draining + 1);
     let (code, err) = request(kernel.endpoint(), "POST", "/v2/gc/run", "{}").await;
     assert_eq!((code, &err["error"]["code"]), (403, &json!("gc.disabled")));
-    let mut observer = BufReader::new(connect(kernel.endpoint()).await);
+    let mut observer = gc_shutdown_observer(kernel.endpoint()).await;
+    let shutdown = tokio::spawn(kernel.shutdown());
+    gc_wait_for_ipc_shutdown(&mut observer).await;
+    assert!(!shutdown.is_finished());
+    release.send(()).unwrap();
+    let stopped = gc_completed(&mut rounds).await;
+    assert_eq!(
+        (stopped.sources.as_str(), stopped.outcome),
+        ("startup", "stopped")
+    );
+    shutdown.await.unwrap().unwrap();
+    let reopened = KernelDaemon::start(reopen_config).await.unwrap();
+    reopened.shutdown().await.unwrap();
+}
+
+async fn gc_shutdown_observer(
+    endpoint: &Endpoint,
+) -> BufReader<impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin> {
+    let mut observer = BufReader::new(connect(endpoint).await);
     observer.get_mut().write_all(b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}").await.unwrap();
     let mut line = String::new();
     assert_ne!(observer.read_line(&mut line).await.unwrap(), 0);
@@ -746,24 +828,123 @@ async fn gc_busy_precedes_slow_budget_and_disconnected_manual_round_drains() {
     let mut body = [0; 2];
     observer.read_exact(&mut body).await.unwrap();
     assert_eq!(&body, b"{}");
-    let shutdown = tokio::spawn(kernel.shutdown());
+    observer
+}
+
+async fn gc_wait_for_ipc_shutdown(observer: &mut (impl tokio::io::AsyncRead + Unpin)) {
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), observer.read(&mut body))
-            .await
-            .unwrap()
-            .unwrap(),
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            observer.read(&mut [0; 1])
+        )
+        .await
+        .unwrap()
+        .unwrap(),
         0
     );
-    assert!(!shutdown.is_finished());
+}
+
+#[tokio::test]
+async fn gc_manual_race_has_one_winner_and_respects_non_gc_slow_budget() {
+    use ipab_kernel::GcTestHooks;
+    use ipab_store::{commit::CommitCheckpoint, gc::GcHooks};
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    struct Gate(Mutex<std::sync::mpsc::Receiver<()>>);
+    impl GcHooks for Gate {
+        fn on_before_sweep_batch(&self, _: u64, index: usize) {
+            if index == 0 {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let (_time, elapsed) = tokio::sync::watch::channel(Duration::ZERO);
+    let (completed, mut rounds) = tokio::sync::mpsc::unbounded_channel();
+    let (release, latch) = std::sync::mpsc::channel();
+    let mut config = KernelConfig::new(tmp.path().join("wb"));
+    config.allow_manual_gc = true;
+    config.max_slow_ops = 2;
+    config.gc_test_hooks = Some(GcTestHooks {
+        elapsed,
+        completed,
+        store_hooks: Some(Arc::new(Gate(Mutex::new(latch)))),
+        before_pressure_check: None,
+    });
+    let kernel = KernelDaemon::start(config).await.unwrap();
+    let endpoint = kernel.endpoint();
     release.send(()).unwrap();
-    let stopped = gc_completed(&mut rounds).await;
+    let generation = gc_success(&mut rounds, "startup").await.generation;
+    let (at_commit, mut commits) = tokio::sync::mpsc::unbounded_channel();
+    let (commit_release, commit_latch) = std::sync::mpsc::channel();
+    let commit_latch = Mutex::new(commit_latch);
+    kernel
+        .content_store()
+        .set_commit_hook(move |_, checkpoint| {
+            if checkpoint == CommitCheckpoint::Queued {
+                at_commit.send(()).unwrap();
+                commit_latch
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .unwrap();
+            }
+        });
+    let cid = upload(endpoint, "non-GC slow slot").await;
+    let mut work = tokio::task::JoinSet::new();
+    for path in ["/one", "/two"] {
+        let endpoint = endpoint.clone();
+        let cid = cid.clone();
+        work.spawn(async move { bind(&endpoint, &json!("main"), path, &cid).await });
+        tokio::time::timeout(Duration::from_secs(5), commits.recv())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let (code, error) = request(endpoint, "POST", "/v2/gc/run", "{}").await;
     assert_eq!(
-        (stopped.sources.as_str(), stopped.outcome),
-        ("startup", "stopped")
+        (code, &error["error"]["code"]),
+        (503, &json!("kernel.busy"))
     );
-    shutdown.await.unwrap().unwrap();
-    let reopened = KernelDaemon::start(reopen_config).await.unwrap();
-    reopened.shutdown().await.unwrap();
+    for _ in 0..2 {
+        commit_release.send(()).unwrap();
+    }
+    for _ in 0..2 {
+        work.join_next().await.unwrap().unwrap();
+    }
+    let mut requests = tokio::task::JoinSet::new();
+    let go = Arc::new(tokio::sync::Barrier::new(3));
+    for _ in 0..2 {
+        let endpoint = endpoint.clone();
+        let go = Arc::clone(&go);
+        requests.spawn(async move {
+            go.wait().await;
+            request(&endpoint, "POST", "/v2/gc/run", "{}").await
+        });
+    }
+    go.wait().await;
+    let (code, error) = tokio::time::timeout(Duration::from_secs(5), requests.join_next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!((code, &error["error"]["code"]), (409, &json!("gc.busy")));
+    assert!(rounds.try_recv().is_err());
+    release.send(()).unwrap();
+    assert_eq!(requests.join_next().await.unwrap().unwrap().0, 200);
+    assert_eq!(
+        gc_success(&mut rounds, "manual").await.generation,
+        generation + 1
+    );
+    assert!(rounds.try_recv().is_err());
+    kernel.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -783,6 +964,7 @@ async fn gc_frozen_rounds_back_off_without_disabling_manual_admission() {
         elapsed,
         completed,
         store_hooks: None,
+        before_pressure_check: None,
     });
     let kernel = KernelDaemon::start(config).await.unwrap();
     let endpoint = kernel.endpoint();
@@ -845,6 +1027,7 @@ async fn gc_pressure_threshold_and_cooldown_follow_committed_bytes() {
         elapsed,
         completed,
         store_hooks: None,
+        before_pressure_check: None,
     });
     let kernel = KernelDaemon::start(config).await.unwrap();
     let endpoint = kernel.endpoint();
@@ -891,11 +1074,135 @@ async fn gc_pressure_threshold_and_cooldown_follow_committed_bytes() {
 }
 
 #[tokio::test]
+async fn gc_pressure_cooldown_starts_after_delayed_preflight_and_rechecks_usage() {
+    use ipab_kernel::{GcTestHooks, StoreClockHook};
+    use ipab_store::gc::ManualClock;
+    use std::{
+        sync::{Arc, Mutex},
+        time::Duration,
+    };
+
+    let (logs, _tracing) = gc_logs();
+    for drops_below_threshold in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(1_750_000_000_000));
+        let (completed, mut rounds) = tokio::sync::mpsc::unbounded_channel();
+        let (time, elapsed) = tokio::sync::watch::channel(Duration::ZERO);
+        let (entered, mut preflight) = tokio::sync::mpsc::unbounded_channel();
+        let (release, latch) = std::sync::mpsc::channel();
+        let latch = Mutex::new(Some(latch));
+        let mut config = KernelConfig::new(tmp.path().join("wb"));
+        config.max_storage_bytes = Some(100);
+        config.allow_manual_gc = true;
+        config.store_clock = Some(StoreClockHook(clock.clone()));
+        config.gc_test_hooks = Some(GcTestHooks {
+            elapsed,
+            completed,
+            store_hooks: None,
+            before_pressure_check: Some(Arc::new(move || {
+                if let Some(latch) = latch.lock().unwrap().take() {
+                    entered.send(()).unwrap();
+                    latch.recv_timeout(Duration::from_secs(10)).unwrap();
+                }
+            })),
+        });
+        let kernel = KernelDaemon::start(config).await.unwrap();
+        let endpoint = kernel.endpoint();
+        tokio::time::timeout(Duration::from_secs(5), preflight.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        time.send_replace(Duration::from_secs(65));
+        assert_eq!(raw_car(endpoint, &[b'a'; 81]).await.0, 200);
+        release.send(()).unwrap();
+        let startup = gc_completed(&mut rounds).await;
+        assert_eq!(
+            (startup.sources.as_str(), startup.outcome),
+            ("startup,pressure", "complete")
+        );
+        let no_round =
+            async |rx: &mut tokio::sync::mpsc::UnboundedReceiver<ipab_kernel::GcTestRound>| {
+                let unexpected = tokio::time::timeout(Duration::from_millis(150), rx.recv()).await;
+                assert!(
+                    unexpected.is_err(),
+                    "pressure collected before eligibility: {unexpected:?}"
+                );
+            };
+        time.send_replace(Duration::from_secs(124));
+        no_round(&mut rounds).await;
+        if drops_below_threshold {
+            clock.advance(Duration::from_secs(3601));
+            assert_eq!(request(endpoint, "POST", "/v2/gc/run", "{}").await.0, 200);
+            assert_eq!(
+                gc_completed(&mut rounds)
+                    .await
+                    .report
+                    .unwrap()
+                    .reclaimed_bytes,
+                81
+            );
+        }
+        time.send_replace(Duration::from_secs(125));
+        if drops_below_threshold {
+            no_round(&mut rounds).await;
+            time.send_replace(Duration::from_secs(900));
+            assert_eq!(gc_completed(&mut rounds).await.sources, "timer");
+        } else {
+            assert_eq!(gc_completed(&mut rounds).await.sources, "pressure");
+        }
+        kernel.shutdown().await.unwrap();
+    }
+    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    let line = logs
+        .lines()
+        .find(|line| line.contains("sources=startup,pressure") && line.contains("backlog=pressure"))
+        .expect("startup completion must log accumulated pressure");
+    assert_gc_elapsed(line);
+}
+
+fn gc_logs() -> (
+    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    tracing::dispatcher::DefaultGuard,
+) {
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let capture = Capture::default();
+    let writer = capture.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    (capture.0, guard)
+}
+
+fn assert_gc_elapsed(line: &str) {
+    let elapsed = line
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("elapsed_ms="));
+    assert!(
+        elapsed.is_some_and(|elapsed| elapsed.parse::<u64>().is_ok()),
+        "{line}"
+    );
+}
+
+#[tokio::test]
 async fn gc_failed_physical_unlink_retries_the_pending_version() {
     use ipab_kernel::{GcTestHooks, StoreClockHook};
     use ipab_store::gc::ManualClock;
     use std::{fs, sync::Arc, time::Duration};
 
+    let (logs, _tracing) = gc_logs();
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(1_750_000_000_000));
     let (completed, mut rounds) = tokio::sync::mpsc::unbounded_channel();
@@ -907,10 +1214,11 @@ async fn gc_failed_physical_unlink_retries_the_pending_version() {
         elapsed,
         completed,
         store_hooks: None,
+        before_pressure_check: None,
     });
     let kernel = KernelDaemon::start(config).await.unwrap();
     let endpoint = kernel.endpoint();
-    assert_eq!(gc_completed(&mut rounds).await.sources, "startup");
+    gc_success(&mut rounds, "startup").await;
     let payload = "physical failure fixture";
     let (status, receipt) = raw_car(endpoint, payload.as_bytes()).await;
     assert_eq!(status, 200, "{receipt}");
@@ -950,11 +1258,35 @@ async fn gc_failed_physical_unlink_retries_the_pending_version() {
     fs::rename(&saved, &version).unwrap();
 
     time.send_replace(Duration::from_secs(960));
-    let recovered = gc_completed(&mut rounds).await;
-    assert_eq!(recovered.sources, "timer,retry");
-    let report = recovered.report.unwrap();
+    let report = gc_success(&mut rounds, "timer,retry").await;
     assert_eq!((report.swept_blocks, report.reclaimed_bytes), (1, bytes));
     assert!(!version.try_exists().unwrap());
+    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    let failure = logs
+        .lines()
+        .find(|line| line.contains("sources=timer ") && line.contains("retry_seconds=Some(60)"))
+        .expect("automatic failure log");
+    for field in [
+        "result=\"failed\"",
+        "error=\"storage.failure\"",
+        "backlog=timer,retry",
+        "swept=Some(0)",
+        "bytes=Some(0)",
+    ] {
+        assert!(failure.contains(field), "missing {field}: {failure}");
+    }
+    assert_gc_elapsed(failure);
+    let recovery = logs
+        .lines()
+        .find(|line| line.contains("sources=timer,retry") && line.contains("result=\"complete\""))
+        .expect("automatic recovery log");
+    assert!(recovery.contains("swept=Some(1)"), "{recovery}");
+    assert!(
+        recovery.contains(&format!("bytes=Some({bytes})")),
+        "{recovery}"
+    );
+    assert_gc_elapsed(recovery);
+    eprintln!("{failure}\n{recovery}");
     kernel.shutdown().await.unwrap();
 }
 

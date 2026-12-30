@@ -117,6 +117,7 @@ pub struct GcTestHooks {
     pub elapsed: tokio::sync::watch::Receiver<Duration>,
     pub completed: tokio::sync::mpsc::UnboundedSender<GcTestRound>,
     pub store_hooks: Option<Arc<dyn ipab_store::gc::GcHooks>>,
+    pub before_pressure_check: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(feature = "fault-injection")]
@@ -136,6 +137,7 @@ pub struct GcTestRound {
     pub retry_after: Option<Duration>,
 }
 
+#[derive(Clone)]
 struct Clock {
     start: Instant,
     #[cfg(feature = "fault-injection")]
@@ -172,17 +174,30 @@ enum Outcome {
     Failed(&'static str, Option<GcReport>),
 }
 
-fn collect(runtime: &KernelRuntime, mut bits: u8) -> (u8, Outcome) {
+fn collect(
+    runtime: &KernelRuntime,
+    mut bits: u8,
+    clock: &Clock,
+) -> (u8, Option<Duration>, Outcome) {
     let manual = bits == MANUAL;
     if !manual && bits & RETRY == 0 && (bits & PRESSURE != 0 || bits & STARTUP != 0) {
+        #[cfg(feature = "fault-injection")]
+        if let Some(hook) = runtime
+            .config
+            .gc_test_hooks
+            .as_ref()
+            .and_then(|test| test.before_pressure_check.as_deref())
+        {
+            hook();
+        }
         match runtime.store.storage_pressure() {
             Ok(true) => bits |= PRESSURE,
             Ok(false) => bits &= !PRESSURE,
-            Err(error) => return (bits, Outcome::Failed(error.code().as_str(), None)),
+            Err(error) => return (bits, None, Outcome::Failed(error.code().as_str(), None)),
         }
     }
     if bits == 0 {
-        return (bits, Outcome::Skipped);
+        return (bits, None, Outcome::Skipped);
     }
     let stop = (!manual).then_some(&runtime.gc.stopping);
     #[cfg(feature = "fault-injection")]
@@ -191,6 +206,8 @@ fn collect(runtime: &KernelRuntime, mut bits: u8) -> (u8, Outcome) {
         .gc_test_hooks
         .as_ref()
         .and_then(|test| test.store_hooks.as_deref());
+    // Pressure cooldown starts after blocking admission and the usage recheck.
+    let pressure_started = (bits & PRESSURE != 0).then(|| clock.elapsed());
     #[cfg(feature = "fault-injection")]
     let (report, result) = if let Some(hooks) = hooks {
         runtime.store.run_gc_controlled_with_hooks(stop, hooks)
@@ -205,13 +222,12 @@ fn collect(runtime: &KernelRuntime, mut bits: u8) -> (u8, Outcome) {
         Ok(GcCompletion::Frozen) => Outcome::Failed("clock.frozen", Some(report)),
         Err(error) => Outcome::Failed(error.code().as_str(), Some(report)),
     };
-    (bits, outcome)
+    (bits, pressure_started, outcome)
 }
 
 struct Cycle {
-    worker: JoinHandle<(u8, Outcome)>,
+    worker: JoinHandle<(u8, Option<Duration>, Outcome)>,
     bits: u8,
-    started: Duration,
     started_at: Instant,
     manual: Option<Manual>,
 }
@@ -284,10 +300,10 @@ pub(crate) async fn schedule(runtime: Arc<KernelRuntime>) {
                 if bits != 0 {
                     state.flight = Flight::Running;
                     let rt = Arc::clone(&runtime);
+                    let worker_clock = clock.clone();
                     active = Some(Cycle {
-                        worker: runtime.blocking(move || collect(&rt, bits)),
+                        worker: runtime.blocking(move || collect(&rt, bits, &worker_clock)),
                         bits,
-                        started: now,
                         started_at: Instant::now(),
                         manual,
                     });
@@ -303,13 +319,13 @@ pub(crate) async fn schedule(runtime: Arc<KernelRuntime>) {
                 }
             } => {
                 let cycle = active.take().expect("only an active cycle can finish");
-                let (bits, outcome) = result.unwrap_or((cycle.bits, Outcome::Failed("kernel.internalError", None)));
+                let (bits, pressure_started, outcome) = result.unwrap_or((cycle.bits, None, Outcome::Failed("kernel.internalError", None)));
                 if matches!(outcome, Outcome::Skipped) {
                     gc.state().flight = Flight::Idle;
                     continue;
                 }
-                if bits & PRESSURE != 0 {
-                    pressure_at = cycle.started + PRESSURE_INTERVAL;
+                if let Some(started) = pressure_started {
+                    pressure_at = started + PRESSURE_INTERVAL;
                 }
                 let mut state = gc.state();
                 let mut retry_after = None;
