@@ -290,7 +290,8 @@ async fn trust_root_inside_content_dir_fails_closed_while_external_readonly_root
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("wb-cold-root");
     let content_dir = state_dir.join("content");
-    std::fs::create_dir_all(&content_dir).unwrap();
+    // Test trust isolation with a valid content store, not an unrecognized nonempty directory.
+    drop(ipab_store::ContentStore::open(ipab_store::StoreConfig::new(&content_dir)).unwrap());
 
     // Place root JWK inside `<state-dir>/content`: MUST fail closed (503 trust.unavailable).
     let bad_root_path = content_dir.join("root.jwk.json");
