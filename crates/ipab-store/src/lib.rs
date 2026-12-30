@@ -1,4 +1,4 @@
-//! Single-tree UnixFS/CARv1 content store, `@ipab/bundle` parser, CAS commit, and write-barrier GC.
+//! Multi-root UnixFS/CARv1 content store, `@ipab/bundle` parser, CAS commit, and write-barrier GC.
 //!
 //! Layer 1 crate: depends only on `ipab-protocol` and storage/encoding primitives.
 
@@ -10,6 +10,8 @@ pub mod commit;
 pub mod error;
 pub mod gc;
 pub mod probe;
+pub mod roots;
+mod schema;
 pub mod unixfs;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -89,6 +91,8 @@ pub struct StoreConfig {
     pub clock: Option<Arc<dyn Clock>>,
     /// Optional publication event hook for `content.headChanged` and `Cursor` assignment.
     pub event_publisher: Option<Arc<dyn EventPublisher>>,
+    #[cfg(feature = "fault-injection")]
+    pub root_checkpoint: Option<Arc<dyn Fn(roots::RootCheckpoint) + Send + Sync>>,
 }
 
 impl StoreConfig {
@@ -102,6 +106,15 @@ impl StoreConfig {
             sweep_batch_size: DEFAULT_SWEEP_BATCH_SIZE,
             clock: None,
             event_publisher: None,
+            #[cfg(feature = "fault-injection")]
+            root_checkpoint: None,
+        }
+    }
+
+    #[cfg(feature = "fault-injection")]
+    fn root_checkpoint(&self, point: roots::RootCheckpoint) {
+        if let Some(hook) = &self.root_checkpoint {
+            hook(point);
         }
     }
 }
@@ -149,11 +162,12 @@ struct StoreInner {
     active_pins: Mutex<HashMap<u64, Cid>>,
     /// Monotonic deadlines for current process lifetime (key: `"s:<cid>"` or `"h:<cid>"`).
     mono_deadlines: Mutex<HashMap<String, u64>>,
+    lease_clock: Mutex<roots::LeaseClock>,
     gc_active: AtomicBool,
     barrier_queue: Mutex<Vec<Cid>>,
 }
 
-/// Persistent single-tree content store facade (ABI §4).
+/// Persistent content store facade. Existing content operations default to `main`.
 pub struct ContentStore {
     inner: Arc<StoreInner>,
 }
@@ -417,7 +431,11 @@ impl StoreInner {
                 .map_err(map_sqlite_err)?;
             if let Some(ver) = exists {
                 let path = block_file_path(&self.blocks_dir, cid, ver as u64);
-                verify_content_block(cid, &fs::read(path)?)?;
+                let mut bytes = Vec::new();
+                fs::File::open(path)?
+                    .take(MAX_BLOCK_BYTES as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                verify_content_block(cid, &bytes)?;
                 return register(&conn);
             } else {
                 if let Some(limit) = self.config.max_storage_bytes {
@@ -523,7 +541,21 @@ impl StoreInner {
         let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction().map_err(map_sqlite_err)?;
         let ttl_ms = self.config.staging_ttl.as_millis() as i64;
-        let utc_deadline = self.clock.now_utc_millis().saturating_add(ttl_ms);
+        let start = self.clock.now_utc_millis();
+        let start = if matches!(source, StageSource::Recovery) {
+            self.lease_clock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .protection_start(start)?
+        } else {
+            roots::checked_utc(start)?
+        };
+        let utc_deadline = start.saturating_add(ttl_ms);
+        let receipt_time = if matches!(source, StageSource::Recovery) {
+            start
+        } else {
+            roots::checked_utc(utc_deadline)?
+        };
         let mono_deadline = self
             .clock
             .now_monotonic_millis()
@@ -573,7 +605,7 @@ impl StoreInner {
             tx.commit().map_err(map_sqlite_err)?;
         }
 
-        Ok(format_utc_millis(utc_deadline))
+        Ok(format_utc_millis(receipt_time))
     }
 
     fn head_cid(&self) -> Result<Cid, StoreError> {
@@ -583,9 +615,11 @@ impl StoreInner {
 
     fn read_head(conn: &Connection) -> Result<Cid, StoreError> {
         let s: String = conn
-            .query_row("SELECT value FROM meta WHERE key = 'head_cid'", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT head_cid FROM roots WHERE root_id = 'main'",
+                [],
+                |r| r.get(0),
+            )
             .map_err(map_sqlite_err)?;
         Cid::parse(&s).map_err(|_| StoreError::storage_failure("corrupt head_cid in metadata"))
     }
@@ -626,13 +660,7 @@ impl StoreInner {
             None => {
                 // Capture HEAD and register pin atomically against sweep by holding db lock briefly.
                 let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-                let s: String = conn
-                    .query_row("SELECT value FROM meta WHERE key = 'head_cid'", [], |r| {
-                        r.get(0)
-                    })
-                    .map_err(map_sqlite_err)?;
-                let c =
-                    Cid::parse(&s).map_err(|_| StoreError::storage_failure("corrupt head_cid"))?;
+                let c = Self::read_head(&conn)?;
                 let handle = self.register_pin(&c);
                 return Ok((c, handle));
             }
@@ -1054,17 +1082,21 @@ impl StoreInner {
         }
     }
 
-    fn is_deadline_expired(&self, key: &str, expires_utc_ms: i64) -> bool {
-        let now_utc = self.clock.now_utc_millis();
-        if now_utc < expires_utc_ms {
+    fn is_deadline_expired(
+        &self,
+        sample: Option<roots::Sample>,
+        key: &str,
+        expires_utc_ms: i64,
+    ) -> bool {
+        let Some(sample) = sample.filter(|s| s.utc >= expires_utc_ms) else {
             return false;
-        }
+        };
         let mono_map = self
             .mono_deadlines
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(&mono_deadline) = mono_map.get(key) {
-            self.clock.now_monotonic_millis() >= mono_deadline
+            sample.mono >= mono_deadline
         } else {
             true
         }
@@ -1116,36 +1148,53 @@ impl StoreInner {
         }
     }
 
-    fn run_recovery(&self) -> Result<(), StoreError> {
-        self.stage_cids(StageSource::Recovery, &[])?;
-        // 1. Clean up any partial temp files in `tmp/`.
-        if let Ok(entries) = fs::read_dir(&self.tmp_dir) {
-            for entry in entries.flatten() {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
-
-        // 2. Finish any pending physical unlinks from a crash between logical delete and unlink (G-10).
+    fn recover_pending(&self, conn: &Connection) -> Result<(), StoreError> {
         let pending: Vec<(i64, String)> = {
-            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let mut stmt = conn
-                .prepare("SELECT storage_version, cid FROM pending_unlinks")
+                .prepare("SELECT storage_version,cid,EXISTS(
+                     SELECT 1 FROM blocks WHERE blocks.storage_version=pending_unlinks.storage_version
+                 ) FROM pending_unlinks")
                 .map_err(map_sqlite_err)?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, bool>(2)?)))
                 .map_err(map_sqlite_err)?;
-            rows.collect::<Result<Vec<_>, _>>()
-                .map_err(map_sqlite_err)?
+            let mut pending = Vec::new();
+            for row in rows {
+                let (version, cid, conflict) = row.map_err(map_sqlite_err)?;
+                if conflict {
+                    return Err(StoreError::storage_failure(
+                        "pending unlink conflicts with a live block version",
+                    ));
+                }
+                pending.push((version, cid));
+            }
+            pending
         };
         for (ver, cid_str) in &pending {
             self.reclaim(cid_str, *ver)?;
         }
         if !pending.is_empty() {
-            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
             conn.execute("DELETE FROM pending_unlinks", [])
                 .map_err(map_sqlite_err)?;
         }
 
+        Ok(())
+    }
+
+    fn run_recovery(&self, trusted_clock: bool) -> Result<(), StoreError> {
+        {
+            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            conn.execute("UPDATE upload_staging SET mono = 0", [])
+                .map_err(map_sqlite_err)?;
+        }
+        self.stage_cids(StageSource::Recovery, &[])?;
+        for entry in fs::read_dir(&self.tmp_dir)? {
+            fs::remove_file(entry?.path())?;
+        }
+        if trusted_clock {
+            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            self.recover_pending(&conn)?;
+        }
         Ok(())
     }
 }
@@ -1164,105 +1213,16 @@ impl ContentStore {
         }
         let blocks_dir = config.state_dir.join("blocks");
         let tmp_dir = config.state_dir.join("tmp");
-        fs::create_dir_all(&blocks_dir)?;
-        fs::create_dir_all(&tmp_dir)?;
-        #[cfg(not(windows))]
-        sync_dir(&config.state_dir)?;
-
-        let db_path = config.state_dir.join("metadata.db");
-        let conn = Connection::open(&db_path).map_err(map_sqlite_err)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = FULL;
-             PRAGMA foreign_keys = ON;
-             PRAGMA busy_timeout = 5000;
-
-             CREATE TABLE IF NOT EXISTS meta (
-                 key TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS blocks (
-                 cid TEXT PRIMARY KEY,
-                 codec INTEGER NOT NULL,
-                 size INTEGER NOT NULL,
-                 storage_version INTEGER NOT NULL,
-                 generation INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS block_links (
-                 parent_cid TEXT NOT NULL,
-                 child_cid TEXT NOT NULL,
-                 PRIMARY KEY (parent_cid, child_cid)
-             );
-             CREATE TABLE IF NOT EXISTS staged (
-                 cid TEXT PRIMARY KEY,
-                 is_closure INTEGER NOT NULL,
-                 expires_utc_ms INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS old_heads (
-                 cid TEXT PRIMARY KEY,
-                 expires_utc_ms INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS pending_unlinks (
-                 storage_version INTEGER PRIMARY KEY,
-                 cid TEXT NOT NULL,
-                 size INTEGER NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS active_uploads (
-                 id INTEGER NOT NULL,
-                 cid TEXT NOT NULL,
-                 PRIMARY KEY (id, cid)
-             );
-             CREATE INDEX IF NOT EXISTS active_by_cid ON active_uploads(cid);
-             CREATE TABLE IF NOT EXISTS upload_staging (
-                 cid TEXT PRIMARY KEY,
-                 utc INTEGER NOT NULL,
-                 mono INTEGER NOT NULL
-             );
-             UPDATE upload_staging SET mono = 0;",
-        )
-        .map_err(map_sqlite_err)?;
-
-        let journal: String = conn
-            .pragma_query_value(None, "journal_mode", |row| row.get(0))
-            .map_err(map_sqlite_err)?;
-        let synchronous: i64 = conn
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .map_err(map_sqlite_err)?;
-        if !journal.eq_ignore_ascii_case("wal") || synchronous != 2 {
-            return Err(StoreError::storage_failure("SQLite WAL/FULL unavailable"));
-        }
-        let gc_gen: u64 = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'gc_generation'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(map_sqlite_err)?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
-
-        let next_ver: u64 = conn
-            .query_row(
-                "SELECT value FROM meta WHERE key = 'next_storage_version'",
-                [],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()
-            .map_err(map_sqlite_err)?
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1);
-
-        let has_head: bool = conn
-            .query_row("SELECT 1 FROM meta WHERE key = 'head_cid'", [], |_| Ok(()))
-            .optional()
-            .map_err(map_sqlite_err)?
-            .is_some();
-
         let clock = config
             .clock
             .clone()
             .unwrap_or_else(|| Arc::new(SystemClock));
+        let opened = schema::open(&config.state_dir, clock.now_utc_millis())?;
+        if !blocks_dir.is_dir() || !tmp_dir.is_dir() {
+            return Err(StoreError::storage_failure(
+                "missing store block or temporary directory",
+            ));
+        }
         let budget = config
             .block_budget
             .clone()
@@ -1279,37 +1239,25 @@ impl ContentStore {
             clock,
             budget,
             events,
-            db: Mutex::new(conn),
+            db: Mutex::new(opened.conn),
             commit_lock: Mutex::new(()),
             #[cfg(feature = "fault-injection")]
             before_commit_lock: std::sync::OnceLock::new(),
             gc_lock: Mutex::new(()),
-            gc_generation: AtomicU64::new(gc_gen),
-            next_storage_version: AtomicU64::new(next_ver),
+            gc_generation: AtomicU64::new(opened.generation),
+            next_storage_version: AtomicU64::new(opened.version),
             next_pin_id: AtomicU64::new(1),
             fault_point: Mutex::new(FaultPoint::None),
             active_pins: Mutex::new(HashMap::new()),
             mono_deadlines: Mutex::new(HashMap::new()),
+            lease_clock: Mutex::new(roots::LeaseClock::new(opened.high)),
             gc_active: AtomicBool::new(false),
             barrier_queue: Mutex::new(Vec::new()),
         });
 
-        inner.run_recovery()?;
-
-        if !has_head {
-            let empty_dir = encode_directory(&[])?;
-            inner.put_verified_block(&empty_dir.root_cid, &empty_dir.root_bytes)?;
-            let conn = inner.db.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('head_cid', ?1)",
-                params![empty_dir.root_cid.as_str()],
-            )
-            .map_err(map_sqlite_err)?;
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_generation', ?1)",
-                params![gc_gen.to_string()],
-            )
-            .map_err(map_sqlite_err)?;
+        let trusted_clock = inner.open_roots(opened.fresh)?;
+        if !opened.fresh {
+            inner.run_recovery(trusted_clock)?;
         }
 
         Ok(Self { inner })
@@ -1633,45 +1581,50 @@ impl ContentStore {
         }
 
         // 6. Atomically switch HEAD and record old HEAD 15-minute grace in one SQLite WAL tx.
-        let grace_ms = self.inner.config.old_head_grace.as_millis() as i64;
-        let old_head_utc = self.inner.clock.now_utc_millis().saturating_add(grace_ms);
-        let old_head_mono = self
-            .inner
-            .clock
-            .now_monotonic_millis()
-            .saturating_add(self.inner.config.old_head_grace.as_millis() as u64);
-
         let cursor = {
             let mut conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
+            let grace_ms = self.inner.config.old_head_grace.as_millis();
+            let start = self
+                .inner
+                .lease_clock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .protection_start(self.inner.clock.now_utc_millis())?;
+            let deadline_error =
+                || StoreError::storage_failure("old-head protection deadline overflow");
+            let old_head_utc = start
+                .checked_add(i64::try_from(grace_ms).map_err(|_| deadline_error())?)
+                .ok_or_else(deadline_error)?;
+            let old_head_mono = self
+                .inner
+                .clock
+                .now_monotonic_millis()
+                .checked_add(u64::try_from(grace_ms).map_err(|_| deadline_error())?)
+                .ok_or_else(deadline_error)?;
             let tx = conn.transaction().map_err(map_sqlite_err)?;
-            tx.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('head_cid', ?1)",
-                params![new_head.as_str()],
-            )
-            .map_err(map_sqlite_err)?;
-            tx.execute(
-                "INSERT INTO old_heads (cid, expires_utc_ms)
-                 VALUES (?1, ?2)
-                 ON CONFLICT(cid) DO UPDATE SET
-                   expires_utc_ms = MAX(old_heads.expires_utc_ms, excluded.expires_utc_ms)",
-                params![head_cid.as_str(), old_head_utc],
-            )
-            .map_err(map_sqlite_err)?;
-
+            if tx
+                .execute(
+                    "UPDATE roots SET head_cid=?1 WHERE root_id='main' AND head_cid=?2",
+                    params![new_head.as_str(), head_cid.as_str()],
+                )
+                .map_err(map_sqlite_err)?
+                != 1
             {
-                let mut mono = self
-                    .inner
-                    .mono_deadlines
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let key = format!("h:{}", head_cid.as_str());
-                let entry = mono.entry(key).or_insert(0);
-                *entry = (*entry).max(old_head_mono);
+                return Err(StoreError::storage_failure(
+                    "main root changed during commit",
+                ));
             }
-
+            roots::protect_head(&tx, &head_cid, old_head_utc)?;
+            if let Err(e) = tx.commit() {
+                self.inner
+                    .lease_clock
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .disable();
+                return Err(map_sqlite_err(e));
+            }
+            self.inner.register_old_head(&head_cid, old_head_mono);
             self.inner.push_barrier_if_active(&new_head);
-            self.inner.push_barrier_if_active(&head_cid);
-            tx.commit().map_err(map_sqlite_err)?;
             self.inner.events.publish_head_changed(&head_cid, &new_head)
         };
 
@@ -1981,24 +1934,17 @@ impl ContentStore {
         let mut closure_roots: Vec<Cid> = Vec::new();
         let mut single_blocks: Vec<Cid> = Vec::new();
         {
-            let conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
-            let head_s: String = conn
-                .query_row("SELECT value FROM meta WHERE key = 'head_cid'", [], |r| {
-                    r.get(0)
-                })
+            let mut conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
+            let sample = self.inner.check_gc_clock(&mut conn)?;
+            closure_roots.extend(roots::mounted_heads(&conn)?);
+            if let Some(sample) = sample {
+                self.inner.recover_pending(&conn)?;
+                conn.execute(
+                    "DELETE FROM upload_staging WHERE utc <= ?1 AND mono <= ?2",
+                    params![sample.utc, sample.mono],
+                )
                 .map_err(map_sqlite_err)?;
-            closure_roots.push(
-                Cid::parse(&head_s)
-                    .map_err(|_| StoreError::storage_failure("invalid durable HEAD"))?,
-            );
-            conn.execute(
-                "DELETE FROM upload_staging WHERE utc <= ?1 AND mono <= ?2",
-                params![
-                    self.inner.clock.now_utc_millis(),
-                    self.inner.clock.now_monotonic_millis()
-                ],
-            )
-            .map_err(map_sqlite_err)?;
+            }
 
             // Active pins
             {
@@ -2023,10 +1969,10 @@ impl ContentStore {
                 for row in rows {
                     let (cid_s, exp) = row.map_err(map_sqlite_err)?;
                     let key = format!("h:{cid_s}");
-                    if !self.inner.is_deadline_expired(&key, exp) {
-                        if let Ok(c) = Cid::parse(&cid_s) {
-                            closure_roots.push(c);
-                        }
+                    if !self.inner.is_deadline_expired(sample, &key, exp) {
+                        closure_roots.push(Cid::parse(&cid_s).map_err(|_| {
+                            StoreError::storage_failure("invalid protected old head")
+                        })?);
                     }
                 }
             }
@@ -2048,7 +1994,7 @@ impl ContentStore {
                 for row in rows {
                     let (cid_s, is_closure, exp) = row.map_err(map_sqlite_err)?;
                     let key = format!("s:{cid_s}");
-                    if !self.inner.is_deadline_expired(&key, exp) {
+                    if !self.inner.is_deadline_expired(sample, &key, exp) {
                         if let Ok(c) = Cid::parse(&cid_s) {
                             if is_closure != 0 {
                                 closure_roots.push(c);
@@ -2107,6 +2053,9 @@ impl ContentStore {
             // Under DB lock, recheck barrier queue; if new protections arrived, loop & drain again.
             let batch_to_unlink: Vec<(String, i64, i64)> = {
                 let mut conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(sample) = self.inner.check_gc_clock(&mut conn)? else {
+                    break;
+                };
                 let barrier_has_more = !self
                     .inner
                     .barrier_queue
@@ -2157,7 +2106,7 @@ impl ContentStore {
                 if candidates.is_empty() {
                     // Also clean up expired metadata rows.
                     let tx = conn.transaction().map_err(map_sqlite_err)?;
-                    Self::cleanup_expired_metadata(&self.inner, &tx)?;
+                    Self::cleanup_expired_metadata(&self.inner, &tx, sample)?;
                     tx.commit().map_err(map_sqlite_err)?;
                     break;
                 }
@@ -2194,15 +2143,17 @@ impl ContentStore {
                 ));
             }
 
-            // Physically unlink external CAS files by unique storage_version.
-            for (cid_s, ver, size) in &batch_to_unlink {
-                self.inner.reclaim(cid_s, *ver)?;
-                swept_blocks += 1;
-                reclaimed_bytes = reclaimed_bytes.saturating_add((*size).max(0) as u64);
-            }
-
             {
                 let mut conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
+                if self.inner.check_gc_clock(&mut conn)?.is_none() {
+                    break;
+                }
+                // Physically unlink external CAS files by unique storage_version.
+                for (cid_s, ver, size) in &batch_to_unlink {
+                    self.inner.reclaim(cid_s, *ver)?;
+                    swept_blocks += 1;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add((*size).max(0) as u64);
+                }
                 let tx = conn.transaction().map_err(map_sqlite_err)?;
                 for (_, ver, _) in &batch_to_unlink {
                     tx.execute(
@@ -2227,6 +2178,7 @@ impl ContentStore {
     fn cleanup_expired_metadata(
         inner: &StoreInner,
         tx: &rusqlite::Transaction<'_>,
+        sample: roots::Sample,
     ) -> Result<(), StoreError> {
         let mut expired_staged = Vec::new();
         {
@@ -2238,7 +2190,7 @@ impl ContentStore {
                 .map_err(map_sqlite_err)?;
             for row in rows {
                 let (cid_s, exp) = row.map_err(map_sqlite_err)?;
-                if inner.is_deadline_expired(&format!("s:{cid_s}"), exp) {
+                if inner.is_deadline_expired(Some(sample), &format!("s:{cid_s}"), exp) {
                     expired_staged.push(cid_s);
                 }
             }
@@ -2263,7 +2215,7 @@ impl ContentStore {
                 .map_err(map_sqlite_err)?;
             for row in rows {
                 let (cid_s, exp) = row.map_err(map_sqlite_err)?;
-                if inner.is_deadline_expired(&format!("h:{cid_s}"), exp) {
+                if inner.is_deadline_expired(Some(sample), &format!("h:{cid_s}"), exp) {
                     expired_heads.push(cid_s);
                 }
             }

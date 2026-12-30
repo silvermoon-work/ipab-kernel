@@ -870,6 +870,26 @@ pub fn validate_graph<F>(root: &Cid, get_block: F) -> Result<ValidatedGraphSumma
 where
     F: FnMut(&Cid) -> Result<Option<Vec<u8>>, StoreError>,
 {
+    validate_with_kind(root, get_block).map(|(summary, _)| summary)
+}
+
+pub(crate) fn validate_directory<F>(root: &Cid, get_block: F) -> Result<(), StoreError>
+where
+    F: FnMut(&Cid) -> Result<Option<Vec<u8>>, StoreError>,
+{
+    if !validate_with_kind(root, get_block)?.1 {
+        return Err(StoreError::wrong_kind("root must be a UnixFS directory"));
+    }
+    Ok(())
+}
+
+fn validate_with_kind<F>(
+    root: &Cid,
+    get_block: F,
+) -> Result<(ValidatedGraphSummary, bool), StoreError>
+where
+    F: FnMut(&Cid) -> Result<Option<Vec<u8>>, StoreError>,
+{
     let mut validator = Validator::new(get_block);
     let meta = validator.run(root)?;
 
@@ -885,10 +905,17 @@ where
 
     let root_meta = meta.unwrap();
     root_meta.check_logical_root()?;
-    Ok(ValidatedGraphSummary {
-        root_cid: root.clone(),
-        block_count: validator.validated.len(),
-        tsize: root_meta.tsize,
-        max_depth: root_meta.subtree_height,
-    })
+    let is_dir = matches!(
+        root_meta.kind,
+        NodeKindMeta::Directory | NodeKindMeta::HamtShard
+    );
+    Ok((
+        ValidatedGraphSummary {
+            root_cid: root.clone(),
+            block_count: validator.validated.len(),
+            tsize: root_meta.tsize,
+            max_depth: root_meta.subtree_height,
+        },
+        is_dir,
+    ))
 }
