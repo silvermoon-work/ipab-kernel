@@ -55,6 +55,31 @@ async fn download_body(stream: &mut (impl AsyncBufRead + Unpin), car: bool) -> V
     .expect("complete download")
 }
 
+fn append_aborted_car_chunks(mut wire: &[u8], payload: &mut Vec<u8>) {
+    while !wire.is_empty() {
+        let Some(end) = wire.windows(2).position(|pair| pair == b"\r\n") else {
+            assert!(wire
+                .strip_suffix(b"\r")
+                .unwrap_or(wire)
+                .iter()
+                .all(u8::is_ascii_hexdigit));
+            break;
+        };
+        let size = usize::from_str_radix(std::str::from_utf8(&wire[..end]).unwrap(), 16).unwrap();
+        assert_ne!(size, 0, "unexpected normal CAR zero terminator");
+        wire = &wire[end + 2..];
+        let received = size.min(wire.len());
+        payload.extend_from_slice(&wire[..received]);
+        wire = &wire[received..];
+        if received != size || wire.len() < 2 {
+            assert!(b"\r\n".starts_with(wire));
+            break;
+        }
+        assert!(wire.starts_with(b"\r\n"));
+        wire = &wire[2..];
+    }
+}
+
 fn selectors(kind: &str, id: &Value, root: &Value) -> (String, String) {
     (
         format!(
@@ -316,10 +341,9 @@ async fn file_and_car_abort_instead_of_finishing_after_a_read_error() {
         let tail = tokio::spawn(async move {
             tokio::time::timeout(TIMEOUT, async {
                 if car {
-                    while let Some(chunk) = read_chunk(&mut stream).await {
-                        assert!(!chunk.is_empty(), "unexpected normal CAR zero terminator");
-                        prefix.extend(chunk);
-                    }
+                    let mut wire = Vec::new();
+                    stream.read_to_end(&mut wire).await.unwrap();
+                    append_aborted_car_chunks(&wire, &mut prefix);
                 } else {
                     stream.read_to_end(&mut prefix).await.unwrap();
                 }
