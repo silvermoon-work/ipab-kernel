@@ -15,8 +15,10 @@ See the [Phase 0 handoff](../../docs/handoffs/phase-0-golden-vectors.md) for inp
 | `kind` | 裁决与 ID 示例 |
 |---|---|
 | `route` / `request` | 比较方法解析及实际参数，或精确状态/码/`Allow`：`route-v1-before-method`、`content.file-encodedRepeat` |
-| `success` / `event` / `failure` | 比较完整解码值（错误信封含 HTTP 状态），或 `invalidEnvelope`：`gc-u64-overflow`、`event-old-head`、`failure-root.limit-non-null` |
-| `filter` | 区分查询拒绝、帧拒绝与合法不投递：`filter-recreated`、`filter-other`、`filter-trust` |
-| `decision` | 合法请求与抽象前态，比较允许、事件发布裁决或精确状态/码/详情：`decision-instance-reused-name-same-head`、`decision-last-slot`、`decision-gc-busy` |
+| `success` / `event` / `failure` | 比较完整解码值（错误信封含 HTTP 状态），或 `invalidEnvelope`：`root-list-sorted`、`event-head-legacy-field`、`failure-retired-root-conflict` |
+| `filter` | 按 `rootId` 精确匹配，区分查询拒绝、帧拒绝与合法不投递：`filter-uuid`、`filter-old-frame`、`filter-other` |
+| `decision` | 合法请求与抽象前态，比较允许、事件发布裁决或精确状态/码/详情：`decision-commit-missing-root`、`decision-last-slot`、`decision-gc-busy` |
 
-从仓库根执行 `cargo test -p ipab-protocol --test abi_v2 -- --nocapture`，以及 `npm run build` 后的 `npm run test:unit`。双端须执行全量且深比较，不以 ID 或预期驱动校验；增删用例时同步检查执行数与文件 SHA-256。负例应只改变目标边界，在修改预期前先核对规范。此文件不证明租约持久化、真实并发、在线 HTTP/SSE 或 GC 运行行为。
+`RootId` 只接受 `main` 或规范小写 UUIDv4；创建请求不带根标识。旧字段和已废弃错误码仅以 JSON 转义出现在拒绝用例的原始消息中，解码后仍是旧线型。
+
+从仓库根执行 `cargo test -p ipab-protocol --test abi_v2 -- --nocapture`，以及 `npm run build` 后的 `npm run test:unit`。双端须执行全量且深比较，不以 ID 或预期驱动校验；增删用例时同步检查执行数与文件 SHA-256。负例应只改变目标边界，在修改预期前先核对规范。此文件不证明 UUID 分配与不复用、租约持久化、真实并发、在线 HTTP/SSE 或 GC 运行行为。

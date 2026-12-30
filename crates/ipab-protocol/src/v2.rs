@@ -15,17 +15,13 @@ pub struct RootError {
 }
 
 pub const ROOT_NOT_FOUND: RootError = error(404, "root.notFound");
-pub const ROOT_EXISTS: RootError = error(409, "root.exists");
-pub const INSTANCE_CONFLICT: RootError = error(409, "root.instanceConflict");
 pub const ROOT_IMMUTABLE: RootError = error(409, "root.immutable");
 pub const ROOT_LIMIT: RootError = error(429, "root.limit");
 pub const ROOT_BUSY: RootError = error(429, "root.busy");
 pub const GC_DISABLED: RootError = error(403, "gc.disabled");
 pub const GC_BUSY: RootError = error(409, "gc.busy");
-const NEW_ERRORS: [RootError; 8] = [
+const NEW_ERRORS: [RootError; 6] = [
     ROOT_NOT_FOUND,
-    ROOT_EXISTS,
-    INSTANCE_CONFLICT,
     ROOT_IMMUTABLE,
     ROOT_LIMIT,
     ROOT_BUSY,
@@ -137,14 +133,10 @@ fn typed<T: DeserializeOwned>(value: &Value) -> bool {
 }
 
 pub fn root_id(value: &str) -> bool {
-    (1..=64).contains(&value.len())
-        && value.as_bytes()[0].is_ascii_lowercase()
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    value == "main" || Id::parse(value).is_ok()
 }
 
-fn root_name(value: &Value) -> bool {
+fn valid_root_id(value: &Value) -> bool {
     value.as_str().is_some_and(root_id)
 }
 
@@ -209,18 +201,14 @@ fn nullable(value: &Value, check: fn(&Value) -> bool) -> bool {
     value.is_null() || check(value)
 }
 
-fn root_ref(value: &Value) -> bool {
-    root_name(&value["rootId"]) && typed::<Id>(&value["instanceId"])
-}
-
 fn root(value: &Value, snapshot: bool) -> bool {
     let fields = if snapshot {
-        &["rootId", "instanceId", "headCid", "expiresAt", "cursor"][..]
+        &["rootId", "headCid", "expiresAt", "cursor"][..]
     } else {
-        &["rootId", "instanceId", "headCid", "expiresAt"][..]
+        &["rootId", "headCid", "expiresAt"][..]
     };
     object(value, fields)
-        && root_ref(value)
+        && valid_root_id(&value["rootId"])
         && cid(&value["headCid"])
         && nullable(&value["expiresAt"], typed::<Time>)
         && (value["rootId"] != "main" || value["expiresAt"].is_null())
@@ -229,12 +217,12 @@ fn root(value: &Value, snapshot: bool) -> bool {
 
 fn head_change(value: &Value, response: bool) -> bool {
     let fields = if response {
-        &["rootId", "instanceId", "previousHead", "headCid", "cursor"][..]
+        &["rootId", "previousHead", "headCid", "cursor"][..]
     } else {
-        &["rootId", "instanceId", "previousHead", "headCid"][..]
+        &["rootId", "previousHead", "headCid"][..]
     };
     object(value, fields)
-        && root_ref(value)
+        && valid_root_id(&value["rootId"])
         && cid(&value["previousHead"])
         && cid(&value["headCid"])
         && if response {
@@ -353,86 +341,85 @@ fn request_params(
         return Ok(json!({}));
     }
     let v = read_json(body.ok_or(INVALID)?, MAX_CONTROL_REQUEST_BYTES)?;
-    let valid =
-        match operation {
-            "kernel.ping" | "kernel.inspect" | "root.list" | "gc.run" | "session.list"
-            | "trust.inspect" => object(&v, &[]),
-            "root.create" => {
-                object(&v, &["rootId", "initialCid", "ttlMs"])
-                    && root_name(&v["rootId"])
-                    && nullable(&v["initialCid"], cid)
-                    && nullable(&v["ttlMs"], ttl)
+    let valid = match operation {
+        "kernel.ping" | "kernel.inspect" | "root.list" | "gc.run" | "session.list"
+        | "trust.inspect" => object(&v, &[]),
+        "root.create" => {
+            object(&v, &["initialCid", "ttlMs"])
+                && nullable(&v["initialCid"], cid)
+                && nullable(&v["ttlMs"], ttl)
+        }
+        "root.inspect" | "root.delete" => object(&v, &["rootId"]) && valid_root_id(&v["rootId"]),
+        "root.renew" => {
+            object(&v, &["rootId", "ttlMs"]) && valid_root_id(&v["rootId"]) && ttl(&v["ttlMs"])
+        }
+        "content.inspect" => object(&v, &["target"]) && target(&v["target"]),
+        "content.list" => {
+            object(&v, &["target", "after", "limit"])
+                && target(&v["target"])
+                && nullable(&v["after"], |v| {
+                    v.as_str().is_some_and(|s| validate_path_segment(s).is_ok())
+                })
+                && uint(&v["limit"], 1, 1024)
+        }
+        "content.commit" => {
+            if !object(&v, &["rootId", "expectedHead", "changes"])
+                || !valid_root_id(&v["rootId"])
+                || !nullable(&v["expectedHead"], cid)
+            {
+                return Err(INVALID);
             }
-            "root.inspect" => object(&v, &["rootId"]) && root_name(&v["rootId"]),
-            "root.renew" => {
-                object(&v, &["rootId", "instanceId", "ttlMs"]) && root_ref(&v) && ttl(&v["ttlMs"])
-            }
-            "root.delete" => object(&v, &["rootId", "instanceId"]) && root_ref(&v),
-            "content.inspect" => object(&v, &["target"]) && target(&v["target"]),
-            "content.list" => {
-                object(&v, &["target", "after", "limit"])
-                    && target(&v["target"])
-                    && nullable(&v["after"], |v| {
-                        v.as_str().is_some_and(|s| validate_path_segment(s).is_ok())
-                    })
-                    && uint(&v["limit"], 1, 1024)
-            }
-            "content.commit" => {
-                if !object(&v, &["rootId", "instanceId", "expectedHead", "changes"])
-                    || !root_ref(&v)
-                    || !nullable(&v["expectedHead"], cid)
-                {
-                    return Err(INVALID);
-                }
-                let changes = v["changes"].as_array().ok_or(INVALID)?;
-                let changes = changes
-                    .iter()
-                    .map(|change| {
-                        if (change["kind"] == "bind" && !cid(&change["cid"]))
-                            || (change["expect"]["kind"] == "equal"
-                                && !cid(&change["expect"]["cid"]))
-                        {
-                            return Err(INVALID);
-                        }
-                        Change::deserialize(change).map_err(|_| INVALID)
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
-                let commit = ContentCommitRequest {
-                    expected_head: None,
-                    changes,
-                };
-                commit.validate().map_err(|err| {
-                    if err.http_status() == 413 {
-                        TOO_LARGE
-                    } else {
-                        INVALID
+            let changes = v["changes"].as_array().ok_or(INVALID)?;
+            let changes = changes
+                .iter()
+                .map(|change| {
+                    if (change["kind"] == "bind" && !cid(&change["cid"]))
+                        || (change["expect"]["kind"] == "equal" && !cid(&change["expect"]["cid"]))
+                    {
+                        return Err(INVALID);
                     }
-                })?;
-                true
-            }
-            "content.probe" => {
-                let cids = v["cids"].as_array().ok_or(INVALID)?;
-                if cids.len() > 4096 {
-                    return Err(TOO_LARGE);
+                    Change::deserialize(change).map_err(|_| INVALID)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let commit = ContentCommitRequest {
+                expected_head: None,
+                changes,
+            };
+            commit.validate().map_err(|err| {
+                if err.http_status() == 413 {
+                    TOO_LARGE
+                } else {
+                    INVALID
                 }
-                object(&v, &["cids"]) && !cids.is_empty() && cids.iter().all(cid)
+            })?;
+            true
+        }
+        "content.probe" => {
+            let cids = v["cids"].as_array().ok_or(INVALID)?;
+            if cids.len() > 4096 {
+                return Err(TOO_LARGE);
             }
-            "session.start" => SessionStartRequest::deserialize(&v)
-                .is_ok_and(|request| cid(&v["appCid"]) && request.validate().is_ok()),
-            "session.inspect" | "session.stop" | "session.kill" => typed::<SessionIdRequest>(&v),
-            "session.request" => SessionRequestParams::deserialize(&v)
-                .is_ok_and(|request| request.validate().is_ok()),
-            "session.notify" => SessionNotifyRequest::deserialize(&v)
-                .is_ok_and(|request| request.validate().is_ok()),
-            "session.readLogs" => SessionReadLogsRequest::deserialize(&v)
-                .is_ok_and(|request| request.validate().is_ok()),
-            "trust.install" => typed::<TrustInstallRequest>(&v),
-            "trust.evaluate" => cid(&v["appCid"]) && typed::<TrustEvaluateRequest>(&v),
-            "trust.apply" => typed::<TrustApplyRequest>(&v),
-            "trust.list" => TrustListRequest::deserialize(&v)
-                .is_ok_and(|request| cid(&v["appCid"]) && request.validate().is_ok()),
-            _ => false,
-        };
+            object(&v, &["cids"]) && !cids.is_empty() && cids.iter().all(cid)
+        }
+        "session.start" => SessionStartRequest::deserialize(&v)
+            .is_ok_and(|request| cid(&v["appCid"]) && request.validate().is_ok()),
+        "session.inspect" | "session.stop" | "session.kill" => typed::<SessionIdRequest>(&v),
+        "session.request" => {
+            SessionRequestParams::deserialize(&v).is_ok_and(|request| request.validate().is_ok())
+        }
+        "session.notify" => {
+            SessionNotifyRequest::deserialize(&v).is_ok_and(|request| request.validate().is_ok())
+        }
+        "session.readLogs" => {
+            SessionReadLogsRequest::deserialize(&v).is_ok_and(|request| request.validate().is_ok())
+        }
+        "trust.install" => typed::<TrustInstallRequest>(&v),
+        "trust.evaluate" => cid(&v["appCid"]) && typed::<TrustEvaluateRequest>(&v),
+        "trust.apply" => typed::<TrustApplyRequest>(&v),
+        "trust.list" => TrustListRequest::deserialize(&v)
+            .is_ok_and(|request| cid(&v["appCid"]) && request.validate().is_ok()),
+        _ => false,
+    };
     valid.then_some(v).ok_or(INVALID)
 }
 

@@ -72,7 +72,7 @@ type Id = string            // 小写 UUIDv4
 type Bytes = string         // RFC 4648 base64url，规范、无填充
 type Cid = string           // CIDv1，小写 base32，前缀 b，无填充，sha2-256
 type Path = string
-type RootId = string        // 整串 ASCII [a-z][a-z0-9_-]{0,63}
+type RootId = "main" | Id    // 固定主根或规范小写 UUIDv4
 type Target = {rootId:RootId, path:Path} | {cid:Cid, path:Path}
 type Cursor = string        // <boot Id>:<U64>
 type KernelInfo = {
@@ -85,28 +85,27 @@ kernel.inspect({}): KernelInfo
 
 `ping` 不查存储。`inspect` 仅给全局事件水位，不返回 HEAD、根清单、私有标记或 GC 控制。`implementation.version` 独立使用 SemVer，不用于协议协商。设备 ID 在本机初始化时随机生成并持久化，与热钥轮换、重启及树回滚无关。`Time` 必须是真实 UTC 日期；`Id` 的版本位为 4，变体位为 8/9/a/b。`U64` 上限为 `"18446744073709551615"`，不得经 JS Number 转换。严格 UTF-8，递归拒绝重复键和额外字段，所有键（含可空键）必填。
 
-按 `rootId` 读当前实例，或按 CID 读本地快照、子树或节点；两种选择器恰用一种，旧 `root` 字段非法。起点在请求开始时只捕获并保护一次。`path` 从该起点向下，`/` 表示自身；其余以 `/` 开头、不以 `/` 结尾，最多 4096 UTF-8 字节、256 段，每段 1–255 字节、NFC、区分大小写，禁止空段、`.`、`..`、反斜杠、NUL 和控制字符。无软链、盘符或宿主路径解释。JSON 路径不做 URL 解码。
+按 `rootId` 读指定根的当前 HEAD，或按 CID 读本地快照、子树或节点；两种选择器恰用一种，旧 `root` 字段非法。起点在请求开始时只捕获并保护一次。`path` 从该起点向下，`/` 表示自身；其余以 `/` 开头、不以 `/` 结尾，最多 4096 UTF-8 字节、256 段，每段 1–255 字节、NFC、区分大小写，禁止空段、`.`、`..`、反斜杠、NUL 和控制字符。无软链、盘符或宿主路径解释。JSON 路径不做 URL 解码。
 
-### 3.1 Root：名称、实例和租约
+### 3.1 Root：标识和租约
 
 ```ts
-type Ref = {rootId:RootId, instanceId:Id}
-type Root = Ref & {headCid:Cid, expiresAt:Time|null}
+type Root = {rootId:RootId, headCid:Cid, expiresAt:Time|null}
 type RootSnapshot = Root & {cursor:Cursor}
 
-root.create({rootId:RootId, initialCid:Cid|null, ttlMs:UInt|null}): RootSnapshot
+root.create({initialCid:Cid|null, ttlMs:UInt|null}): RootSnapshot
 root.inspect({rootId:RootId}): RootSnapshot
 root.list({}): {roots:Root[], cursor:Cursor}
-root.renew(Ref & {ttlMs:UInt}): RootSnapshot
-root.delete(Ref): Empty
+root.renew({rootId:RootId, ttlMs:UInt}): RootSnapshot
+root.delete({rootId:RootId}): Empty
 ```
 
-`root.create` 和 `root.renew` 的成功体不得返回 `rootId:"main"`；`root.renew` 的 `expiresAt` 必须是有效的 `Time`，不得为 `null`。持久根创建成功、按名查询持久根（包括 `main`）仍使用 `expiresAt:null`。
+`root.create` 不接受调用方指定 `rootId`，带该字段的请求报 `400 protocol.invalidRequest`。`root.create` 和 `root.renew` 的成功体不得返回 `rootId:"main"`；`root.renew` 的 `expiresAt` 必须是有效的 `Time`，不得为 `null`。创建或查询持久根（包括 `main`）成功时使用 `expiresAt:null`。
 
-- 根名不折叠、不裁剪、不作路径解释。`main` 初始化为规范空目录，永久且可提交；重建报 `root.exists`，续租或删除报 `root.immutable`。创建前摘过期，再在事务内检查存活重名和额度；持久与租约共计最多 1024（含 `main`），最后一槽只有一胜。列表以单一快照和游标返回全部存活根，按 ID 字节严格升序，不分页。
-- `initialCid:null` 创建规范空目录；否则先固定本地引用，再检查完整闭包、摘要和规范布局，只接受目录或 Bundle，无效清单仍可作为目录。缺起点、缺后代、错型、错图、摘要失败分别见 §8。每次创建分配永不复用的 UUIDv4；同名重建即使 HEAD 相同，旧实例也不可提交、续租或删除。响应丢失先 inspect 核对实例，不凭重名推断创建成功。
+- 根标识不折叠、不裁剪、不作路径解释。`main` 初始化为规范空目录，永久且可提交；续租或删除报 `root.immutable`。创建前移除过期根，再在事务内检查额度；持久与租约共计最多 1024（含 `main`），最后一槽只有一胜。列表以单一快照和游标返回全部存活根，按 `rootId` 字节严格升序（UUIDv4 在 `main` 之前），不分页。
+- `initialCid:null` 创建规范空目录；否则先固定本地引用，再检查完整闭包、摘要和规范布局，只接受目录或 Bundle，无效清单仍可作为目录。缺起点、缺后代、错型、错图、摘要失败分别见 §8。内核每次创建都分配新的小写 UUIDv4 作为 `rootId`，删除、到期或重启后也不得复用。创建响应丢失时结果未知；可用 `root.list` 对账，重试不保证幂等。
 - `ttlMs:null` 为持久；否则整数 1000..900000，从创建成功线性化点计算。只有存活租约可续，截止取 `max(旧截止, now+ttlMs)`，不累计、不缩短、不转持久。用单调时钟判断 `now >= deadline` 失效，解析、出队和发布前均复核。持久化 UTC 截止、最近可信墙钟和授予时长，重启仅恢复剩余时间，停机计时；倒拨或时钟不可判时拒绝相关租约操作、冻结相关回收并告警，校时后核对。
-- 删除和到期只摘名、不删块。缺失、已过期或已删除均为 `root.notFound`，重复删除不例外。按名的生命周期写入和提交共享有界 FIFO（执行者之外最多 64 个等待，满报 `root.busy`）；排队不延寿、不持 DB 锁。不同根可并行建树。语法后先入队，随后检查存活、实例、操作限制；实例不符优先于 HEAD 冲突。创建、续租、删除、过期不发换头或生命周期事件。
+- 删除和到期只移除根引用、不删块。缺失、已过期或已删除均为 `root.notFound`，重复删除不例外。针对同一根的生命周期写入和提交共享有界 FIFO（执行者之外最多 64 个等待，满报 `root.busy`）；排队不延寿、不持 DB 锁。不同根可并行建树。语法后先入队，随后检查根是否存活，再检查操作限制。创建、续租、删除、过期不发换头或生命周期事件。
 
 ## 4. Content：内容、传输与发布
 
@@ -157,8 +156,8 @@ type Change =
 content.inspect({target:Target}): Inspection
 content.list({target:Target, after:string|null, limit:UInt}): Page
 content.probe({cids:Cid[]}): Availability
-content.commit(Ref & {expectedHead:Cid|null, changes:Change[]}):
-  Ref & {previousHead:Cid, headCid:Cid, cursor:Cursor}
+content.commit({rootId:RootId, expectedHead:Cid|null, changes:Change[]}):
+  {rootId:RootId, previousHead:Cid, headCid:Cid, cursor:Cursor}
 ```
 
 `rootCid` 是实际捕获的起点，`cid` 是终点。`entries` 只计直接逻辑子项。`list` 接受目录和 Bundle，按名字 UTF-8 字节升序返回严格大于 `after` 的项；首页传 `null`，`limit` 为 1–1024。还有项则 `next` 是本页末名，否则为 `null`。续页使用 `target={cid:上页.cid,path:"/"}`、`after=上页.next`，不重复解析当前根，不建立游标表。多次读取同一快照需传相同起点 CID；一致性不意味着永久保存。
@@ -179,9 +178,9 @@ content.commit(Ref & {expectedHead:Cid|null, changes:Change[]}):
 
 ### 4.4 一次换根
 
-1. `changes` 为 1–1024 项（空数组非法），路径不得为 `/`、重复或互为祖先。先核对存活和 `instanceId`，再比较 `expectedHead`（`null` 仅跳过头比较）。固定 bind 闭包后，以同一旧树按数组次序校验每条 `expect`。`any` 不限制，`absent` 要求不存在，`equal` 要求 CID 相等；按内容比较，实例内允许 ABA。缺祖先视为不存在，祖先非目录为类型错误。失败报告第一个冲突及实际值，不改变 HEAD。
+1. `changes` 为 1–1024 项（空数组非法），路径不得为 `/`、重复或互为祖先。先检查根是否存活，再比较 `expectedHead`（`null` 仅跳过头比较）。固定 bind 闭包后，以同一旧树按数组次序校验每条 `expect`。`any` 不限制，`absent` 要求不存在，`equal` 要求 CID 相等；按内容比较，同一根内允许 ABA。缺祖先视为不存在，祖先非目录为类型错误。失败报告第一个冲突及实际值，不改变 HEAD。
 2. 绑定创建缺失父目录；移除不存在的项在断言成立后无操作，保留空父目录。把变更构成路径前缀树，自底向上一次生成每个受影响目录的最终版本，复用未改子树，最后重新判别 Bundle。根始终是目录结构。
-3. 同名写入串行，异名可以并行计算，DAG 计算不持全局发布锁。先耐久安装并保护所有新块，发布事务复核实例、期限及旧头并原子切换该根及其 GC 引用。持久成功后在同一可见性边界发布一次 `content.headChanged`，返回对应水位。合法变更未换头则返回相同的前后 HEAD 和当前水位，不发事件。崩溃恢复只允许完整旧根或新根；丢 ACK 先核实例和现状，不猜测补发或自动覆盖。跨根以固定源 CID 在目标绑定，只 CAS 目标，不保证跨根原子移动；删除源是另一次有条件提交。
+3. 同一根写入串行，不同根可以并行计算，DAG 计算不持全局发布锁。先耐久安装并保护所有新块，发布事务复核根的存活状态及旧头并原子切换该根及其 GC 引用。持久成功后在同一可见性边界发布一次 `content.headChanged`，返回对应水位。合法变更未换头则返回相同的前后 HEAD 和当前水位，不发事件。崩溃恢复只允许完整旧根或新根；丢 ACK 先按 `rootId` 查询当前状态，不猜测补发或自动覆盖。跨根以固定源 CID 在目标绑定，只 CAS 目标，不保证跨根原子移动；删除源是另一次有条件提交。
 
 例如两个客户端都在旧根下以 `absent` 绑定不同名字，`expectedHead:null` 时可依次成功；若同名则只有一个成功。若都传旧根 CID，第一次实际换根后第二次必冲突。冲突只需重算条件，**无需重发受保护内容**。
 
@@ -255,11 +254,11 @@ stderr 持续排空，以不超过 16 KiB 原始字节切片，不等换行、�
 
 ## 6. Events：一个有界的权威序列
 
-`GET /v2/events?topics=session.*,content.headChanged&sessions=*&roots=main`。无体；查询单次解码，三键必填且各一次，不接受其他键。各组为单独 `*` 或 1..128 个逗号分隔合法值（按原项计数），拒绝空项、混用星号。`topics` 接受下表精确名或完整域加 `.*`；`sessions` 仅限制会话域，`roots` 仅限制 `content.headChanged`，按名称匹配、可预订未来根名、同名新实例仍命中。组内取并、组间取交，重叠只投一次；Trust 仅随 topics，checkpoint 无条件投递。先验证帧再过滤。
+`GET /v2/events?topics=session.*,content.headChanged&sessions=*&roots=main`。无体；查询单次解码，三键必填且各一次，不接受其他键。各组为单独 `*` 或 1..128 个逗号分隔合法值（按原项计数），拒绝空项、混用星号。`topics` 接受下表精确名或完整域加 `.*`；`sessions` 仅限制会话域，`roots` 仅限制 `content.headChanged`，各项必须为合法 `RootId`，与事件的 `rootId` 精确匹配。组内取并、组间取交，重叠只投一次；Trust 仅随 topics，checkpoint 无条件投递。先验证帧再过滤。
 
 | SSE `event` | 单行 `data` 的 JSON 类型 |
 |---|---|
-| `content.headChanged` | `{rootId:RootId, instanceId:Id, previousHead:Cid, headCid:Cid}` |
+| `content.headChanged` | `{rootId:RootId, previousHead:Cid, headCid:Cid}` |
 | `session.stateChanged` | `Process` |
 | `session.message` | `{sessionId:Id, payload:Payload}` |
 | `session.log` | `{sessionId:Id, offset:U64, data:Bytes}` |
@@ -283,7 +282,7 @@ data: {"sessionId":"8fd8b5c7-0077-4211-b79e-c54f82434f06","offset":"0","data":"b
 
 无 `Last-Event-ID` 时先发当前水位检查点，再读后续。带该头时从严格大于该位置处读同一环，先回放再跟随，不切换队列。异启动、超前或早于最大已淘汰序号均在开流前返回 `409`。过滤允许跳号。追平后及每 15 秒发检查点，仅能越过已发送或已过滤的事件。每订阅最多 256 KiB 待写；写超时或未读项被覆盖时直接断开，不阻塞发布者。
 
-客户端完整处理一帧后保存 `id`，重连按水位去重。初次加载、改过滤器或遇到 `409 events.invalidCursor` 时，用 `root.inspect` 取得目标根原子快照及 cursor，核对 `instanceId`；漂移时停写核对，缺根时重新对账。目录真相取 `root.list/inspect`。会话可用 `kernel.inspect` 的全局水位、`session.list` 及日志对账；从同一启动的最小快照水位订阅，按对象忽略已包含的事件。启动不同或再次溢出则重取快照。墓碑到期由查询表对账，瞬时消息超窗不可恢复；需要可靠信箱的应用自行持久化。
+客户端完整处理一帧后保存 `id`，重连按水位去重。初次加载、改过滤器或遇到 `409 events.invalidCursor` 时，按 `rootId` 用 `root.inspect` 取得目标根的原子快照及 cursor；缺根时停止对该根写入，并用 `root.list` 重新对账。目录真相取 `root.list/inspect`。会话可用 `kernel.inspect` 的全局水位、`session.list` 及日志对账；从同一启动的最小快照水位订阅，按对象忽略已包含的事件。启动不同或再次溢出则重取快照。墓碑到期由查询表对账，瞬时消息超窗不可恢复；需要可靠信箱的应用自行持久化。
 
 ## 7. Trust：批准必须看见撤销
 
@@ -379,13 +378,13 @@ type Failure = {error:{code:ErrorCode, message:string, detail:Detail|null}}
 | 409 | `content.incomplete`、`session.notRunning` | 闭包缺块带 `missing`；进程不接收消息 |
 | 409 | `events.invalidCursor` | 带 `cursor`，`earliest` 是仍可接续的最小水位 |
 | 409 | `trust.generationConflict`、`trust.epochConflict`、`trust.counterConflict` | 名册版本或安全纪元不符带 `authority`；计数复用 |
-| 409 | `root.exists`、`root.instanceConflict`、`root.immutable`、`gc.busy` | 存活重名、实例不符、禁止删除或续租、已有回收 |
+| 409 | `root.immutable`、`gc.busy` | 禁止删除或续租、已有回收 |
 | 413 | `protocol.tooLarge` | 正文、块、深度、批次或信封超限 |
 | 415 | `protocol.unsupportedMedia` | 媒体类型或编码不支持 |
 | 416 | `content.unsatisfiedRange` | 文件区间无交集 |
 | 422 | `content.wrongKind`、`content.invalidGraph`、`content.digestMismatch` | 节点类型、CAR 或 DAG 布局、哈希不符 |
 | 422 | `session.invalidProgram`、`session.invalidOffset`、`trust.invalidCredential` | 不可执行、日志偏移超前、凭证结构不合规 |
-| 429 | `root.limit`、`root.busy` | 存活根配额或同名排队预算已满 |
+| 429 | `root.limit`、`root.busy` | 存活根配额或单根排队预算已满 |
 | 431 | `protocol.headersTooLarge` | 请求头超限 |
 | 500 | `kernel.internalError`、`storage.failure` | 内部错误或存储异常 |
 | 502 | `session.startFailed`、`session.channelFailed` | OS 启动失败、子进程退出或通道损坏 |
@@ -393,7 +392,7 @@ type Failure = {error:{code:ErrorCode, message:string, detail:Detail|null}}
 | 504 | `session.timeout` | 消息等待超时 |
 | 507 | `storage.full` | 空间或配额耗尽 |
 
-上述八个新增错误码的 `detail` 必须为 `null`。表中要求结构化 detail 的错误必须带指定联合分支；其他继承码可用 `null` 或诊断字段 `field`。`content.notFound` 包括初始 CID 缺起点，已知起点但缺后代为 `content.incomplete`。`429` 限制单根或根目录额度，不等同于全局资源繁忙 `503`。
+上述六个新增错误码的 `detail` 必须为 `null`。表中要求结构化 detail 的错误必须带指定联合分支；其他继承码可用 `null` 或诊断字段 `field`。`content.notFound` 包括初始 CID 缺起点，已知起点但缺后代为 `content.incomplete`。`429` 限制单根或根目录额度，不等同于全局资源繁忙 `503`。
 
 传输中断不是内核错误响应。只读请求可固定 CID 重试；过载退避，凭证可重交，上传先探测，提交先核对。启动、通知和业务请求丢失响应时结果未知，禁止自动重发。内核不维护通用请求历史或承诺恰好一次。
 
@@ -405,7 +404,7 @@ K1 的纯线型正反例见 [`spec/golden-vectors/kernel-abi-2.0.json`](golden-v
 
 1. 三平台验证同用户连接、异用户拒绝、陈旧端点与抢占处理；任意切分 HTTP 和管道读写，截断流不得成功。限速传输 10 GiB 时并行探活、订阅及受控 GC，内存不随传输量线性增长。
 2. 比对空文件、整块、跨 174 块和 HAMT 阈值两侧的 CID；CAR 乱序、重复、缺块、坏哈希与仅头导入；随机区间跨块、后缀、空文件和 `416`。
-3. 两写者同名和异名 CAS、批末失败、上传超出暂存期、去重命中后换根、提交冲突不重传；在落块后和换根后分别模拟崩溃。
+3. 两写者对同一根和不同根执行 CAS、批末失败、上传超出暂存期、去重命中后换根、提交冲突不重传；在落块后和换根后分别模拟崩溃。
 4. 两网关并发请求乱序应答、启动失败与立即崩溃、强杀后无受管残留；二进制日志覆写、过滤水位推进、慢订阅断流及重启拒绝旧水位。
 5. 枚举全体批准、定向撤销、离线并发批准、全体撤销与显式重批的投递顺序；确认旧签名不能复活、其他设备不受定向撤销影响，导入包含凭证的内容不改变授信。
 6. 名册 `(generation,epoch)` 从 `(1,1)` 扩编到 `(2,1)` 再到 `(3,1)`；跳版和逐版安装均保留全部 30 个既有批准及所有撤销。移除持有 U64 最大计数的钥至 `(4,4)` 后再扩编至 `(5,4)`；直跳 `(5,4)` 同样拒绝旧决定，新热钥从 1 正常签发。拒绝在同一纪元偷换成员，验证重启无回退。
