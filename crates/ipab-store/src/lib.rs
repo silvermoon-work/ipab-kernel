@@ -1202,6 +1202,21 @@ impl StoreInner {
 impl ContentStore {
     /// Open or initialize the content store at `config.state_dir`, running crash recovery.
     pub fn open(config: StoreConfig) -> Result<Self, StoreError> {
+        Self::open_inner(config, false)
+    }
+
+    /// Open with an independently verified wall clock after calibrating it.
+    ///
+    /// Use this recovery entry point only when the caller has verified the configured wall
+    /// clock against a trusted source and has exclusive ownership of the store. A normal
+    /// restart cannot distinguish an uncorrected forward jump from elapsed downtime. This
+    /// entry point only overrides the persisted forward-jump ceiling; the trusted lower
+    /// bound, lease grants and normal startup validation still apply.
+    pub fn open_with_verified_wall_clock(config: StoreConfig) -> Result<Self, StoreError> {
+        Self::open_inner(config, true)
+    }
+
+    fn open_inner(config: StoreConfig, verified_wall: bool) -> Result<Self, StoreError> {
         if config
             .block_budget
             .as_ref()
@@ -1250,7 +1265,7 @@ impl ContentStore {
             barrier_queue: Mutex::new(Vec::new()),
         });
 
-        let trusted_clock = inner.open_roots(opened.fresh)?;
+        let trusted_clock = inner.open_roots(opened.fresh, verified_wall)?;
         if !opened.fresh {
             inner.run_recovery(trusted_clock)?;
         }

@@ -171,6 +171,7 @@ pub(super) struct LeaseClock {
     forward_ceiling: Option<i64>,
     renew_floor: Option<i64>,
     observed_utc: i64,
+    last_trusted: Option<Sample>,
     last_mono: Option<u64>,
     mono_failed: bool,
     guarded: bool,
@@ -193,6 +194,7 @@ impl LeaseClock {
             forward_ceiling,
             renew_floor: None,
             observed_utc: high,
+            last_trusted: None,
             last_mono: None,
             mono_failed: false,
             guarded: false,
@@ -223,7 +225,12 @@ impl LeaseClock {
         }
     }
 
-    fn plan(&mut self, clock: &dyn Clock, rows: &[Row]) -> Result<Option<ClockPlan>, StoreError> {
+    fn plan(
+        &mut self,
+        clock: &dyn Clock,
+        rows: &[Row],
+        verified_wall: bool,
+    ) -> Result<Option<ClockPlan>, StoreError> {
         if self.unusable {
             return Err(StoreError::storage_failure(
                 "root transaction outcome uncertain; reopen store",
@@ -235,14 +242,21 @@ impl LeaseClock {
         };
         self.mono_failed |= self.last_mono.is_some_and(|last| sample.mono < last);
         self.last_mono = Some(sample.mono);
+        // A live process can account for elapsed time since the last trusted pair.
+        // Across boots only the conservative persisted ceiling is available.
+        let forward_blocked = !verified_wall
+            && self.forward_ceiling.is_some_and(|ceiling| {
+                let projected = self.last_trusted.and_then(|anchor| {
+                    let elapsed = i64::try_from(sample.mono.checked_sub(anchor.mono)?).ok()?;
+                    anchor.utc.checked_add(elapsed)
+                });
+                sample.utc > projected.unwrap_or(ceiling)
+            });
         let reason = if self.mono_failed {
             Some("monotonic clock regressed")
         } else if checked_utc(sample.utc).is_err() || sample.utc < self.observed_utc {
             Some("wall clock outside trusted range")
-        } else if self
-            .forward_ceiling
-            .is_some_and(|ceiling| sample.utc > ceiling)
-        {
+        } else if forward_blocked {
             Some("wall clock still beyond guarded lease deadline")
         } else if self.renew_floor.is_some_and(|floor| sample.utc < floor) {
             Some("wall clock still below the renewal guard floor")
@@ -256,12 +270,13 @@ impl LeaseClock {
             return Ok(None);
         }
 
-        let mut deadlines = self.deadlines.clone();
+        let mut deadlines = HashMap::with_capacity(rows.len());
         let mut skewed = false;
         let mut forward_ceiling: Option<i64> = None;
         for row in rows {
             if let Some(lease) = row.lease {
-                if let Some(&deadline) = deadlines.get(&row.id) {
+                if let Some(&deadline) = self.deadlines.get(&row.id) {
+                    deadlines.insert(row.id.clone(), deadline);
                     if deadline > sample.mono {
                         skewed |= !(1..=lease.ttl as i64).contains(&(lease.utc - sample.utc));
                         if lease.utc <= sample.utc {
@@ -289,6 +304,7 @@ impl LeaseClock {
         }
         if !skewed {
             self.observed_utc = sample.utc;
+            self.last_trusted = Some(sample);
         }
         Ok(Some(ClockPlan {
             sample,
@@ -416,6 +432,7 @@ struct RootTxn<'a> {
     protected: Vec<(Cid, u64)>,
     detached: Vec<Row>,
     created: Option<Cid>,
+    verified_wall: bool,
 }
 
 impl RootTxn<'_> {
@@ -435,7 +452,7 @@ impl RootTxn<'_> {
     }
 
     fn refresh(&mut self, inner: &StoreInner, state: &mut LeaseClock) -> Result<(), StoreError> {
-        self.plan = state.plan(inner.clock.as_ref(), &self.rows)?;
+        self.plan = state.plan(inner.clock.as_ref(), &self.rows, self.verified_wall)?;
         Ok(())
     }
 
@@ -626,10 +643,11 @@ impl StoreInner {
             protected: Vec::new(),
             detached: Vec::new(),
             created: None,
+            verified_wall: false,
         })
     }
 
-    pub(super) fn open_roots(&self, fresh: bool) -> Result<bool, StoreError> {
+    pub(super) fn open_roots(&self, fresh: bool, verified_wall: bool) -> Result<bool, StoreError> {
         if fresh {
             let empty = encode_directory(&[])?;
             self.put_verified_block(&empty.root_cid, &empty.root_bytes)?;
@@ -652,6 +670,7 @@ impl StoreInner {
         let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.lease_clock.lock().unwrap_or_else(|e| e.into_inner());
         let mut op = self.root_txn(&mut conn)?;
+        op.verified_wall = verified_wall;
         if !op.rows.iter().any(|r| r.id == "main") {
             return Err(StoreError::storage_failure("missing durable main root"));
         }
@@ -702,6 +721,9 @@ impl StoreInner {
             ));
         }
         let trusted = op.plan.is_some();
+        if verified_wall && !trusted {
+            return Err(clock_error());
+        }
         op.finish(self, &mut state)?;
         Ok(trusted)
     }
@@ -949,6 +971,39 @@ impl ContentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lease_cache_tracks_only_mounted_ids_and_preserves_a_failed_detachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        let clock = Arc::new(crate::gc::ManualClock::new(1_797_638_400_000));
+        cfg.clock = Some(clock.clone());
+        let store = ContentStore::open(cfg).unwrap();
+        let current = store.root_create(None, Some(900_000)).unwrap().root.root_id;
+        let cache = || store.inner.lease_clock.lock().unwrap().deadlines.clone();
+        for _ in 0..4 {
+            let expired = store.root_create(None, Some(1000)).unwrap().root.root_id;
+            clock.advance(std::time::Duration::from_secs(1));
+            let replacement = store.root_create(None, Some(1000)).unwrap().root.root_id;
+            let live = cache();
+            assert_eq!(live.len(), 2);
+            assert!(live.contains_key(&current) && live.contains_key(&replacement));
+            assert!(!live.contains_key(&expired));
+
+            let db = Connection::open(dir.path().join("metadata.db")).unwrap();
+            db.execute_batch(
+                "CREATE TRIGGER reject_protection BEFORE INSERT ON old_heads
+                             BEGIN SELECT RAISE(ABORT,'protection failed'); END;",
+            )
+            .unwrap();
+            clock.advance(std::time::Duration::from_secs(1));
+            assert_eq!(store.root_list().unwrap_err().code(), "storage.failure");
+            assert_eq!(cache(), live);
+            db.execute("DROP TRIGGER reject_protection", []).unwrap();
+            store.root_list().unwrap();
+            assert_eq!(cache(), HashMap::from([(current.clone(), live[&current])]));
+        }
+    }
 
     #[test]
     fn create_samples_after_id_selection_and_releases_a_crossed_slot() {

@@ -177,6 +177,109 @@ fn skewed_short_renewal_is_guarded_without_persisting_the_bad_sample() {
 }
 
 #[test]
+fn delayed_calibration_releases_guard_and_detaches_expired_lease_atomically() {
+    let h = common::TestHarness::new();
+    let (head, child) = private_tree(&h.store);
+    let dir = h.dir.path().join("content");
+    let root = h.store.root_create(Some(&head), Some(3000)).unwrap().root;
+    h.clock.jump_utc_forward(Duration::from_secs(30));
+    assert_eq!(
+        h.store.root_renew(&root.root_id, 1000).unwrap_err().code(),
+        "storage.failure"
+    );
+    h.clock.advance(Duration::from_secs(4));
+    assert_eq!(h.store.root_list().unwrap_err().code(), "storage.failure");
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 0);
+    h.clock.jump_utc_backward(Duration::from_secs(30));
+    assert_eq!(h.store.root_list().unwrap().roots.len(), 1);
+    let db = db_at(&dir);
+    let expires: i64 = db
+        .query_row(
+            "SELECT expires_utc_ms FROM old_heads WHERE cid=?1",
+            [head.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(expires, common::BASE_UTC_MILLIS + 904_000);
+    assert_eq!(
+        h.store.root_inspect(&root.root_id),
+        Err(RootOpError::Root(ROOT_NOT_FOUND))
+    );
+    let created = h.store.root_create(None, None).unwrap().root;
+    h.clock.advance(Duration::from_secs(7200));
+    assert!(h.store.run_gc().unwrap().swept_blocks > 0);
+    assert!(!h.store.has_block(&child).unwrap());
+    drop(h.store);
+    let mut cfg = StoreConfig::new(dir);
+    cfg.clock = Some(h.clock);
+    let store = ContentStore::open(cfg).unwrap();
+    assert_eq!(store.root_inspect(&created.root_id).unwrap().root, created);
+    assert_eq!(
+        store.root_inspect(&root.root_id),
+        Err(RootOpError::Root(ROOT_NOT_FOUND))
+    );
+}
+
+#[test]
+fn guarded_restart_requires_verified_calibration_when_past_the_old_deadline() {
+    let h = common::TestHarness::new();
+    let (head, _) = private_tree(&h.store);
+    let root = h.store.root_create(Some(&head), Some(3000)).unwrap().root;
+    h.clock.jump_utc_forward(Duration::from_secs(30));
+    assert_eq!(
+        h.store.root_renew(&root.root_id, 1000).unwrap_err().code(),
+        "storage.failure"
+    );
+    drop(h.store);
+
+    let dir = h.dir.path().join("content");
+    let clock = Arc::new(ManualClock::new(common::BASE_UTC_MILLIS + 30_000));
+    let mut cfg = StoreConfig::new(&dir);
+    cfg.clock = Some(clock.clone());
+    let uncorrected = ContentStore::open(cfg.clone()).unwrap();
+    assert_eq!(
+        uncorrected.root_inspect(&root.root_id).unwrap_err().code(),
+        "storage.failure"
+    );
+    let db = db_at(&dir);
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM old_heads", [], |r| r.get::<_, u64>(0))
+            .unwrap(),
+        0
+    );
+    drop(uncorrected);
+
+    clock.jump_utc_backward(Duration::from_millis(30_001));
+    assert!(ContentStore::open_with_verified_wall_clock(cfg.clone()).is_err());
+    // Independent calibration corrected UTC after the original lease had already elapsed.
+    clock.jump_utc_forward(Duration::from_millis(4001));
+    let guarded = ContentStore::open(cfg.clone()).unwrap();
+    assert_eq!(guarded.root_list().unwrap_err().code(), "storage.failure");
+    drop(guarded);
+    let store = ContentStore::open_with_verified_wall_clock(cfg.clone()).unwrap();
+    assert_eq!(
+        store.root_inspect(&root.root_id),
+        Err(RootOpError::Root(ROOT_NOT_FOUND))
+    );
+    let protected_until: i64 = db
+        .query_row(
+            "SELECT expires_utc_ms FROM old_heads WHERE cid=?1",
+            [head.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(protected_until, common::BASE_UTC_MILLIS + 904_000);
+    assert!(store.root_create(None, None).is_ok());
+    drop(store);
+    let store = ContentStore::open(cfg).unwrap();
+    assert!(store.root_list().is_ok());
+    assert_eq!(
+        store.root_inspect(&root.root_id),
+        Err(RootOpError::Root(ROOT_NOT_FOUND))
+    );
+}
+
+#[test]
 fn skewed_longer_renewal_waits_until_utc_can_represent_its_grant() {
     let h = common::TestHarness::new();
     let root = h.store.root_create(None, Some(3000)).unwrap().root;
