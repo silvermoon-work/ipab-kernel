@@ -1623,8 +1623,8 @@ impl ContentStore {
                     .disable();
                 return Err(map_sqlite_err(e));
             }
-            self.inner.register_old_head(&head_cid, old_head_mono);
             self.inner.push_barrier_if_active(&new_head);
+            self.inner.register_old_head(&head_cid, old_head_mono);
             self.inner.events.publish_head_changed(&head_cid, &new_head)
         };
 

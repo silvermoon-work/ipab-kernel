@@ -210,6 +210,53 @@ fn g2_g9_write_barrier_protects_new_registrations_and_new_blocks_during_gc() {
     assert!(!store.has_block(&rescued).unwrap());
 }
 
+#[cfg(feature = "fault-injection")]
+#[test]
+fn main_commit_queues_the_new_and_previous_heads_in_order() {
+    struct Publish<'a> {
+        store: &'a ipab_store::ContentStore,
+        previous: Cid,
+        file: Cid,
+        committed: std::sync::OnceLock<Cid>,
+        observed: AtomicBool,
+    }
+
+    impl GcHooks for Publish<'_> {
+        fn on_mark_started(&self, _: u64) {
+            let result = self
+                .store
+                .commit(&commit_req(
+                    Some(self.previous.clone()),
+                    vec![bind_change("/file", self.file.clone(), Condition::Absent)],
+                ))
+                .unwrap();
+            self.committed.set(result.head_cid).unwrap();
+        }
+
+        fn on_barrier_drained(&self, _: u64, roots: &[Cid], _: &std::collections::HashSet<String>) {
+            assert!(
+                roots.ends_with(&[self.committed.get().unwrap().clone(), self.previous.clone()])
+            );
+            self.observed.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let h = TestHarness::new();
+    let hook = Publish {
+        store: &h.store,
+        previous: h.store.head_cid().unwrap(),
+        file: h
+            .store
+            .upload_file(b"main publication".as_slice())
+            .unwrap()
+            .cid,
+        committed: std::sync::OnceLock::new(),
+        observed: AtomicBool::new(false),
+    };
+    h.store.run_gc_with_hooks(&hook).unwrap();
+    assert!(hook.observed.load(Ordering::SeqCst));
+}
+
 // ============================================================================
 // G-3, G-4, G-5: Upload active set, successful staging, failed/abandoned staging
 // ============================================================================
