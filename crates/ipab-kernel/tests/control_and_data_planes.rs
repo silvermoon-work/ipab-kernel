@@ -10,15 +10,17 @@ mod common;
 use std::time::Duration;
 
 use ipab_kernel::{KernelConfig, KernelDaemon};
+use ipab_protocol::v2::{
+    ContentCommitRequest, ContentCommitResponse, ContentInspectRequest, ContentListRequest,
+    KernelInfo, Target,
+};
 use ipab_protocol::{
-    Authority, Availability, Bytes, Change, Cid, Condition, ContentCommitRequest,
-    ContentCommitResponse, ContentInspectRequest, ContentListRequest, ContentProbeRequest, Empty,
-    ErrorCode, Evidence, Inspection, KernelInfo, LogWindow, Node, Page, Path as IpabPath, Payload,
-    Presence, Receipt, SessionIdRequest, SessionListResponse, SessionNotifyRequest,
-    SessionReadLogsRequest, SessionRequestParams, SessionStartRequest, Snapshot, State, Target,
-    TrustApplyRequest, TrustApplyResponse, TrustEvaluateRequest, TrustInstallRequest,
-    TrustListRequest, UInt, Verdict, ABI_VERSION, HEADER_IPAB_NODE_CID, HEADER_IPAB_ROOT_CID,
-    MEDIA_TYPE_CAR_V1,
+    Authority, Availability, Bytes, Change, Cid, Condition, ContentProbeRequest, Empty, ErrorCode,
+    Evidence, Inspection, LogWindow, Node, Page, Path as IpabPath, Payload, Presence, Receipt,
+    SessionIdRequest, SessionListResponse, SessionNotifyRequest, SessionReadLogsRequest,
+    SessionRequestParams, SessionStartRequest, Snapshot, State, TrustApplyRequest,
+    TrustApplyResponse, TrustEvaluateRequest, TrustInstallRequest, TrustListRequest, UInt, Verdict,
+    HEADER_IPAB_NODE_CID, HEADER_IPAB_ROOT_CID, MEDIA_TYPE_CAR_V1,
 };
 
 const MANDATORY_JSON_TID: &str = "bafyreih6dqouekbhhaxm6vzlueav7k3dw37mxjmhsybbn5qzgv37mq57am";
@@ -33,10 +35,16 @@ async fn ctrl_01_02_kernel_ping_and_inspect_persist_device_id() {
         .await
         .expect("start daemon");
 
-    let _: Empty = common::post_control(running.endpoint(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = common::post_control(running.endpoint(), "/v2/kernel/ping", &Empty {}).await;
     let info1: KernelInfo =
-        common::post_control(running.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
-    assert_eq!(info1.abi_version.as_str(), ABI_VERSION);
+        common::post_control(running.endpoint(), "/v2/kernel/inspect", &Empty {}).await;
+    let info1_root: ipab_protocol::v2::RootSnapshot = common::post_control(
+        running.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
+    assert_eq!(info1.abi_version.as_str(), ipab_protocol::v2::ABI_VERSION);
     assert_eq!(info1.device_id, *running.device_id());
     assert_eq!(info1.cursor.boot(), running.boot_id());
 
@@ -47,9 +55,15 @@ async fn ctrl_01_02_kernel_ping_and_inspect_persist_device_id() {
         .await
         .expect("restart daemon");
     let info2: KernelInfo =
-        common::post_control(restarted.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+        common::post_control(restarted.endpoint(), "/v2/kernel/inspect", &Empty {}).await;
+    let info2_root: ipab_protocol::v2::RootSnapshot = common::post_control(
+        restarted.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(info2.device_id, info1.device_id);
-    assert_eq!(info2.head_cid, info1.head_cid);
+    assert_eq!(info2_root.head_cid, info1_root.head_cid);
     assert_ne!(info2.cursor.boot(), info1.cursor.boot());
 
     restarted.shutdown().await.expect("shutdown restarted");
@@ -63,13 +77,17 @@ async fn data_01_02_file_upload_download_and_range_206_416_400() {
         .await
         .expect("start daemon");
 
-    let info_before: KernelInfo =
-        common::post_control(running.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    let info_before: ipab_protocol::v2::RootSnapshot = common::post_control(
+        running.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
 
     let payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
     let up = common::post_raw(
         running.endpoint(),
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         payload,
     )
@@ -78,15 +96,20 @@ async fn data_01_02_file_upload_download_and_range_206_416_400() {
     let receipt: Receipt = up.json();
 
     // Upload must not mutate HEAD.
-    let info_after: KernelInfo =
-        common::post_control(running.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    let info_after: ipab_protocol::v2::RootSnapshot = common::post_control(
+        running.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(info_before.head_cid, info_after.head_cid);
 
     // Commit at /sample.bin.
     let commit: ContentCommitResponse = common::post_control(
         running.endpoint(),
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: Some(info_before.head_cid),
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/sample.bin").unwrap(),
@@ -100,7 +123,7 @@ async fn data_01_02_file_upload_download_and_range_206_416_400() {
     // Full download (200)
     let dl = common::get_raw(
         running.endpoint(),
-        "/v1/content/file?root=head&path=%2Fsample.bin",
+        "/v2/content/file?rootId=main&path=%2Fsample.bin",
         &[],
     )
     .await;
@@ -120,7 +143,7 @@ async fn data_01_02_file_upload_download_and_range_206_416_400() {
     // Closed Range (206)
     let r_closed = common::get_raw(
         running.endpoint(),
-        "/v1/content/file?root=head&path=%2Fsample.bin",
+        "/v2/content/file?rootId=main&path=%2Fsample.bin",
         &[("Range", "bytes=0-9")],
     )
     .await;
@@ -134,7 +157,7 @@ async fn data_01_02_file_upload_download_and_range_206_416_400() {
     // Suffix Range (206)
     let r_suffix = common::get_raw(
         running.endpoint(),
-        "/v1/content/file?root=head&path=%2Fsample.bin",
+        "/v2/content/file?rootId=main&path=%2Fsample.bin",
         &[("Range", "bytes=-5")],
     )
     .await;
@@ -144,7 +167,7 @@ async fn data_01_02_file_upload_download_and_range_206_416_400() {
     // Out-of-bounds Range (416)
     let r_oob = common::get_raw(
         running.endpoint(),
-        "/v1/content/file?root=head&path=%2Fsample.bin",
+        "/v2/content/file?rootId=main&path=%2Fsample.bin",
         &[("Range", "bytes=999-1000")],
     )
     .await;
@@ -161,7 +184,7 @@ async fn data_01_02_file_upload_download_and_range_206_416_400() {
     // Invalid / multi-range (400)
     let r_bad = common::get_raw(
         running.endpoint(),
-        "/v1/content/file?root=head&path=%2Fsample.bin",
+        "/v2/content/file?rootId=main&path=%2Fsample.bin",
         &[("Range", "bytes=0-1, 3-4")],
     )
     .await;
@@ -184,7 +207,7 @@ async fn data_03_car_export_and_import_roundtrip() {
 
     let file_receipt: Receipt = common::post_raw(
         src.endpoint(),
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"car-roundtrip-payload",
     )
@@ -193,8 +216,9 @@ async fn data_03_car_export_and_import_roundtrip() {
 
     let commit: ContentCommitResponse = common::post_control(
         src.endpoint(),
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/docs/readme.txt").unwrap(),
@@ -206,7 +230,7 @@ async fn data_03_car_export_and_import_roundtrip() {
     .await;
 
     // Export root as CARv1 from src.
-    let car_dl = common::get_raw(src.endpoint(), "/v1/content/car?root=head&path=%2F", &[]).await;
+    let car_dl = common::get_raw(src.endpoint(), "/v2/content/car?rootId=main&path=%2F", &[]).await;
     assert_eq!(car_dl.status, 200);
     assert_eq!(car_dl.header("content-type"), Some(MEDIA_TYPE_CAR_V1));
     assert_eq!(
@@ -217,7 +241,7 @@ async fn data_03_car_export_and_import_roundtrip() {
     // Import CARv1 into dst.
     let car_up = common::post_raw(
         dst.endpoint(),
-        "/v1/content/car",
+        "/v2/content/car",
         MEDIA_TYPE_CAR_V1,
         &car_dl.body,
     )
@@ -230,7 +254,7 @@ async fn data_03_car_export_and_import_roundtrip() {
     let dl_dst = common::get_raw(
         dst.endpoint(),
         &format!(
-            "/v1/content/file?root={}&path=%2Fdocs%2Freadme.txt",
+            "/v2/content/file?cid={}&path=%2Fdocs%2Freadme.txt",
             import_receipt.cid.as_str()
         ),
         &[],
@@ -261,10 +285,10 @@ async fn ctrl_03_04_05_06_content_probe_commit_inspect_list() {
 
     let inspected: Inspection = common::post_control(
         running.endpoint(),
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         &ContentInspectRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse("/apps/demo").unwrap(),
             },
         },
@@ -284,7 +308,7 @@ async fn ctrl_03_04_05_06_content_probe_commit_inspect_list() {
         .expect("valid missing cid");
     let probe: Availability = common::post_control(
         running.endpoint(),
-        "/v1/content/probe",
+        "/v2/content/probe",
         &ContentProbeRequest {
             cids: vec![app_cid.clone(), missing_cid],
         },
@@ -295,10 +319,10 @@ async fn ctrl_03_04_05_06_content_probe_commit_inspect_list() {
     // content.list paginated (limit = 2 over 3 entries in /apps/demo).
     let page1: Page = common::post_control(
         running.endpoint(),
-        "/v1/content/list",
+        "/v2/content/list",
         &ContentListRequest {
-            target: Target {
-                root: Some(app_cid.clone()),
+            target: Target::Cid {
+                cid: app_cid.clone(),
                 path: IpabPath::parse("/").unwrap(),
             },
             after: None,
@@ -311,10 +335,10 @@ async fn ctrl_03_04_05_06_content_probe_commit_inspect_list() {
 
     let page2: Page = common::post_control(
         running.endpoint(),
-        "/v1/content/list",
+        "/v2/content/list",
         &ContentListRequest {
-            target: Target {
-                root: Some(page1.cid),
+            target: Target::Cid {
+                cid: page1.cid,
                 path: IpabPath::parse("/").unwrap(),
             },
             after: page1.next,
@@ -329,6 +353,7 @@ async fn ctrl_03_04_05_06_content_probe_commit_inspect_list() {
     let stale_cid = Cid::parse("bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku")
         .expect("valid cid");
     let conflict_body = serde_json::to_vec(&ContentCommitRequest {
+        root_id: "main".into(),
         expected_head: Some(stale_cid),
         changes: vec![Change::Remove {
             path: IpabPath::parse("/nonexistent").unwrap(),
@@ -338,7 +363,7 @@ async fn ctrl_03_04_05_06_content_probe_commit_inspect_list() {
     .unwrap();
     let conflict_resp = common::post_raw(
         running.endpoint(),
-        "/v1/content/commit",
+        "/v2/content/commit",
         "application/json",
         &conflict_body,
     )
@@ -366,7 +391,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
 
     // 1. trust.inspect starts at generation 0 / epoch 0 / null roster.
     let auth0: Authority =
-        common::post_control(running.endpoint(), "/v1/trust/inspect", &Empty {}).await;
+        common::post_control(running.endpoint(), "/v2/trust/inspect", &Empty {}).await;
     assert_eq!(auth0.root, keys.root_kid);
     assert_eq!(auth0.generation.get(), 0);
     assert_eq!(auth0.epoch.get(), 0);
@@ -376,7 +401,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
     let roster_jws = keys.sign_roster(1, 1, &[(&dev_id, &keys.device_jwk)]);
     let auth1: Authority = common::post_control(
         running.endpoint(),
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: roster_jws },
     )
     .await;
@@ -388,7 +413,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
     let app_cid = Cid::parse(MANDATORY_JSON_TID).unwrap();
     let v0: Verdict = common::post_control(
         running.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: dev_id.clone(),
@@ -401,7 +426,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
     let approve_jws = keys.sign_approve(1, &app_cid, None, 1, &v0.barrier.to_base64url());
     let applied: TrustApplyResponse = common::post_control(
         running.endpoint(),
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: approve_jws,
         },
@@ -412,7 +437,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
     // 5. trust.evaluate now returns trusted=true.
     let v1: Verdict = common::post_control(
         running.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: dev_id.clone(),
@@ -424,7 +449,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
     // 6. trust.list returns the signed approval evidence.
     let evidence: Evidence = common::post_control(
         running.endpoint(),
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid: app_cid.clone(),
             device_id: None,
@@ -440,7 +465,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
     let revoke_jws = keys.sign_revoke(1, &app_cid, None, 1);
     let rev_applied: TrustApplyResponse = common::post_control(
         running.endpoint(),
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: revoke_jws,
         },
@@ -450,7 +475,7 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
 
     let v2: Verdict = common::post_control(
         running.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid,
             device_id: dev_id,
@@ -499,13 +524,13 @@ rl.on("line", (line) => {
     let roster_jws = keys.sign_roster(1, 1, &[(&dev_id, &keys.device_jwk)]);
     let _: Authority = common::post_control(
         running.endpoint(),
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: roster_jws },
     )
     .await;
     let verdict: Verdict = common::post_control(
         running.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: dev_id.clone(),
@@ -515,7 +540,7 @@ rl.on("line", (line) => {
     let approve_jws = keys.sign_approve(1, &app_cid, None, 1, &verdict.barrier.to_base64url());
     let _: TrustApplyResponse = common::post_control(
         running.endpoint(),
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: approve_jws,
         },
@@ -525,7 +550,7 @@ rl.on("line", (line) => {
     // 1. session.start with custom argv
     let start_snap: Snapshot = common::post_control(
         running.endpoint(),
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: app_cid.clone(),
             argv: vec!["--flag".to_string(), "value".to_string()],
@@ -539,7 +564,7 @@ rl.on("line", (line) => {
     // 2. session.inspect & session.list preserve original argv
     let inspected: Snapshot = common::post_control(
         running.endpoint(),
-        "/v1/session/inspect",
+        "/v2/session/inspect",
         &SessionIdRequest {
             session_id: sid.clone(),
         },
@@ -548,13 +573,13 @@ rl.on("line", (line) => {
     assert_eq!(inspected.process.session_id, sid);
 
     let listed: SessionListResponse =
-        common::post_control(running.endpoint(), "/v1/session/list", &Empty {}).await;
+        common::post_control(running.endpoint(), "/v2/session/list", &Empty {}).await;
     assert!(listed.processes.iter().any(|p| p.session_id == sid));
 
     // 3. session.request binary echo round-trip
     let reply: Payload = common::post_control(
         running.endpoint(),
-        "/v1/session/request",
+        "/v2/session/request",
         &SessionRequestParams {
             session_id: sid.clone(),
             payload: Payload {
@@ -569,7 +594,7 @@ rl.on("line", (line) => {
     // 4. session.notify
     let _: Empty = common::post_control(
         running.endpoint(),
-        "/v1/session/notify",
+        "/v2/session/notify",
         &SessionNotifyRequest {
             session_id: sid.clone(),
             payload: Payload {
@@ -583,7 +608,7 @@ rl.on("line", (line) => {
     tokio::time::sleep(Duration::from_millis(100)).await;
     let logs: LogWindow = common::post_control(
         running.endpoint(),
-        "/v1/session/readLogs",
+        "/v2/session/readLogs",
         &SessionReadLogsRequest {
             session_id: sid.clone(),
             offset: None,
@@ -600,7 +625,7 @@ rl.on("line", (line) => {
     // 6. session.stop cleanly terminates and leaves an exited tombstone
     let _: Snapshot = common::post_control(
         running.endpoint(),
-        "/v1/session/stop",
+        "/v2/session/stop",
         &SessionIdRequest {
             session_id: sid.clone(),
         },
@@ -609,7 +634,7 @@ rl.on("line", (line) => {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let after_stop: Snapshot = common::post_control(
         running.endpoint(),
-        "/v1/session/inspect",
+        "/v2/session/inspect",
         &SessionIdRequest { session_id: sid },
     )
     .await;
@@ -618,7 +643,7 @@ rl.on("line", (line) => {
     // 7. session.kill terminates a second session immediately
     let snap2: Snapshot = common::post_control(
         running.endpoint(),
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid,
             argv: vec![],
@@ -627,7 +652,7 @@ rl.on("line", (line) => {
     .await;
     let _: Snapshot = common::post_control(
         running.endpoint(),
-        "/v1/session/kill",
+        "/v2/session/kill",
         &SessionIdRequest {
             session_id: snap2.process.session_id.clone(),
         },
@@ -636,7 +661,7 @@ rl.on("line", (line) => {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let after_kill: Snapshot = common::post_control(
         running.endpoint(),
-        "/v1/session/inspect",
+        "/v2/session/inspect",
         &SessionIdRequest {
             session_id: snap2.process.session_id,
         },

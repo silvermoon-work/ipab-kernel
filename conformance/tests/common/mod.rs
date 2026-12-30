@@ -18,10 +18,12 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use cid::Cid as RawCid;
 use ed25519_dalek::{Signer, SigningKey};
+use ipab_protocol::v2::{
+    ContentCommitRequest, ContentCommitResponse, ContentInspectRequest, Target,
+};
 use ipab_protocol::{
-    from_slice_strict, to_string_canonical, Bytes, Change, Cid, Condition, ContentCommitRequest,
-    ContentCommitResponse, ContentInspectRequest, Failure, Id, Inspection, KeyId, Path as IpabPath,
-    PublicJwk, Receipt, Signed, Target,
+    from_slice_strict, to_string_canonical, Bytes, Change, Cid, Condition, Failure, Id, Inspection,
+    KeyId, Path as IpabPath, PublicJwk, Receipt, Signed,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -441,7 +443,7 @@ pub struct DaemonProcess {
 }
 
 impl DaemonProcess {
-    /// Spawn `ipab-kernel` and wait until `POST /v1/kernel/ping` succeeds over the derived UDS.
+    /// Spawn `ipab-kernel` and wait until `POST /v2/kernel/ping` succeeds over the derived UDS.
     pub async fn spawn(opts: SpawnOptions) -> Self {
         let bin = find_kernel_binary();
         let mut cmd = Command::new(&bin);
@@ -467,7 +469,7 @@ impl DaemonProcess {
         let deadline = start + Duration::from_secs(10);
         let mut probe_count: u32 = 0;
         let mut last_err = String::from("state_dir not yet created");
-        let ping_req = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let ping_req = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
 
         let socket_path = loop {
             if let Some(status) = child.try_wait().expect("poll ipab-kernel child") {
@@ -909,7 +911,7 @@ pub async fn get_raw(
     send_raw_http(socket, req.as_bytes()).await
 }
 
-/// Stream a deterministic `total_bytes` file via HTTP/1.1 chunked `POST /v1/content/file`
+/// Stream a deterministic `total_bytes` file via HTTP/1.1 chunked `POST /v2/content/file`
 /// without buffering the entire payload in client memory, returning `(Receipt, expected_sha256_hex)`.
 pub async fn post_chunked_deterministic_file(
     socket: &Path,
@@ -920,7 +922,7 @@ pub async fn post_chunked_deterministic_file(
     let mut stream = connect_ipc(socket)
         .await
         .expect("connect IPC for chunked upload");
-    let headers = "POST /v1/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    let headers = "POST /v2/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
     stream
         .write_all(headers.as_bytes())
         .await
@@ -1048,7 +1050,7 @@ pub struct SseClient {
 }
 
 impl SseClient {
-    /// Connect to `GET /v1/events?<query>`. Returns `Err(RawHttpResponse)` if rejected before SSE.
+    /// Connect to `GET /v2/events?<query>`. Returns `Err(RawHttpResponse)` if rejected before SSE.
     pub async fn connect(
         socket: &Path,
         query: &str,
@@ -1057,7 +1059,7 @@ impl SseClient {
         let mut stream = connect_ipc(socket)
             .await
             .expect("connect to kernel IPC for SSE");
-        let mut req = format!("GET /v1/events?{query} HTTP/1.1\r\nHost: localhost\r\n");
+        let mut req = format!("GET /v2/events?{query} HTTP/1.1\r\nHost: localhost\r\n");
         if let Some(id) = last_event_id {
             req.push_str(&format!("Last-Event-ID: {id}\r\n"));
         }
@@ -1403,7 +1405,7 @@ pub async fn upload_and_commit_node_bundle(
 
     let manifest_receipt: Receipt = post_raw(
         socket,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         manifest_yaml,
     )
@@ -1411,7 +1413,7 @@ pub async fn upload_and_commit_node_bundle(
     .json();
     let type_receipt: Receipt = post_raw(
         socket,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         type_yaml,
     )
@@ -1419,7 +1421,7 @@ pub async fn upload_and_commit_node_bundle(
     .json();
     let script_receipt: Receipt = post_raw(
         socket,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         script_source.as_bytes(),
     )
@@ -1427,6 +1429,7 @@ pub async fn upload_and_commit_node_bundle(
     .json();
 
     let commit_req = ContentCommitRequest {
+        root_id: "main".into(),
         expected_head: None,
         changes: vec![
             Change::Bind {
@@ -1447,14 +1450,14 @@ pub async fn upload_and_commit_node_bundle(
         ],
     };
 
-    let _: ContentCommitResponse = post_control(socket, "/v1/content/commit", &commit_req).await;
+    let _: ContentCommitResponse = post_control(socket, "/v2/content/commit", &commit_req).await;
 
     let inspect_resp: Inspection = post_control(
         socket,
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         &ContentInspectRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse(mount_path).unwrap(),
             },
         },

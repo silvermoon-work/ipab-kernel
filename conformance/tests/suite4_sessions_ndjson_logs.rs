@@ -11,8 +11,9 @@ use common::{
     find_node_binary, post_control, post_raw, upload_and_commit_node_bundle, DaemonProcess,
     SpawnOptions, TestTrustFixture, WorkspaceTempDir,
 };
+use ipab_protocol::v2::KernelInfo;
 use ipab_protocol::{
-    to_string_canonical, Authority, Bytes, Empty, ErrorCode, Exit, KernelInfo, LogWindow, Payload,
+    to_string_canonical, Authority, Bytes, Empty, ErrorCode, Exit, LogWindow, Payload,
     SessionIdRequest, SessionListResponse, SessionNotifyRequest, SessionReadLogsRequest,
     SessionRequestParams, SessionStartRequest, Snapshot, State, TrustApplyRequest,
     TrustApplyResponse, TrustEvaluateRequest, TrustInstallRequest, UInt, Verdict,
@@ -22,7 +23,7 @@ async fn request(sock: &std::path::Path, params: &SessionRequestParams) -> Paylo
     let body = to_string_canonical(params).unwrap();
     let response = post_raw(
         sock,
-        "/v1/session/request",
+        "/v2/session/request",
         "application/json",
         body.as_bytes(),
     )
@@ -31,7 +32,7 @@ async fn request(sock: &std::path::Path, params: &SessionRequestParams) -> Paylo
         let session_id = params.session_id.clone();
         let snapshot: Snapshot = post_control(
             sock,
-            "/v1/session/inspect",
+            "/v2/session/inspect",
             &SessionIdRequest {
                 session_id: session_id.clone(),
             },
@@ -39,7 +40,7 @@ async fn request(sock: &std::path::Path, params: &SessionRequestParams) -> Paylo
         .await;
         let logs: LogWindow = post_control(
             sock,
-            "/v1/session/readLogs",
+            "/v2/session/readLogs",
             &SessionReadLogsRequest {
                 session_id,
                 offset: None,
@@ -64,13 +65,13 @@ async fn authorize_bundle(
     fixture: &TestTrustFixture,
     app_cid: &ipab_protocol::Cid,
 ) {
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let roster = fixture.sign_roster(1, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
     let _: Authority =
-        post_control(sock, "/v1/trust/install", &TrustInstallRequest { roster }).await;
+        post_control(sock, "/v2/trust/install", &TrustInstallRequest { roster }).await;
     let v: Verdict = post_control(
         sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: info.device_id,
@@ -87,7 +88,7 @@ async fn authorize_bundle(
     );
     let _: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: approve },
     )
     .await;
@@ -164,7 +165,7 @@ rl.on("line", (line) => {
     .unwrap();
     let untrusted_resp = post_raw(
         &sock,
-        "/v1/session/start",
+        "/v2/session/start",
         "application/json",
         untrusted_body.as_bytes(),
     )
@@ -185,7 +186,7 @@ rl.on("line", (line) => {
     ];
     let started: Snapshot = post_control(
         &sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: app_cid.clone(),
             argv: argv.clone(),
@@ -199,7 +200,7 @@ rl.on("line", (line) => {
     // session.inspect & session.list must return identical original argv.
     let inspected: Snapshot = post_control(
         &sock,
-        "/v1/session/inspect",
+        "/v2/session/inspect",
         &SessionIdRequest {
             session_id: sid.clone(),
         },
@@ -207,7 +208,7 @@ rl.on("line", (line) => {
     .await;
     assert_eq!(inspected.process.argv, argv);
 
-    let listed: SessionListResponse = post_control(&sock, "/v1/session/list", &Empty {}).await;
+    let listed: SessionListResponse = post_control(&sock, "/v2/session/list", &Empty {}).await;
     assert!(listed
         .processes
         .iter()
@@ -260,7 +261,7 @@ rl.on("line", (line) => {
     // session.notify -> verify stderr received it.
     let _: Empty = post_control(
         &sock,
-        "/v1/session/notify",
+        "/v2/session/notify",
         &SessionNotifyRequest {
             session_id: sid.clone(),
             payload: Payload {
@@ -273,7 +274,7 @@ rl.on("line", (line) => {
     // Graceful stop and verify exited tombstone retention.
     let _: Snapshot = post_control(
         &sock,
-        "/v1/session/stop",
+        "/v2/session/stop",
         &SessionIdRequest {
             session_id: sid.clone(),
         },
@@ -284,7 +285,7 @@ rl.on("line", (line) => {
     loop {
         let snap: Snapshot = post_control(
             &sock,
-            "/v1/session/inspect",
+            "/v2/session/inspect",
             &SessionIdRequest {
                 session_id: sid.clone(),
             },
@@ -300,7 +301,7 @@ rl.on("line", (line) => {
 
     let logs: LogWindow = post_control(
         &sock,
-        "/v1/session/readLogs",
+        "/v2/session/readLogs",
         &SessionReadLogsRequest {
             session_id: sid,
             offset: None,
@@ -368,7 +369,7 @@ rl.on("line", (line) => {
 
     let started: Snapshot = post_control(
         sock,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid,
             argv: vec![],
@@ -398,7 +399,7 @@ rl.on("line", (line) => {
     let logs = loop {
         let w: LogWindow = post_control(
             sock,
-            "/v1/session/readLogs",
+            "/v2/session/readLogs",
             &SessionReadLogsRequest {
                 session_id: sid.clone(),
                 offset: Some(ipab_protocol::U64::new(0)),
@@ -432,7 +433,7 @@ rl.on("line", (line) => {
     // Kill the session and verify the entire process group (including descendant) is reaped!
     let _: Snapshot = post_control(
         sock,
-        "/v1/session/kill",
+        "/v2/session/kill",
         &SessionIdRequest {
             session_id: sid.clone(),
         },
@@ -443,7 +444,7 @@ rl.on("line", (line) => {
     loop {
         let snap: Snapshot = post_control(
             sock,
-            "/v1/session/inspect",
+            "/v2/session/inspect",
             &SessionIdRequest {
                 session_id: sid.clone(),
             },

@@ -25,7 +25,7 @@ use thiserror::Error;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-pub use crate::events::{EventBus, EventRingConfig, EventSubscription, PublishedEvent};
+pub use crate::events::{EventBus, EventQuery, EventRingConfig, EventSubscription, PublishedEvent};
 pub use crate::ipc::{
     canonicalize_state_dir, compute_state_hash, derive_endpoint, harden_state_dir, Endpoint,
     IpcListener, StateDirLock,
@@ -139,7 +139,7 @@ pub struct KernelConfig {
 }
 
 impl KernelConfig {
-    /// Construct a [`KernelConfig`] with ABI 1.0.0 normative defaults.
+    /// Construct a [`KernelConfig`] with ABI 2.0.0 normative defaults.
     pub fn new(state_dir: impl Into<PathBuf>) -> Self {
         Self {
             state_dir: state_dir.into(),

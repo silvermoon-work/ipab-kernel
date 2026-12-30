@@ -64,7 +64,7 @@ async fn run() {
         endpoint = %running.endpoint(),
         device_id = %running.device_id(),
         boot_id = %running.boot_id(),
-        abi_version = ipab_protocol::ABI_VERSION,
+        abi_version = ipab_protocol::v2::ABI_VERSION,
         "ipab-kernel ready"
     );
 

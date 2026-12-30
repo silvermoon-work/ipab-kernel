@@ -1,4 +1,4 @@
-//! Pure ABI 2.0.0 wire validation. Not connected to the HTTP server.
+//! ABI 2.0.0 wire types and validation.
 
 use crate::*;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
@@ -153,6 +153,63 @@ pub enum Target {
         cid: Cid,
         path: Path,
     },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct KernelInfo {
+    pub abi_version: SemVer,
+    pub implementation: ImplementationInfo,
+    pub device_id: Id,
+    pub cursor: Cursor,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RootSnapshot {
+    pub root_id: String,
+    pub head_cid: Cid,
+    pub expires_at: Option<Time>,
+    pub cursor: Cursor,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContentCommitRequest {
+    pub root_id: String,
+    pub expected_head: Option<Cid>,
+    pub changes: Vec<Change>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ContentCommitResponse {
+    pub root_id: String,
+    pub previous_head: Cid,
+    pub head_cid: Cid,
+    pub cursor: Cursor,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HeadChangedEvent {
+    pub root_id: String,
+    pub previous_head: Cid,
+    pub head_cid: Cid,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentInspectRequest {
+    pub target: Target,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContentListRequest {
+    pub target: Target,
+    pub after: Option<String>,
+    pub limit: UInt,
 }
 
 fn deserialize_root_id<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
@@ -381,7 +438,7 @@ fn request_params(
                     Change::deserialize(change).map_err(|_| INVALID)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let commit = ContentCommitRequest {
+            let commit = crate::ContentCommitRequest {
                 expected_head: None,
                 changes,
             };

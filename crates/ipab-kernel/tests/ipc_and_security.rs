@@ -13,10 +13,8 @@ use ipab_kernel::{
     canonicalize_state_dir, compute_state_hash, derive_endpoint, KernelConfig, KernelDaemon,
     KernelError,
 };
-use ipab_protocol::{
-    Change, Condition, ContentCommitRequest, ContentCommitResponse, Empty, KernelInfo,
-    Path as IpabPath, Receipt,
-};
+use ipab_protocol::v2::{ContentCommitRequest, ContentCommitResponse};
+use ipab_protocol::{Change, Condition, Empty, Path as IpabPath, Receipt};
 use sha2::{Digest, Sha256};
 
 #[tokio::test]
@@ -170,7 +168,7 @@ async fn ipc_04_07_exclusive_lock_rejects_second_instance_and_alias() {
     );
 
     // First instance must remain healthy and responsive.
-    let _: Empty = common::post_control(running.endpoint(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = common::post_control(running.endpoint(), "/v2/kernel/ping", &Empty {}).await;
 
     running.shutdown().await.expect("shutdown first daemon");
 }
@@ -195,7 +193,7 @@ async fn ipc_08_unix_peer_uid_auth_accepts_same_uid() {
     drop(stream);
 
     // Authenticated request over UDS succeeds.
-    let _: Empty = common::post_control(running.endpoint(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = common::post_control(running.endpoint(), "/v2/kernel/ping", &Empty {}).await;
 
     running.shutdown().await.expect("shutdown");
 }
@@ -218,13 +216,17 @@ async fn ipc_11_multi_instance_isolation() {
     assert_ne!(daemon_a.device_id(), daemon_b.device_id());
     assert_ne!(daemon_a.boot_id(), daemon_b.boot_id());
 
-    let info_b_before: KernelInfo =
-        common::post_control(daemon_b.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    let info_b_before: ipab_protocol::v2::RootSnapshot = common::post_control(
+        daemon_b.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
 
     // Upload & commit on A must not affect B's HEAD.
     let receipt: Receipt = common::post_raw(
         daemon_a.endpoint(),
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"only-in-a",
     )
@@ -232,8 +234,9 @@ async fn ipc_11_multi_instance_isolation() {
     .json();
     let commit_a: ContentCommitResponse = common::post_control(
         daemon_a.endpoint(),
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/a.txt").unwrap(),
@@ -244,13 +247,17 @@ async fn ipc_11_multi_instance_isolation() {
     )
     .await;
 
-    let info_b_after: KernelInfo =
-        common::post_control(daemon_b.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    let info_b_after: ipab_protocol::v2::RootSnapshot = common::post_control(
+        daemon_b.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(info_b_before.head_cid, info_b_after.head_cid);
     assert_ne!(commit_a.head_cid, info_b_after.head_cid);
 
     // Shutting down A must leave B serving normally.
     daemon_a.shutdown().await.expect("shutdown A");
-    let _: Empty = common::post_control(daemon_b.endpoint(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = common::post_control(daemon_b.endpoint(), "/v2/kernel/ping", &Empty {}).await;
     daemon_b.shutdown().await.expect("shutdown B");
 }

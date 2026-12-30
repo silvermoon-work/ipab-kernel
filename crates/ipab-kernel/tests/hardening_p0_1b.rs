@@ -10,8 +10,9 @@ use ipab_kernel::{
     Endpoint, KernelConfig, KernelDaemon, TrustApplyFaultHook, TrustApplyFaultPoint,
     TrustInstallFaultHook, TrustInstallFaultPoint, TrustLaunchFaultHook, TrustLaunchFaultPoint,
 };
+use ipab_protocol::v2::KernelInfo;
 use ipab_protocol::{
-    to_string_canonical, Authority, Cid, Empty, ErrorCode, Evidence, Id, KernelInfo, Process,
+    to_string_canonical, Authority, Cid, Empty, ErrorCode, Evidence, Id, Process,
     SessionListRequest, SessionListResponse, SessionStartRequest, SessionStopRequest, Snapshot,
     State, TrustApplyRequest, TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest,
     TrustInstallRequest, TrustListRequest, UInt, Verdict,
@@ -46,7 +47,7 @@ async fn setup_quiescent_approved_state(
     peer: Option<(&Id, &ipab_protocol::PublicJwk)>,
     mount_path: &str,
 ) -> QuiescentPreState {
-    let info: KernelInfo = common::post_control(endpoint, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = common::post_control(endpoint, "/v2/kernel/inspect", &Empty {}).await;
     let local_device = info.device_id;
 
     let app_cid =
@@ -59,7 +60,7 @@ async fn setup_quiescent_approved_state(
     let roster = keys.sign_roster(1, 1, &members);
     let auth: Authority = common::post_control(
         endpoint,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster },
     )
     .await;
@@ -70,7 +71,7 @@ async fn setup_quiescent_approved_state(
     let approve = keys.sign_approve(1, &app_cid, None, 1, ipab_trust::EMPTY_BARRIER_B64);
     let approve_resp: TrustApplyResponse = common::post_control(
         endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: approve },
     )
     .await;
@@ -78,7 +79,7 @@ async fn setup_quiescent_approved_state(
 
     let evidence: Evidence = common::post_control(
         endpoint,
-        "/v1/trust/list",
+        "/v2/trust/list",
         &TrustListRequest {
             app_cid: app_cid.clone(),
             device_id: None,
@@ -96,7 +97,7 @@ async fn setup_quiescent_approved_state(
 
     let verdict: Verdict = common::post_control(
         endpoint,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: local_device.clone(),
@@ -105,7 +106,7 @@ async fn setup_quiescent_approved_state(
     .await;
     assert!(verdict.trusted, "pre-state app must be approved");
 
-    let mut sse = common::SseClient::connect(endpoint, "topics=*&sessions=*", None)
+    let mut sse = common::SseClient::connect(endpoint, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("SSE 200");
     let ckpt = sse
@@ -134,7 +135,7 @@ async fn post_session_start_raw(endpoint: &Endpoint, app_cid: &Cid) -> common::R
     .expect("canonicalize SessionStartRequest");
     common::post_raw(
         endpoint,
-        "/v1/session/start",
+        "/v2/session/start",
         "application/json",
         body.as_bytes(),
     )
@@ -142,7 +143,7 @@ async fn post_session_start_raw(endpoint: &Endpoint, app_cid: &Cid) -> common::R
 }
 
 async fn assert_ring_head(endpoint: &Endpoint, boot_id: &str, expected_seq: u64) {
-    let mut probe = common::SseClient::connect(endpoint, "topics=*&sessions=*", None)
+    let mut probe = common::SseClient::connect(endpoint, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("fresh SSE subscription");
     let checkpoint = probe
@@ -231,7 +232,7 @@ async fn stop_session_and_await_exit(
 ) {
     let stop_snap: Snapshot = common::post_control(
         endpoint,
-        "/v1/session/stop",
+        "/v2/session/stop",
         &SessionStopRequest {
             session_id: session_id.clone(),
         },
@@ -269,7 +270,7 @@ async fn stop_session_and_await_exit(
     );
 
     let list: SessionListResponse =
-        common::post_control(endpoint, "/v1/session/list", &SessionListRequest {}).await;
+        common::post_control(endpoint, "/v2/session/list", &SessionListRequest {}).await;
     assert!(
         list.processes
             .iter()
@@ -379,7 +380,7 @@ async fn p0_1b_revocation_mutation_wins_rejects_racing_launch_with_zero_session_
             .expect("canonicalize TrustApplyRequest");
         common::post_raw(
             &endpoint_revoke,
-            "/v1/trust/apply",
+            "/v2/trust/apply",
             "application/json",
             body.as_bytes(),
         )
@@ -438,7 +439,7 @@ async fn p0_1b_revocation_mutation_wins_rejects_racing_launch_with_zero_session_
 
     let list: SessionListResponse = common::post_control(
         running.endpoint(),
-        "/v1/session/list",
+        "/v2/session/list",
         &SessionListRequest {},
     )
     .await;
@@ -446,7 +447,7 @@ async fn p0_1b_revocation_mutation_wins_rejects_racing_launch_with_zero_session_
 
     let verdict: Verdict = common::post_control(
         running.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: pre.app_cid.clone(),
             device_id: pre.local_device.clone(),
@@ -558,7 +559,7 @@ async fn p0_1b_revocation_launch_wins_runs_then_revokes_and_blocks_subsequent_la
             .expect("canonicalize TrustApplyRequest");
         common::post_raw(
             &endpoint_revoke,
-            "/v1/trust/apply",
+            "/v2/trust/apply",
             "application/json",
             body.as_bytes(),
         )
@@ -747,7 +748,7 @@ async fn p0_1b_contraction_mutation_wins_rejects_racing_launch_with_zero_session
         .expect("canonicalize TrustInstallRequest");
         common::post_raw(
             &endpoint_install,
-            "/v1/trust/install",
+            "/v2/trust/install",
             "application/json",
             body.as_bytes(),
         )
@@ -808,7 +809,7 @@ async fn p0_1b_contraction_mutation_wins_rejects_racing_launch_with_zero_session
 
     let list: SessionListResponse = common::post_control(
         running.endpoint(),
-        "/v1/session/list",
+        "/v2/session/list",
         &SessionListRequest {},
     )
     .await;
@@ -816,7 +817,7 @@ async fn p0_1b_contraction_mutation_wins_rejects_racing_launch_with_zero_session
 
     let verdict: Verdict = common::post_control(
         running.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: pre.app_cid.clone(),
             device_id: pre.local_device.clone(),
@@ -934,7 +935,7 @@ async fn p0_1b_contraction_launch_wins_runs_then_contracts_and_blocks_subsequent
         .expect("canonicalize TrustInstallRequest");
         common::post_raw(
             &endpoint_install,
-            "/v1/trust/install",
+            "/v2/trust/install",
             "application/json",
             body.as_bytes(),
         )

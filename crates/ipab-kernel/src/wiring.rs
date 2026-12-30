@@ -5,9 +5,9 @@ use std::sync::Arc;
 
 use ipab_protocol::{
     Authority, Cid, ContentInspectRequest, ContentListRequest, Cursor, Detail, ErrorCode,
-    EventPayload, Evidence, HeadChangedEvent, Id, Node, NodeKind, Path as IpabPath, Target,
-    TrustApplyRequest, TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest,
-    TrustInstallRequest, TrustListRequest, UInt, Verdict, MAX_LIST_LIMIT, U64,
+    EventPayload, Evidence, Id, Node, NodeKind, Path as IpabPath, Target, TrustApplyRequest,
+    TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest, TrustInstallRequest,
+    TrustListRequest, UInt, Verdict, MAX_LIST_LIMIT, U64,
 };
 use ipab_session::{
     validate_entry_path, BoxFuture, LaunchTrustAuthorizer, LaunchTrustGuard, PreparedProgram,
@@ -551,13 +551,8 @@ impl EventPublisher for EventBusSink {
     }
 
     fn publish_head_changed(&self, root_id: &str, previous_head: &Cid, head_cid: &Cid) -> Cursor {
-        self.bus.publish_head_changed(
-            root_id,
-            HeadChangedEvent {
-                previous_head: previous_head.clone(),
-                head_cid: head_cid.clone(),
-            },
-        )
+        self.bus
+            .publish_head_changed(root_id, previous_head, head_cid)
     }
 }
 

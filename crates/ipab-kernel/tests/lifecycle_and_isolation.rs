@@ -17,20 +17,20 @@ async fn life_03_missing_trust_cannot_reinitialize_after_successful_boot() {
     cfg.init_trust_if_missing = true;
     let daemon = KernelDaemon::start(cfg.clone()).await.unwrap();
     let _: Authority =
-        common::post_control(daemon.endpoint(), "/v1/trust/inspect", &Empty {}).await;
+        common::post_control(daemon.endpoint(), "/v2/trust/inspect", &Empty {}).await;
     daemon.shutdown().await.unwrap();
     std::fs::rename(cfg.state_dir.join("trust"), tmp.path().join("offline")).unwrap();
     let daemon = KernelDaemon::start(cfg).await.unwrap();
     let response = common::post_raw(
         daemon.endpoint(),
-        "/v1/trust/inspect",
+        "/v2/trust/inspect",
         "application/json",
         b"{}",
     )
     .await;
     assert_eq!(response.status, 503);
     assert_eq!(response.failure().error.code, ErrorCode::TrustUnavailable);
-    let _: Empty = common::post_control(daemon.endpoint(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = common::post_control(daemon.endpoint(), "/v2/kernel/ping", &Empty {}).await;
     daemon.shutdown().await.unwrap();
 }
 
@@ -42,12 +42,12 @@ async fn life_05_shutdown_closes_reusable_connections_and_incomplete_uploads() {
     let mut control = tokio::net::UnixStream::connect(daemon.endpoint().path())
         .await
         .unwrap();
-    control.write_all(b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}").await.unwrap();
+    control.write_all(b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Type: application/json\r\n\r\n{}").await.unwrap();
     assert_eq!(common::read_http_response(&mut control).await.status, 200);
     let mut upload = tokio::net::UnixStream::connect(daemon.endpoint().path())
         .await
         .unwrap();
-    upload.write_all(b"POST /v1/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\nContent-Type: application/octet-stream\r\nExpect: 100-continue\r\n\r\n").await.unwrap();
+    upload.write_all(b"POST /v2/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\nContent-Type: application/octet-stream\r\nExpect: 100-continue\r\n\r\n").await.unwrap();
     assert_eq!(common::read_http_response(&mut upload).await.status, 100);
     tokio::time::timeout(Duration::from_secs(3), async {
         daemon.shutdown().await.unwrap();
@@ -66,11 +66,11 @@ async fn life_05_shutdown_closes_reusable_connections_and_incomplete_uploads() {
 }
 
 use ipab_kernel::{KernelConfig, KernelDaemon};
+use ipab_protocol::v2::{ContentCommitRequest, ContentCommitResponse, KernelInfo};
 use ipab_protocol::{
-    Authority, Change, Condition, ContentCommitRequest, ContentCommitResponse, Empty, ErrorCode,
-    KernelInfo, LogWindow, Path as IpabPath, Receipt, SessionReadLogsRequest, SessionStartRequest,
-    Snapshot, TrustApplyRequest, TrustApplyResponse, TrustEvaluateRequest, TrustInstallRequest,
-    UInt, Verdict,
+    Authority, Change, Condition, Empty, ErrorCode, LogWindow, Path as IpabPath, Receipt,
+    SessionReadLogsRequest, SessionStartRequest, Snapshot, TrustApplyRequest, TrustApplyResponse,
+    TrustEvaluateRequest, TrustInstallRequest, UInt, Verdict,
 };
 
 #[cfg(unix)]
@@ -102,13 +102,13 @@ setInterval(() => {}, 10000);
     let roster_jws = keys.sign_roster(1, 1, &[(&dev_id, &keys.device_jwk)]);
     let _: Authority = common::post_control(
         running.endpoint(),
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: roster_jws },
     )
     .await;
     let v: Verdict = common::post_control(
         running.endpoint(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: dev_id.clone(),
@@ -118,14 +118,14 @@ setInterval(() => {}, 10000);
     let approve = keys.sign_approve(1, &app_cid, None, 1, &v.barrier.to_base64url());
     let _: TrustApplyResponse = common::post_control(
         running.endpoint(),
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: approve },
     )
     .await;
 
     let snap: Snapshot = common::post_control(
         running.endpoint(),
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid,
             argv: vec![],
@@ -137,7 +137,7 @@ setInterval(() => {}, 10000);
     tokio::time::sleep(Duration::from_millis(150)).await;
     let logs: LogWindow = common::post_control(
         running.endpoint(),
-        "/v1/session/readLogs",
+        "/v2/session/readLogs",
         &SessionReadLogsRequest {
             session_id: snap.process.session_id,
             offset: None,
@@ -154,8 +154,12 @@ setInterval(() => {}, 10000);
         .parse()
         .expect("numeric PID");
 
-    let head_before: KernelInfo =
-        common::post_control(running.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+    let head_before: ipab_protocol::v2::RootSnapshot = common::post_control(
+        running.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
 
     // Graceful shutdown must reap the Node child and remove the owned UDS socket & lock.
     running.shutdown().await.expect("graceful shutdown");
@@ -176,9 +180,15 @@ setInterval(() => {}, 10000);
     cfg2.trust_root_jwk = Some(keys.root_jwk.clone());
     let restarted = KernelDaemon::start(cfg2).await.expect("restart daemon");
     let head_after: KernelInfo =
-        common::post_control(restarted.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+        common::post_control(restarted.endpoint(), "/v2/kernel/inspect", &Empty {}).await;
+    let head_after_root: ipab_protocol::v2::RootSnapshot = common::post_control(
+        restarted.endpoint(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(head_after.device_id, dev_id);
-    assert_eq!(head_after.head_cid, head_before.head_cid);
+    assert_eq!(head_after_root.head_cid, head_before.head_cid);
     assert_ne!(restarted.boot_id(), old_boot);
 
     restarted.shutdown().await.expect("shutdown restarted");
@@ -230,7 +240,7 @@ async fn life_03_04_trust_db_corruption_isolated_as_503_while_content_stays_heal
     // trust.inspect -> 503 trust.unavailable
     let t_resp = common::post_raw(
         running2.endpoint(),
-        "/v1/trust/inspect",
+        "/v2/trust/inspect",
         "application/json",
         b"{}",
     )
@@ -246,7 +256,7 @@ async fn life_03_04_trust_db_corruption_isolated_as_503_while_content_stays_heal
     .unwrap();
     let s_resp = common::post_raw(
         running2.endpoint(),
-        "/v1/session/start",
+        "/v2/session/start",
         "application/json",
         &start_body,
     )
@@ -255,13 +265,13 @@ async fn life_03_04_trust_db_corruption_isolated_as_503_while_content_stays_heal
     assert_eq!(s_resp.failure().error.code, ErrorCode::TrustUnavailable);
 
     // Meanwhile kernel.ping, kernel.inspect, and content plane stay 100% healthy!
-    let _: Empty = common::post_control(running2.endpoint(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = common::post_control(running2.endpoint(), "/v2/kernel/ping", &Empty {}).await;
     let _: KernelInfo =
-        common::post_control(running2.endpoint(), "/v1/kernel/inspect", &Empty {}).await;
+        common::post_control(running2.endpoint(), "/v2/kernel/inspect", &Empty {}).await;
 
     let receipt: Receipt = common::post_raw(
         running2.endpoint(),
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"healthy-content-plane",
     )
@@ -269,8 +279,9 @@ async fn life_03_04_trust_db_corruption_isolated_as_503_while_content_stays_heal
     .json();
     let _: ContentCommitResponse = common::post_control(
         running2.endpoint(),
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/still-works.txt").unwrap(),
@@ -303,14 +314,14 @@ async fn trust_root_inside_content_dir_fails_closed_while_external_readonly_root
     let running_bad = KernelDaemon::start(cfg_bad).await.expect("daemon starts");
     let resp = common::post_raw(
         running_bad.endpoint(),
-        "/v1/trust/inspect",
+        "/v2/trust/inspect",
         "application/json",
         b"{}",
     )
     .await;
     assert_eq!(resp.status, 503);
     assert_eq!(resp.failure().error.code, ErrorCode::TrustUnavailable);
-    let _: Empty = common::post_control(running_bad.endpoint(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = common::post_control(running_bad.endpoint(), "/v2/kernel/ping", &Empty {}).await;
     running_bad.shutdown().await.expect("shutdown");
 
     // Place root JWK outside content dir (read-only 0400 on Unix): MUST succeed!
@@ -327,7 +338,7 @@ async fn trust_root_inside_content_dir_fails_closed_while_external_readonly_root
     let uninitialized = KernelDaemon::start(cfg_good.clone()).await.unwrap();
     let response = common::post_raw(
         uninitialized.endpoint(),
-        "/v1/trust/inspect",
+        "/v2/trust/inspect",
         "application/json",
         b"{}",
     )
@@ -339,7 +350,7 @@ async fn trust_root_inside_content_dir_fails_closed_while_external_readonly_root
     cfg_good.init_trust_if_missing = true;
     let running_good = KernelDaemon::start(cfg_good).await.expect("daemon starts");
     let auth: ipab_protocol::Authority =
-        common::post_control(running_good.endpoint(), "/v1/trust/inspect", &Empty {}).await;
+        common::post_control(running_good.endpoint(), "/v2/trust/inspect", &Empty {}).await;
     assert_eq!(auth.root, keys.root_kid);
     running_good.shutdown().await.expect("shutdown");
 }

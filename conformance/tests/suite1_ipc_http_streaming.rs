@@ -14,10 +14,8 @@ use common::{
     post_chunked_deterministic_file, post_control, post_raw, send_raw_http, try_send_raw_http,
     DaemonProcess, SpawnOptions, WorkspaceTempDir,
 };
-use ipab_protocol::{
-    Change, Condition, ContentCommitRequest, ContentCommitResponse, Empty, ErrorCode, KernelInfo,
-    Path as IpabPath, Receipt,
-};
+use ipab_protocol::v2::{ContentCommitRequest, ContentCommitResponse, KernelInfo};
+use ipab_protocol::{Change, Condition, Empty, ErrorCode, Path as IpabPath, Receipt};
 use tokio::io::AsyncWriteExt;
 
 #[tokio::test]
@@ -79,7 +77,7 @@ async fn ipc_01_02_03_deterministic_endpoint_hardening_and_exclusive_lock() {
     }
 
     // Winner must still be healthy and responsive.
-    let _: Empty = post_control(daemon.socket_path(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = post_control(daemon.socket_path(), "/v2/kernel/ping", &Empty {}).await;
 }
 
 #[tokio::test]
@@ -93,16 +91,28 @@ async fn ipc_05_multi_instance_isolation() {
     assert_ne!(daemon_a.socket_path(), daemon_b.socket_path());
 
     let info_a: KernelInfo =
-        post_control(daemon_a.socket_path(), "/v1/kernel/inspect", &Empty {}).await;
+        post_control(daemon_a.socket_path(), "/v2/kernel/inspect", &Empty {}).await;
+    let info_a_root: ipab_protocol::v2::RootSnapshot = post_control(
+        daemon_a.socket_path(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     let info_b: KernelInfo =
-        post_control(daemon_b.socket_path(), "/v1/kernel/inspect", &Empty {}).await;
+        post_control(daemon_b.socket_path(), "/v2/kernel/inspect", &Empty {}).await;
+    let info_b_root: ipab_protocol::v2::RootSnapshot = post_control(
+        daemon_b.socket_path(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_ne!(info_a.device_id, info_b.device_id);
     assert_ne!(info_a.cursor.boot(), info_b.cursor.boot());
 
     // Mutate HEAD on A only; B's HEAD must remain untouched.
     let r: Receipt = post_raw(
         daemon_a.socket_path(),
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"only-in-workbench-a",
     )
@@ -110,9 +120,10 @@ async fn ipc_05_multi_instance_isolation() {
     .json();
     let commit_a: ContentCommitResponse = post_control(
         daemon_a.socket_path(),
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
-            expected_head: Some(info_a.head_cid),
+            root_id: "main".into(),
+            expected_head: Some(info_a_root.head_cid),
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/a.txt").unwrap(),
                 cid: r.cid,
@@ -122,9 +133,13 @@ async fn ipc_05_multi_instance_isolation() {
     )
     .await;
 
-    let info_b_after: KernelInfo =
-        post_control(daemon_b.socket_path(), "/v1/kernel/inspect", &Empty {}).await;
-    assert_eq!(info_b_after.head_cid, info_b.head_cid);
+    let info_b_after: ipab_protocol::v2::RootSnapshot = post_control(
+        daemon_b.socket_path(),
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
+    assert_eq!(info_b_after.head_cid, info_b_root.head_cid);
     assert_ne!(info_b_after.head_cid, commit_a.head_cid);
 
     // Stop A; B must stay completely operational.
@@ -133,7 +148,7 @@ async fn ipc_05_multi_instance_isolation() {
     assert!(exit_a.success(), "daemon A should exit cleanly on SIGTERM");
     #[cfg(windows)]
     let _ = exit_a;
-    let _: Empty = post_control(daemon_b.socket_path(), "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = post_control(daemon_b.socket_path(), "/v2/kernel/ping", &Empty {}).await;
 }
 
 #[tokio::test]
@@ -145,7 +160,7 @@ async fn ipc_06_07_08_strict_http11_errors_fragmentation_and_truncated_upload() 
     // Fragmented writes across arbitrary byte boundaries must still succeed.
     {
         let mut stream = connect_ipc(sock).await.expect("connect IPC");
-        let req = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+        let req = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
         for chunk in req.chunks(3) {
             stream.write_all(chunk).await.expect("write fragment");
             stream.flush().await.expect("flush fragment");
@@ -156,17 +171,17 @@ async fn ipc_06_07_08_strict_http11_errors_fragmentation_and_truncated_upload() 
     }
 
     // 404 Not Found
-    let r404 = post_raw(sock, "/v1/no/such/method", "application/json", b"{}").await;
+    let r404 = post_raw(sock, "/v2/no/such/method", "application/json", b"{}").await;
     assert_eq!(r404.status, 404);
     assert_eq!(r404.failure().error.code, ErrorCode::ProtocolUnknownRoute);
 
     // 405 Method Not Allowed
-    let r405 = get_raw(sock, "/v1/kernel/ping", &[]).await;
+    let r405 = get_raw(sock, "/v2/kernel/ping", &[]).await;
     assert_eq!(r405.status, 405);
     assert_eq!(r405.failure().error.code, ErrorCode::ProtocolWrongMethod);
 
     // 415 Unsupported Media Type
-    let r415 = post_raw(sock, "/v1/kernel/ping", "text/plain", b"{}").await;
+    let r415 = post_raw(sock, "/v2/kernel/ping", "text/plain", b"{}").await;
     assert_eq!(r415.status, 415);
     assert_eq!(
         r415.failure().error.code,
@@ -175,14 +190,14 @@ async fn ipc_06_07_08_strict_http11_errors_fragmentation_and_truncated_upload() 
 
     // 413 Payload Too Large (> 2 MiB JSON control request)
     let big_body = vec![b' '; 2 * 1024 * 1024 + 64];
-    let r413 = post_raw(sock, "/v1/kernel/ping", "application/json", &big_body).await;
+    let r413 = post_raw(sock, "/v2/kernel/ping", "application/json", &big_body).await;
     assert_eq!(r413.status, 413);
     assert_eq!(r413.failure().error.code, ErrorCode::ProtocolTooLarge);
 
     // 431 Request Header Fields Too Large (> 32 KiB headers)
     let huge_hdr = "X".repeat(33 * 1024);
     let raw_431 = format!(
-        "POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nX-Pad: {huge_hdr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        "POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nX-Pad: {huge_hdr}\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
     );
     let r431 = send_raw_http(sock, raw_431.as_bytes()).await;
     assert_eq!(r431.status, 431);
@@ -192,26 +207,26 @@ async fn ipc_06_07_08_strict_http11_errors_fragmentation_and_truncated_upload() 
     );
 
     // 400 Bad Request: duplicate Content-Length
-    let dup_cl = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+    let dup_cl = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
     if let Some(resp) = try_send_raw_http(sock, dup_cl).await {
         assert_eq!(resp.status, 400);
     }
 
     // 400 Bad Request: Content-Length + Transfer-Encoding together
-    let cl_te = b"POST /v1/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n";
+    let cl_te = b"POST /v2/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nhi\r\n0\r\n\r\n";
     if let Some(resp) = try_send_raw_http(sock, cl_te).await {
         assert_eq!(resp.status, 400);
     }
 
     // 400 Bad Request: chunked control JSON rejected per ABI §2.2
-    let chunked_ctrl = b"POST /v1/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
+    let chunked_ctrl = b"POST /v2/kernel/ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n";
     let resp_cc = send_raw_http(sock, chunked_ctrl).await;
     assert_eq!(resp_cc.status, 400);
 
     // 400 Bad Request: closed JSON object rejects unknown field
     let unknown_field = post_raw(
         sock,
-        "/v1/kernel/ping",
+        "/v2/kernel/ping",
         "application/json",
         br#"{"unexpected":true}"#,
     )
@@ -223,10 +238,15 @@ async fn ipc_06_07_08_strict_http11_errors_fragmentation_and_truncated_upload() 
     );
 
     // Truncated upload must never return a 200 receipt or mutate HEAD.
-    let head_before: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let head_before: ipab_protocol::v2::RootSnapshot = post_control(
+        sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     {
         let mut stream = connect_ipc(sock).await.expect("connect IPC");
-        let partial = b"POST /v1/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nonly-partial-bytes";
+        let partial = b"POST /v2/content/file HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nonly-partial-bytes";
         stream.write_all(partial).await.expect("write partial");
         let _ = stream.flush().await;
         #[cfg(unix)]
@@ -250,7 +270,12 @@ async fn ipc_06_07_08_strict_http11_errors_fragmentation_and_truncated_upload() 
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
     }
-    let head_after: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let head_after: ipab_protocol::v2::RootSnapshot = post_control(
+        sock,
+        "/v2/root/inspect",
+        &serde_json::json!({"rootId":"main"}),
+    )
+    .await;
     assert_eq!(head_before.head_cid, head_after.head_cid);
 }
 
@@ -264,7 +289,7 @@ async fn ipc_10_bounded_memory_multi_mib_streaming_upload_and_download() {
     let ping_sock = sock.clone();
     let ping_task = tokio::spawn(async move {
         for _ in 0..5 {
-            let _: Empty = post_control(&ping_sock, "/v1/kernel/ping", &Empty {}).await;
+            let _: Empty = post_control(&ping_sock, "/v2/kernel/ping", &Empty {}).await;
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     });
@@ -275,8 +300,9 @@ async fn ipc_10_bounded_memory_multi_mib_streaming_upload_and_download() {
 
     let _: ContentCommitResponse = post_control(
         &sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/stream-8m.bin").unwrap(),
@@ -288,7 +314,7 @@ async fn ipc_10_bounded_memory_multi_mib_streaming_upload_and_download() {
     .await;
 
     let (status, downloaded_bytes, download_sha256) =
-        get_file_stream_digest(&sock, "/v1/content/file?root=head&path=%2Fstream-8m.bin").await;
+        get_file_stream_digest(&sock, "/v2/content/file?rootId=main&path=%2Fstream-8m.bin").await;
     assert_eq!(status, 200);
     assert_eq!(downloaded_bytes, SIZE_BYTES);
     assert_eq!(download_sha256, upload_sha256);
@@ -397,8 +423,9 @@ async fn ipc_10_opt_in_10_gib_stress_transfer() {
 
     let _: ContentCommitResponse = post_control(
         &sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/ten-gib.bin").unwrap(),
@@ -410,7 +437,7 @@ async fn ipc_10_opt_in_10_gib_stress_transfer() {
     .await;
 
     let (status, downloaded_bytes, download_sha256) =
-        get_file_stream_digest(&sock, "/v1/content/file?root=head&path=%2Ften-gib.bin").await;
+        get_file_stream_digest(&sock, "/v2/content/file?rootId=main&path=%2Ften-gib.bin").await;
     assert_eq!(status, 200);
     assert_eq!(downloaded_bytes, TEN_GIB);
     assert_eq!(download_sha256, upload_sha256);

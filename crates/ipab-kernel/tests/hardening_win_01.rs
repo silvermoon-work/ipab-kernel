@@ -20,13 +20,15 @@ use ipab_kernel::{
     RunningKernel, TrustApplyFaultHook, TrustApplyFaultPoint, TrustInstallFaultHook,
     TrustInstallFaultPoint,
 };
+use ipab_protocol::v2::{
+    ContentCommitRequest, ContentCommitResponse, ContentInspectRequest, Target,
+};
 use ipab_protocol::{
-    from_slice_strict, to_string_canonical, Authority, Bytes, Change, Cid, Condition,
-    ContentCommitRequest, ContentCommitResponse, ContentInspectRequest, Empty, ErrorCode, Evidence,
-    Failure, Id, Inspection, KeyId, Path as IpabPath, PublicJwk, Receipt, SessionIdRequest,
-    SessionListResponse, SessionStartRequest, Signed, Snapshot, State, Target, TrustApplyRequest,
-    TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest, TrustInstallRequest,
-    TrustListRequest, UInt, Verdict,
+    from_slice_strict, to_string_canonical, Authority, Bytes, Change, Cid, Condition, Empty,
+    ErrorCode, Evidence, Failure, Id, Inspection, KeyId, Path as IpabPath, PublicJwk, Receipt,
+    SessionIdRequest, SessionListResponse, SessionStartRequest, Signed, Snapshot, State,
+    TrustApplyRequest, TrustApplyResponse, TrustChangedEvent, TrustEvaluateRequest,
+    TrustInstallRequest, TrustListRequest, UInt, Verdict,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -578,7 +580,7 @@ impl SseClient {
         last_event_id: Option<&str>,
     ) -> Result<Self, RawHttpResponse> {
         let mut stream = connect_pipe(endpoint).await;
-        let mut req = format!("GET /v1/events?{query} HTTP/1.1\r\nHost: localhost\r\n");
+        let mut req = format!("GET /v2/events?{query} HTTP/1.1\r\nHost: localhost\r\n");
         if let Some(id) = last_event_id {
             req.push_str(&format!("Last-Event-ID: {id}\r\n"));
         }
@@ -747,7 +749,7 @@ async fn upload_and_commit_node_bundle(
 
     let manifest_receipt: Receipt = post_raw(
         endpoint,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         manifest_yaml,
     )
@@ -755,7 +757,7 @@ async fn upload_and_commit_node_bundle(
     .json();
     let type_receipt: Receipt = post_raw(
         endpoint,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         type_yaml,
     )
@@ -763,7 +765,7 @@ async fn upload_and_commit_node_bundle(
     .json();
     let script_receipt: Receipt = post_raw(
         endpoint,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         script_source.as_bytes(),
     )
@@ -771,6 +773,7 @@ async fn upload_and_commit_node_bundle(
     .json();
 
     let commit_req = ContentCommitRequest {
+        root_id: "main".into(),
         expected_head: None,
         changes: vec![
             Change::Bind {
@@ -792,14 +795,14 @@ async fn upload_and_commit_node_bundle(
     };
 
     let _commit_resp: ContentCommitResponse =
-        post_control(endpoint, "/v1/content/commit", &commit_req).await;
+        post_control(endpoint, "/v2/content/commit", &commit_req).await;
 
     let inspect_resp: Inspection = post_control(
         endpoint,
-        "/v1/content/inspect",
+        "/v2/content/inspect",
         &ContentInspectRequest {
-            target: Target {
-                root: None,
+            target: Target::Root {
+                root_id: "main".into(),
                 path: IpabPath::parse(mount_path).unwrap(),
             },
         },
@@ -1011,14 +1014,14 @@ impl ControlWorkbench {
         );
         let expected_authority: Authority = post_control(
             running.endpoint(),
-            "/v1/trust/install",
+            "/v2/trust/install",
             &TrustInstallRequest { roster },
         )
         .await;
         let approve = keys.sign_approve(1, &app_cid, None, 1, ipab_trust::EMPTY_BARRIER_B64);
         let resp: TrustApplyResponse = post_control(
             running.endpoint(),
-            "/v1/trust/apply",
+            "/v2/trust/apply",
             &TrustApplyRequest { decision: approve },
         )
         .await;
@@ -1028,7 +1031,7 @@ impl ControlWorkbench {
             list_all_trust_records(running.endpoint(), &app_cid, None).await;
         let expected_verdict: Verdict = post_control(
             running.endpoint(),
-            "/v1/trust/evaluate",
+            "/v2/trust/evaluate",
             &TrustEvaluateRequest {
                 app_cid: app_cid.clone(),
                 device_id: local_device.clone(),
@@ -1051,7 +1054,7 @@ impl ControlWorkbench {
 
     async fn assert_unchanged(&self) {
         let authority: Authority =
-            post_control(self.running.endpoint(), "/v1/trust/inspect", &Empty {}).await;
+            post_control(self.running.endpoint(), "/v2/trust/inspect", &Empty {}).await;
         assert_eq!(
             authority, self.expected_authority,
             "control workbench authority must remain unchanged"
@@ -1069,7 +1072,7 @@ impl ControlWorkbench {
         );
         let verdict: Verdict = post_control(
             self.running.endpoint(),
-            "/v1/trust/evaluate",
+            "/v2/trust/evaluate",
             &TrustEvaluateRequest {
                 app_cid: self.app_cid.clone(),
                 device_id: self.local_device.clone(),
@@ -1111,7 +1114,7 @@ async fn list_all_trust_records(
             after: after.clone(),
             limit: UInt::new(1),
         };
-        let page: Evidence = post_control(endpoint, "/v1/trust/list", &req).await;
+        let page: Evidence = post_control(endpoint, "/v2/trust/list", &req).await;
         page.validate_for(&req)
             .expect("trust.list page must satisfy ABI structural invariants");
 
@@ -1148,7 +1151,7 @@ async fn list_all_trust_records(
         after: None,
         limit: UInt::new(16),
     };
-    let single: Evidence = post_control(endpoint, "/v1/trust/list", &single_req).await;
+    let single: Evidence = post_control(endpoint, "/v2/trust/list", &single_req).await;
     single
         .validate_for(&single_req)
         .expect("single-page trust.list must be valid");
@@ -1329,7 +1332,7 @@ async fn assert_independent_kernel_lock_exclusivity(
         expected_pid,
         "Named Pipe must be served by the active daemon PID"
     );
-    let _ping: Empty = post_control(endpoint, "/v1/kernel/ping", &Empty {}).await;
+    let _ping: Empty = post_control(endpoint, "/v2/kernel/ping", &Empty {}).await;
 
     // 5. Confirm a second writer on the exact same state_dir is rejected with AlreadyLocked
     //    and cannot hijack the Named Pipe listener.
@@ -1349,13 +1352,13 @@ async fn assert_independent_kernel_lock_exclusivity(
         expected_pid,
         "rejected second writer must not hijack Named Pipe"
     );
-    let _ping2: Empty = post_control(endpoint, "/v1/kernel/ping", &Empty {}).await;
+    let _ping2: Empty = post_control(endpoint, "/v2/kernel/ping", &Empty {}).await;
 }
 
 async fn stop_and_await_session_exit(endpoint: &Endpoint, session_id: &Id) {
     let _stopped: Snapshot = post_control(
         endpoint,
-        "/v1/session/stop",
+        "/v2/session/stop",
         &SessionIdRequest {
             session_id: session_id.clone(),
         },
@@ -1368,7 +1371,7 @@ async fn stop_and_await_session_exit(endpoint: &Endpoint, session_id: &Id) {
     for _ in 0..160 {
         let snap: Snapshot = post_control(
             endpoint,
-            "/v1/session/inspect",
+            "/v2/session/inspect",
             &SessionIdRequest {
                 session_id: session_id.clone(),
             },
@@ -1407,7 +1410,7 @@ struct QuiescentS0 {
 
 impl QuiescentS0 {
     async fn assert_unpublished(&self, endpoint: &Endpoint) {
-        let mut probe = SseClient::connect(endpoint, "topics=*&sessions=*", None)
+        let mut probe = SseClient::connect(endpoint, "topics=*&sessions=*&roots=*", None)
             .await
             .expect("SSE probe while paused");
         let ckpt = probe
@@ -1444,8 +1447,8 @@ async fn setup_quiescent_s0(
     canonical_dir: &Path,
     root_jwk_path: &Path,
 ) -> QuiescentS0 {
-    let info: ipab_protocol::KernelInfo =
-        post_control(endpoint, "/v1/kernel/inspect", &Empty {}).await;
+    let info: ipab_protocol::v2::KernelInfo =
+        post_control(endpoint, "/v2/kernel/inspect", &Empty {}).await;
     let local_device = info.device_id;
 
     let app_cid =
@@ -1469,7 +1472,7 @@ async fn setup_quiescent_s0(
     );
     let s0_authority: Authority = post_control(
         endpoint,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest {
             roster: s0_roster.clone(),
         },
@@ -1483,7 +1486,7 @@ async fn setup_quiescent_s0(
     let approve_target = keys.sign_approve(1, &app_cid, None, 1, ipab_trust::EMPTY_BARRIER_B64);
     let resp1: TrustApplyResponse = post_control(
         endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: approve_target.clone(),
         },
@@ -1495,7 +1498,7 @@ async fn setup_quiescent_s0(
         keys.sign_approve(1, &other_app_cid, None, 1, ipab_trust::EMPTY_BARRIER_B64);
     let resp2: TrustApplyResponse = post_control(
         endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: approve_other.clone(),
         },
@@ -1515,7 +1518,7 @@ async fn setup_quiescent_s0(
 
     let s0_target_verdict: Verdict = post_control(
         endpoint,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cid.clone(),
             device_id: local_device.clone(),
@@ -1531,7 +1534,7 @@ async fn setup_quiescent_s0(
 
     let s0_other_verdict: Verdict = post_control(
         endpoint,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: other_app_cid.clone(),
             device_id: local_device.clone(),
@@ -1543,7 +1546,7 @@ async fn setup_quiescent_s0(
     // Confirm real Node app launch succeeds in S0, then cleanly stop & await exit.
     let started: Snapshot = post_control(
         endpoint,
-        "/v1/session/start",
+        "/v2/session/start",
         &SessionStartRequest {
             app_cid: app_cid.clone(),
             argv: vec![],
@@ -1556,7 +1559,7 @@ async fn setup_quiescent_s0(
     assert_physical_trust_isolation(canonical_dir, root_jwk_path);
 
     // All pre-state activity is now quiescent; capture SSE checkpoint C0 on boot B0.
-    let mut sse = SseClient::connect(endpoint, "topics=*&sessions=*", None)
+    let mut sse = SseClient::connect(endpoint, "topics=*&sessions=*&roots=*", None)
         .await
         .expect("S0 SSE 200");
     let ckpt = sse
@@ -1613,13 +1616,13 @@ async fn assert_trust_state_matches_oracle(
     pre: &QuiescentS0,
     oracle: &ExpectedOracle,
 ) {
-    let authority: Authority = post_control(endpoint, "/v1/trust/inspect", &Empty {}).await;
+    let authority: Authority = post_control(endpoint, "/v2/trust/inspect", &Empty {}).await;
     let (ep_t, rev_t, target_records) = list_all_trust_records(endpoint, &pre.app_cid, None).await;
     let (ep_o, rev_o, other_records) =
         list_all_trust_records(endpoint, &pre.other_app_cid, None).await;
     let target_verdict: Verdict = post_control(
         endpoint,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: pre.app_cid.clone(),
             device_id: pre.local_device.clone(),
@@ -1628,7 +1631,7 @@ async fn assert_trust_state_matches_oracle(
     .await;
     let other_verdict: Verdict = post_control(
         endpoint,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: pre.other_app_cid.clone(),
             device_id: pre.local_device.clone(),
@@ -1741,7 +1744,7 @@ async fn assert_launch_matches_oracle(
         ExpectedOracle::S0 => {
             let started: Snapshot = post_control(
                 endpoint,
-                "/v1/session/start",
+                "/v2/session/start",
                 &SessionStartRequest {
                     app_cid: pre.app_cid.clone(),
                     argv: vec![],
@@ -1759,7 +1762,7 @@ async fn assert_launch_matches_oracle(
             .unwrap();
             let resp = post_raw(
                 endpoint,
-                "/v1/session/start",
+                "/v2/session/start",
                 "application/json",
                 start_body.as_bytes(),
             )
@@ -1771,7 +1774,7 @@ async fn assert_launch_matches_oracle(
             assert_eq!(resp.failure().error.code, ErrorCode::TrustUntrusted);
 
             let sessions: SessionListResponse =
-                post_control(endpoint, "/v1/session/list", &Empty {}).await;
+                post_control(endpoint, "/v2/session/list", &Empty {}).await;
             assert!(
                 sessions.processes.iter().all(|s| s.app_cid != pre.app_cid),
                 "rejected launch must not create any managed session for target app"
@@ -1826,7 +1829,7 @@ async fn verify_recovery_and_second_restart(
     .await;
 
     // §5.4 + BR-1: Verify boot independence & paired cursor control BEFORE any business ops (seq=0).
-    let mut fresh_sse = SseClient::connect(b1.endpoint(), "topics=*&sessions=*", None)
+    let mut fresh_sse = SseClient::connect(b1.endpoint(), "topics=*&sessions=*&roots=*", None)
         .await
         .expect("fresh B1 SSE 200");
     let fresh_ckpt = fresh_sse
@@ -1845,7 +1848,7 @@ async fn verify_recovery_and_second_restart(
     // Original C0 from B0 must be rejected with 409 events.invalidCursor before stream opens.
     let c0_err = SseClient::connect(
         b1.endpoint(),
-        "topics=*&sessions=*",
+        "topics=*&sessions=*&roots=*",
         Some(&pre.checkpoint_id),
     )
     .await
@@ -1857,19 +1860,21 @@ async fn verify_recovery_and_second_restart(
     // BR-1 paired control at seq=0: B0:0 -> 409 events.invalidCursor, B1:0 -> 200 OK.
     let b0_zero = format!("{}:0", pre.old_boot_id);
     let b1_zero = format!("{b1_boot}:0");
-    let b0_zero_err = SseClient::connect(b1.endpoint(), "topics=*&sessions=*", Some(&b0_zero))
-        .await
-        .err()
-        .expect("paired control B0:0 must be rejected");
+    let b0_zero_err =
+        SseClient::connect(b1.endpoint(), "topics=*&sessions=*&roots=*", Some(&b0_zero))
+            .await
+            .err()
+            .expect("paired control B0:0 must be rejected");
     assert_eq!(b0_zero_err.status, 409);
     assert_eq!(
         b0_zero_err.failure().error.code,
         ErrorCode::EventsInvalidCursor
     );
 
-    let mut b1_zero_sse = SseClient::connect(b1.endpoint(), "topics=*&sessions=*", Some(&b1_zero))
-        .await
-        .expect("paired control B1:0 must open SSE cleanly");
+    let mut b1_zero_sse =
+        SseClient::connect(b1.endpoint(), "topics=*&sessions=*&roots=*", Some(&b1_zero))
+            .await
+            .expect("paired control B1:0 must open SSE cleanly");
     let b1_zero_ckpt = b1_zero_sse
         .next_event(Duration::from_secs(3))
         .await
@@ -1888,7 +1893,7 @@ async fn verify_recovery_and_second_restart(
 
     // Open a brand-new cursorless SSE subscription AFTER all BR-1 controls and read-only
     // trust queries to prove the live ring head watermark is still strictly B1:0.
-    let mut post_query_sse = SseClient::connect(b1.endpoint(), "topics=*&sessions=*", None)
+    let mut post_query_sse = SseClient::connect(b1.endpoint(), "topics=*&sessions=*&roots=*", None)
         .await
         .expect("fresh post-query SSE 200");
     let post_query_ckpt = post_query_sse
@@ -2120,7 +2125,7 @@ async fn win_01_ap_01_trust_apply_f1_caller_disconnect_live_publish_then_termina
     let revoke = keys.sign_revoke(1, &pre.app_cid, None, 1);
     let caller_pipe = write_raw_control_request(
         &old_endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: revoke.clone(),
         },
@@ -2207,7 +2212,7 @@ async fn win_01_ap_02_trust_apply_f2_post_commit_terminate_before_publish() {
     let revoke = keys.sign_revoke(1, &pre.app_cid, None, 1);
     let _caller_pipe = write_raw_control_request(
         &old_endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: revoke.clone(),
         },
@@ -2282,7 +2287,7 @@ async fn win_01_ap_03_trust_apply_f3_pre_commit_terminate_preserves_s0() {
     let revoke = keys.sign_revoke(1, &pre.app_cid, None, 1);
     let _caller_pipe = write_raw_control_request(
         &old_endpoint,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest { decision: revoke },
     )
     .await;
@@ -2373,7 +2378,7 @@ async fn win_01_in_01_trust_install_f1_caller_disconnect_live_publish_then_termi
     );
     let caller_pipe = write_raw_control_request(
         &old_endpoint,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest {
             roster: s1_roster.clone(),
         },
@@ -2462,7 +2467,7 @@ async fn win_01_in_02_trust_install_f2_post_commit_terminate_before_publish() {
     );
     let _caller_pipe = write_raw_control_request(
         &old_endpoint,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest {
             roster: s1_roster.clone(),
         },
@@ -2542,7 +2547,7 @@ async fn win_01_in_03_trust_install_f3_pre_commit_terminate_preserves_s0() {
     );
     let _caller_pipe = write_raw_control_request(
         &old_endpoint,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: s1_roster },
     )
     .await;

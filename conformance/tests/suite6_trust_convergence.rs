@@ -12,11 +12,11 @@ use common::{
     compute_barrier, post_control, post_raw, DaemonProcess, HotKey, SpawnOptions, TestTrustFixture,
     WorkspaceTempDir,
 };
+use ipab_protocol::v2::{ContentCommitRequest, ContentCommitResponse, KernelInfo};
 use ipab_protocol::{
-    to_string_canonical, Authority, Change, Cid, Condition, ContentCommitRequest,
-    ContentCommitResponse, Empty, ErrorCode, Evidence, Id, KernelInfo, Path as IpabPath, Receipt,
-    TrustApplyRequest, TrustApplyResponse, TrustEvaluateRequest, TrustInstallRequest,
-    TrustListRequest, UInt, Verdict,
+    to_string_canonical, Authority, Change, Cid, Condition, Empty, ErrorCode, Evidence, Id,
+    Path as IpabPath, Receipt, TrustApplyRequest, TrustApplyResponse, TrustEvaluateRequest,
+    TrustInstallRequest, TrustListRequest, UInt, Verdict,
 };
 use uuid::Uuid;
 
@@ -60,7 +60,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
         DaemonProcess::spawn(SpawnOptions::new(&state_dir).with_trust_root(&root_jwk)).await;
     let sock = daemon.socket_path();
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let dev_a = info.device_id.clone();
     let dev_b = new_uuid_id();
     let dev_c = new_uuid_id();
@@ -71,7 +71,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     let r11 = fixture.sign_roster(1, 1, &[(&dev_a, &fixture.hot_a.jwk)]);
     let auth1: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r11 },
     )
     .await;
@@ -86,7 +86,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     );
     let auth2: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest {
             roster: r21.clone(),
         },
@@ -107,7 +107,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     );
     let auth3: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r31 },
     )
     .await;
@@ -117,7 +117,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     // Rollback to (2,1) must be rejected!
     let rollback_resp = post_raw(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         "application/json",
         to_string_canonical(&TrustInstallRequest { roster: r21 })
             .unwrap()
@@ -134,7 +134,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     );
     let bad_remove_resp = post_raw(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         "application/json",
         to_string_canonical(&TrustInstallRequest { roster: bad_remove })
             .unwrap()
@@ -153,7 +153,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     for i in 0..30usize {
         let rec: Receipt = post_raw(
             sock,
-            "/v1/content/file",
+            "/v2/content/file",
             "application/octet-stream",
             format!("app-seed-{i}").as_bytes(),
         )
@@ -169,7 +169,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
         let approve = fixture.sign_approve(issuer, 1, &rec.cid, None, counter, &empty_barrier);
         let applied: TrustApplyResponse = post_control(
             sock,
-            "/v1/trust/apply",
+            "/v2/trust/apply",
             &TrustApplyRequest { decision: approve },
         )
         .await;
@@ -180,7 +180,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     for cid in &app_cids {
         let v: Verdict = post_control(
             sock,
-            "/v1/trust/evaluate",
+            "/v2/trust/evaluate",
             &TrustEvaluateRequest {
                 app_cid: cid.clone(),
                 device_id: dev_a.clone(),
@@ -198,7 +198,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     );
     let auth4: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r44 },
     )
     .await;
@@ -208,7 +208,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     // After epoch reset, all 30 old-epoch approvals disappear!
     let v_reset: Verdict = post_control(
         sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cids[0].clone(),
             device_id: dev_a.clone(),
@@ -222,7 +222,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     let stale_dec = fixture.sign_approve(&fixture.hot_b, 4, &app_cids[0], None, 1, &empty_barrier);
     let stale_resp = post_raw(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         "application/json",
         to_string_canonical(&TrustApplyRequest {
             decision: stale_dec,
@@ -245,7 +245,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     );
     let auth5: Authority = post_control(
         sock,
-        "/v1/trust/install",
+        "/v2/trust/install",
         &TrustInstallRequest { roster: r54 },
     )
     .await;
@@ -255,7 +255,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     let fresh_approve = fixture.sign_approve(&hot_d, 4, &app_cids[0], None, 1, &empty_barrier);
     let _: TrustApplyResponse = post_control(
         sock,
-        "/v1/trust/apply",
+        "/v2/trust/apply",
         &TrustApplyRequest {
             decision: fresh_approve,
         },
@@ -264,7 +264,7 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
 
     let v_fresh: Verdict = post_control(
         sock,
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cids[0].clone(),
             device_id: dev_a.clone(),
@@ -279,13 +279,13 @@ async fn trust_01_05_06_07_roster_expansion_jump_contraction_30_approvals_and_u6
     let restarted =
         DaemonProcess::spawn(SpawnOptions::new(&state_dir).with_trust_root(&root_jwk)).await;
     let auth_after: Authority =
-        post_control(restarted.socket_path(), "/v1/trust/inspect", &Empty {}).await;
+        post_control(restarted.socket_path(), "/v2/trust/inspect", &Empty {}).await;
     assert_eq!(auth_after.generation.get(), 5);
     assert_eq!(auth_after.epoch.get(), 4);
 
     let v_after: Verdict = post_control(
         restarted.socket_path(),
-        "/v1/trust/evaluate",
+        "/v2/trust/evaluate",
         &TrustEvaluateRequest {
             app_cid: app_cids[0].clone(),
             device_id: dev_a,
@@ -305,7 +305,7 @@ async fn trust_02_03_all_120_delivery_order_permutations_converge_identically() 
             .await;
     let sock = daemon.socket_path();
 
-    let info: KernelInfo = post_control(sock, "/v1/kernel/inspect", &Empty {}).await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
     let target_dev = info.device_id.clone();
     let other_dev = new_uuid_id();
     let third_dev = new_uuid_id();
@@ -320,7 +320,7 @@ async fn trust_02_03_all_120_delivery_order_permutations_converge_identically() 
         ],
     );
     let _: Authority =
-        post_control(sock, "/v1/trust/install", &TrustInstallRequest { roster }).await;
+        post_control(sock, "/v2/trust/install", &TrustInstallRequest { roster }).await;
 
     let empty_barrier = compute_barrier(&[], &[]);
     let final_target_barrier = compute_barrier(
@@ -336,7 +336,7 @@ async fn trust_02_03_all_120_delivery_order_permutations_converge_identically() 
         // Each permutation uses its own distinct appCid on the real daemon over HTTP.
         let rec: Receipt = post_raw(
             sock,
-            "/v1/content/file",
+            "/v2/content/file",
             "application/octet-stream",
             format!("perm-app-{perm_idx}").as_bytes(),
         )
@@ -368,7 +368,7 @@ async fn trust_02_03_all_120_delivery_order_permutations_converge_identically() 
         for &idx in order {
             let _: TrustApplyResponse = post_control(
                 sock,
-                "/v1/trust/apply",
+                "/v2/trust/apply",
                 &TrustApplyRequest {
                     decision: decisions[idx].clone(),
                 },
@@ -379,7 +379,7 @@ async fn trust_02_03_all_120_delivery_order_permutations_converge_identically() 
         // Target device MUST converge to trusted=true with exact barrier B(G, L(target)).
         let v_target: Verdict = post_control(
             sock,
-            "/v1/trust/evaluate",
+            "/v2/trust/evaluate",
             &TrustEvaluateRequest {
                 app_cid: app_cid.clone(),
                 device_id: target_dev.clone(),
@@ -395,7 +395,7 @@ async fn trust_02_03_all_120_delivery_order_permutations_converge_identically() 
         // Other member MUST converge to trusted=false (global revocation C:1 defeats global approvals).
         let v_other: Verdict = post_control(
             sock,
-            "/v1/trust/evaluate",
+            "/v2/trust/evaluate",
             &TrustEvaluateRequest {
                 app_cid: app_cid.clone(),
                 device_id: other_dev.clone(),
@@ -411,7 +411,7 @@ async fn trust_02_03_all_120_delivery_order_permutations_converge_identically() 
         // Verify retained global evidence converges to exact 2 items (C:1 revoke, A:100 approve).
         let ev_global: Evidence = post_control(
             sock,
-            "/v1/trust/list",
+            "/v2/trust/list",
             &TrustListRequest {
                 app_cid,
                 device_id: None,
@@ -438,7 +438,7 @@ async fn trust_10_corrupt_trust_db_fails_closed_503_while_content_plane_stays_he
     // First boot initializes the isolated trust DB cleanly.
     let daemon =
         DaemonProcess::spawn(SpawnOptions::new(&state_dir).with_trust_root(&root_jwk)).await;
-    let _: Authority = post_control(daemon.socket_path(), "/v1/trust/inspect", &Empty {}).await;
+    let _: Authority = post_control(daemon.socket_path(), "/v2/trust/inspect", &Empty {}).await;
     let _ = daemon.graceful_shutdown().await;
 
     // Corrupt every file inside `<state_dir>/trust` with garbage bytes!
@@ -458,14 +458,14 @@ async fn trust_10_corrupt_trust_db_fails_closed_503_while_content_plane_stays_he
         DaemonProcess::spawn(SpawnOptions::new(&state_dir).with_trust_root(&root_jwk)).await;
     let sock = restarted.socket_path();
 
-    let trust_resp = post_raw(sock, "/v1/trust/inspect", "application/json", b"{}").await;
+    let trust_resp = post_raw(sock, "/v2/trust/inspect", "application/json", b"{}").await;
     assert_eq!(trust_resp.status, 503);
     assert_eq!(trust_resp.failure().error.code, ErrorCode::TrustUnavailable);
 
-    let _: Empty = post_control(sock, "/v1/kernel/ping", &Empty {}).await;
+    let _: Empty = post_control(sock, "/v2/kernel/ping", &Empty {}).await;
     let rec: Receipt = post_raw(
         sock,
-        "/v1/content/file",
+        "/v2/content/file",
         "application/octet-stream",
         b"content-still-healthy",
     )
@@ -473,8 +473,9 @@ async fn trust_10_corrupt_trust_db_fails_closed_503_while_content_plane_stays_he
     .json();
     let _: ContentCommitResponse = post_control(
         sock,
-        "/v1/content/commit",
+        "/v2/content/commit",
         &ContentCommitRequest {
+            root_id: "main".into(),
             expected_head: None,
             changes: vec![Change::Bind {
                 path: IpabPath::parse("/healthy.txt").unwrap(),
