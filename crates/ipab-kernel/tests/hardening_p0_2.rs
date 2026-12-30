@@ -17,7 +17,7 @@ use std::time::Duration;
 use ipab_kernel::{
     canonicalize_state_dir, derive_endpoint, Endpoint, KernelConfig, KernelDaemon, StoreClockHook,
 };
-use ipab_protocol::v2::{ContentCommitRequest, ContentCommitResponse, Target};
+use ipab_protocol::v2::{ContentCommitRequest, ContentCommitResponse};
 use ipab_protocol::{
     to_string_canonical, Availability, Change, Cid, Condition, ContentProbeRequest, Detail,
     ErrorCode, Path as IpabPath, Presence, Receipt,
@@ -195,8 +195,8 @@ async fn verify_full_car_export_closure(
     );
 
     for (path, expected_bytes) in expected_files {
-        let target = Target::Cid {
-            cid: imported.cid.clone(),
+        let target = ipab_protocol::Target {
+            root: Some(imported.cid.clone()),
             path: IpabPath::parse(path).expect("valid path"),
         };
         let dl = fresh_store

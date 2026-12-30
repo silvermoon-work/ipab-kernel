@@ -2,15 +2,38 @@ use ipab_kernel::{ipc::Endpoint, KernelConfig, KernelDaemon};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[cfg(windows)]
+async fn connect_pipe(endpoint: &Endpoint) -> tokio::net::windows::named_pipe::NamedPipeClient {
+    use std::time::Duration;
+    use tokio::net::windows::named_pipe::ClientOptions;
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+    use windows_sys::Win32::Storage::FileSystem::SECURITY_IDENTIFICATION;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match ClientOptions::new()
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(endpoint.pipe_name())
+        {
+            Ok(client) => return client,
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("connect to kernel named pipe: {error}"),
+        }
+    }
+}
+
 async fn request(endpoint: &Endpoint, method: &str, target: &str, body: &str) -> (u16, Value) {
     #[cfg(unix)]
     let mut stream = tokio::net::UnixStream::connect(endpoint.path())
         .await
         .unwrap();
     #[cfg(windows)]
-    let mut stream = tokio::net::windows::named_pipe::ClientOptions::new()
-        .open(endpoint.pipe_name())
-        .unwrap();
+    let mut stream = connect_pipe(endpoint).await;
     let request = format!(
         "{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
