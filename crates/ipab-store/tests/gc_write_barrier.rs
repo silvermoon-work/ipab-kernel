@@ -370,6 +370,121 @@ fn k5_replay_counts_actual_old_version_files_without_touching_reinsertion() {
 }
 
 #[test]
+fn k5_logical_delete_hook_can_reinstall_same_cid_before_physical_replay() {
+    struct Reinstall<'a> {
+        h: &'a TestHarness,
+        cid: Cid,
+        old_path: std::path::PathBuf,
+        new_path: std::sync::OnceLock<std::path::PathBuf>,
+    }
+    const PAYLOAD: &[u8] = b"same-process version test";
+    impl GcHooks for Reinstall<'_> {
+        fn on_after_logical_delete(&self, _: u64) {
+            assert!(!self.h.store.has_block(&self.cid).unwrap());
+            assert_eq!(self.h.store.put_raw_block(PAYLOAD).unwrap().cid, self.cid);
+            let (_, path) = block_path(self.h, &self.cid);
+            assert_ne!(path, self.old_path);
+            assert!(path.is_file() && self.old_path.is_file());
+            self.new_path.set(path).unwrap();
+        }
+    }
+    let h = TestHarness::new();
+    let cid = h.store.put_raw_block(PAYLOAD).unwrap().cid;
+    let (_, old_path) = block_path(&h, &cid);
+    h.advance(7200);
+    let hook = Reinstall {
+        h: &h,
+        cid,
+        old_path,
+        new_path: Default::default(),
+    };
+    let report = h.store.run_gc_with_hooks(&hook).unwrap();
+    assert_eq!((report.marked_blocks, report.skipped_new_blocks), (1, 0));
+    assert_eq!(
+        (report.swept_blocks, report.reclaimed_bytes),
+        (1, PAYLOAD.len() as u64)
+    );
+    assert!(!hook.old_path.try_exists().unwrap());
+    assert_eq!(
+        std::fs::read(hook.new_path.get().unwrap()).unwrap(),
+        PAYLOAD
+    );
+}
+
+#[test]
+fn k5_pending_conflict_fails_before_deleting_any_version() {
+    let h = TestHarness::new();
+    let payload = b"live version must not be replayed";
+    let cid = h.store.put_raw_block(payload).unwrap().cid;
+    let (version, path) = block_path(&h, &cid);
+    let v = h.store.put_raw_block(b"expired sentinel").unwrap().cid;
+    let (_, victim_path) = block_path(&h, &v);
+    h.advance(7200);
+    let db = gc_db(&h);
+    db.execute(
+        "INSERT INTO pending_unlinks VALUES(?1,?2,?3)",
+        rusqlite::params![version, cid.as_str(), payload.len()],
+    )
+    .unwrap();
+    assert_eq!(
+        h.store.run_gc().unwrap_err().code(),
+        ErrorCode::StorageFailure
+    );
+    assert_eq!(std::fs::read(path).unwrap(), payload);
+    assert!(victim_path.is_file() && h.store.has_block(&v).unwrap());
+    db.execute(
+        "DELETE FROM pending_unlinks WHERE storage_version=?1",
+        [version],
+    )
+    .unwrap();
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 2);
+}
+
+#[test]
+fn k5_mid_plan_clock_loss_discards_candidates_and_defers_replay() {
+    struct Rollback<'a>(&'a TestHarness);
+    impl GcHooks for Rollback<'_> {
+        fn on_before_sweep_batch(&self, _: u64, batch: usize) {
+            if batch == 2 {
+                self.0.clock.jump_utc_backward(Duration::from_secs(60));
+            }
+        }
+    }
+    let h = TestHarness::new();
+    let mut cfg = ipab_store::StoreConfig::new(h.dir.path().join("content"));
+    cfg.clock = Some(h.clock.clone());
+    cfg.sweep_batch_size = 1;
+    let h = TestHarness {
+        store: ipab_store::ContentStore::open(cfg).unwrap(),
+        ..h
+    };
+    let old = h
+        .store
+        .put_raw_block(b"pending before clock loss")
+        .unwrap()
+        .cid;
+    let (_, old_path) = block_path(&h, &old);
+    h.advance(7200);
+    h.store
+        .set_fault_point(FaultPoint::BetweenGcLogicalDeleteAndUnlink);
+    assert!(h.store.run_gc().is_err());
+    h.store.set_fault_point(FaultPoint::None);
+    let candidates = [b"earlier page".as_slice(), b"later page"]
+        .map(|data| h.store.put_raw_block(data).unwrap().cid);
+    let paths = candidates.each_ref().map(|cid| block_path(&h, cid).1);
+    h.advance(7200);
+    let frozen = h.store.run_gc_with_hooks(&Rollback(&h)).unwrap();
+    assert_eq!((frozen.swept_blocks, frozen.reclaimed_bytes), (0, 0));
+    assert!(old_path.is_file() && paths.iter().all(|path| path.is_file()));
+    assert!(candidates.iter().all(|cid| h.store.has_block(cid).unwrap()));
+    h.clock.jump_utc_forward(Duration::from_secs(60));
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 3);
+    assert!(
+        !old_path.try_exists().unwrap() && paths.iter().all(|path| !path.try_exists().unwrap())
+    );
+}
+
+#[test]
 fn k5_late_failure_cancels_every_planned_batch() {
     struct LateCorruption<'a> {
         h: &'a TestHarness,
@@ -798,6 +913,80 @@ fn active_upload_survives_gc_between_duplicate_chunk_and_eof() {
         h.store.pin_snapshot(Some(&leaf)).unwrap_err().code(),
         ErrorCode::ContentNotFound
     );
+}
+
+#[test]
+fn k5_active_car_upload_counts_duplicate_and_new_blocks_before_root_arrives() {
+    use std::io::{self, Read};
+
+    struct PausedSuffix<'a> {
+        h: &'a TestHarness,
+        leaves: [&'a Cid; 2],
+        root: &'a Cid,
+        suffix: &'a [u8],
+        paused: bool,
+    }
+    impl Read for PausedSuffix<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !std::mem::replace(&mut self.paused, true) {
+                assert!(!self.h.store.has_block(self.root).unwrap());
+                self.h.advance(7200);
+                let report = self.h.store.run_gc().unwrap();
+                assert_eq!((report.marked_blocks, report.swept_blocks), (3, 0));
+                for cid in self.leaves {
+                    assert!(block_path(self.h, cid).1.is_file());
+                }
+            }
+            self.suffix.read(buf)
+        }
+    }
+    let h = TestHarness::new();
+    let mut data = vec![23; ipab_store::unixfs::CHUNK_SIZE];
+    let second_data = b"new verified CAR leaf";
+    let first = h.store.put_raw_block(&data).unwrap().cid;
+    let second = compute_cid(CODEC_RAW, second_data);
+    data.extend_from_slice(second_data);
+    let graph = encode_file_bytes(&data).unwrap();
+    let leaves = [
+        (first.clone(), graph.blocks[&first].clone()),
+        (second.clone(), second_data.to_vec()),
+    ];
+    let mut prefix = Vec::new();
+    write_car_v1(&graph.root_cid, &leaves, &mut prefix).unwrap();
+    let mut full = Vec::new();
+    write_car_v1(
+        &graph.root_cid,
+        &[
+            leaves[0].clone(),
+            leaves[1].clone(),
+            (graph.root_cid.clone(), graph.root_bytes),
+        ],
+        &mut full,
+    )
+    .unwrap();
+    let suffix = full.strip_prefix(prefix.as_slice()).unwrap();
+    let car = prefix.as_slice().chain(PausedSuffix {
+        h: &h,
+        leaves: [&first, &second],
+        root: &graph.root_cid,
+        suffix,
+        paused: false,
+    });
+    let receipt = h.store.upload_car(car).unwrap();
+    assert_eq!(receipt.cid, graph.root_cid);
+    assert_eq!(
+        h.store
+            .download_file(&target(Some(receipt.cid.clone()), "/"), None)
+            .unwrap()
+            .data,
+        data
+    );
+    let paths = [&first, &second, &receipt.cid].map(|cid| block_path(&h, cid).1);
+    h.advance(3599);
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 0);
+    h.advance(1);
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 3);
+    assert!(paths.iter().all(|path| !path.try_exists().unwrap()));
 }
 
 #[test]
