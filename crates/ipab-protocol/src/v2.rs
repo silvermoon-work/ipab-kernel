@@ -252,11 +252,14 @@ fn decode_component(raw: &str) -> Option<String> {
     let mut decoded = Vec::with_capacity(raw.len());
     let mut bytes = raw.bytes();
     while let Some(b) = bytes.next() {
-        decoded.push(if b == b'%' {
-            ((bytes.next()? as char).to_digit(16)? * 16 + (bytes.next()? as char).to_digit(16)?)
-                as u8
-        } else {
-            b
+        decoded.push(match b {
+            b'%' => {
+                ((bytes.next()? as char).to_digit(16)? * 16
+                    + (bytes.next()? as char).to_digit(16)?) as u8
+            }
+            // RFC 3986 query: pchar plus '/' and '?'.
+            b if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?".contains(&b) => b,
+            _ => return None,
         });
     }
     String::from_utf8(decoded).ok()
@@ -449,7 +452,9 @@ pub fn success(operation: &str, body: &[u8]) -> Result<Value, InvalidEnvelope> {
                 && v["implementation"]["name"].is_string()
                 && typed::<SemVer>(&v["implementation"]["version"])
         }
-        "root.inspect" | "root.create" | "root.renew" => root(&v, true),
+        "root.inspect" => root(&v, true),
+        "root.create" => root(&v, true) && v["rootId"] != "main",
+        "root.renew" => root(&v, true) && v["rootId"] != "main" && !v["expiresAt"].is_null(),
         "root.list" => {
             object(&v, &["roots", "cursor"])
                 && cursor(&v["cursor"])

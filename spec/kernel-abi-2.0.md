@@ -101,6 +101,8 @@ root.renew(Ref & {ttlMs:UInt}): RootSnapshot
 root.delete(Ref): Empty
 ```
 
+`root.create` 和 `root.renew` 的成功体不得返回 `rootId:"main"`；`root.renew` 的 `expiresAt` 必须是有效的 `Time`，不得为 `null`。持久根创建成功、按名查询持久根（包括 `main`）仍使用 `expiresAt:null`。
+
 - 根名不折叠、不裁剪、不作路径解释。`main` 初始化为规范空目录，永久且可提交；重建报 `root.exists`，续租或删除报 `root.immutable`。创建前摘过期，再在事务内检查存活重名和额度；持久与租约共计最多 1024（含 `main`），最后一槽只有一胜。列表以单一快照和游标返回全部存活根，按 ID 字节严格升序，不分页。
 - `initialCid:null` 创建规范空目录；否则先固定本地引用，再检查完整闭包、摘要和规范布局，只接受目录或 Bundle，无效清单仍可作为目录。缺起点、缺后代、错型、错图、摘要失败分别见 §8。每次创建分配永不复用的 UUIDv4；同名重建即使 HEAD 相同，旧实例也不可提交、续租或删除。响应丢失先 inspect 核对实例，不凭重名推断创建成功。
 - `ttlMs:null` 为持久；否则整数 1000..900000，从创建成功线性化点计算。只有存活租约可续，截止取 `max(旧截止, now+ttlMs)`，不累计、不缩短、不转持久。用单调时钟判断 `now >= deadline` 失效，解析、出队和发布前均复核。持久化 UTC 截止、最近可信墙钟和授予时长，重启仅恢复剩余时间，停机计时；倒拨或时钟不可判时拒绝相关租约操作、冻结相关回收并告警，校时后核对。
@@ -161,7 +163,11 @@ content.commit(Ref & {expectedHead:Cid|null, changes:Change[]}):
 
 `rootCid` 是实际捕获的起点，`cid` 是终点。`entries` 只计直接逻辑子项。`list` 接受目录和 Bundle，按名字 UTF-8 字节升序返回严格大于 `after` 的项；首页传 `null`，`limit` 为 1–1024。还有项则 `next` 是本页末名，否则为 `null`。续页使用 `target={cid:上页.cid,path:"/"}`、`after=上页.next`，不重复解析当前根，不建立游标表。多次读取同一快照需传相同起点 CID；一致性不意味着永久保存。
 
+成功页至多 1024 项，名称按 UTF-8 字节严格递增（不重复）。非 `null` 的 `next` 必须等于本页末项名称；空页只能返回 `next:null`。
+
 ### 4.3 数据面与增量流程
+
+查询的原始字符必须符合 RFC 3986 的 `query`（`pchar`、`/`、`?`），转义必须为 `%HH`。裸 `|`、空格或非 ASCII 字节非法；路径中的 `|` 和空格可分别用 `%7C` 和 `%20`。
 
 两类上传都返回 `Receipt`，与 `probe` 一样只操作共享块库，无 `rootId`，不修改任何根。两类下载均返回 `Ipab-Root-Cid`（捕获起点）与 `Ipab-Node-Cid`（终点）。文件和 CAR GET 恰收 `?rootId=main&path=%2Fdocs` 或 `?cid=<Cid>&path=%2F` 两种键组合之一；`path` 必填。按 `&` 与每项首个 `=` 切分，RFC 3986 严格 UTF-8 百分号解码一次，再检查键唯一性和闭合性；次序无关。拒绝空值、旧 `root`、重复（包括解码后重复）、未知键和坏转义。`+` 为字面量，`%252Fdocs` 解码后无起始 `/` 而拒绝，`%2Fa%252Fb` 得字面 `/a%2Fb`。不提供首块、分片或差量 GET。
 

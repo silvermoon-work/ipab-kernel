@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { isDeepStrictEqual } from "node:util";
 import * as v2 from "../dist/v2.js";
 
 const file = new URL("../../../spec/golden-vectors/kernel-abi-2.0.json", import.meta.url);
@@ -13,16 +14,20 @@ test("shared ABI v2 vectors", () => {
   const kinds = new Set();
   const errors = new Set();
   const decisions = new Set();
+  const mismatches = [];
   for (const { id, kind, input, expected, ...extra } of suite.vectors) {
     assert.deepEqual(extra, {});
     assert.ok(typeof id === "string" && id.length > 0 && !ids.has(id));
     ids.add(id);
     kinds.add(kind);
     const actual = evaluate(kind, input);
-    assert.deepEqual(actual, expected, id);
+    if (!isDeepStrictEqual(actual, expected)) {
+      mismatches.push(`${id}: actual ${JSON.stringify(actual)}; expected ${JSON.stringify(expected)}`);
+    }
     if (kind === "failure" && actual.ok) errors.add(actual.value.error.code);
     if (kind === "decision" && !actual.ok) decisions.add(actual.code);
   }
+  assert.equal(mismatches.length, 0, mismatches.join("\n"));
   assert.deepEqual([...kinds].sort(), ["decision", "event", "failure", "filter", "request", "route", "success"]);
   for (const code of Object.keys(v2.newErrors)) {
     assert.ok(errors.has(code) && decisions.has(code), code);
@@ -54,6 +59,16 @@ function evaluate(kind, input) {
     default: assert.fail(`unknown vector kind ${kind}`);
   }
 }
+
+test("content.list enforces the maximum response page size", () => {
+  const { expected: { value: page } } = suite.vectors.find(({ id }) => id === "content.list-success-continuation");
+  const entries = Array.from({ length: 1025 }, (_, i) => ({
+    ...page.entries[0], name: String(i).padStart(4, "0"),
+  }));
+  const success = (entries) => v2.success("content.list", JSON.stringify({ ...page, entries, next: null }));
+  assert.equal(success(entries.slice(0, 1024)).ok, true);
+  assert.equal(success(entries).reason, "invalidEnvelope");
+});
 
 const reject = (status, code, detail = null) => ({ ok: false, status, code, detail });
 const domainError = (code) => reject(v2.newErrors[code], code);

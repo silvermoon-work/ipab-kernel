@@ -30,11 +30,17 @@ fn shared_abi_v2() {
     let mut kinds = BTreeSet::new();
     let mut errors = BTreeSet::new();
     let mut decisions = BTreeSet::new();
+    let mut mismatches = Vec::new();
     for vector in &suite.vectors {
         assert!(!vector.id.is_empty() && ids.insert(&vector.id));
         kinds.insert(vector.kind.as_str());
         let actual = evaluate(&vector.kind, &vector.input);
-        assert_eq!(actual, vector.expected, "{}", vector.id);
+        if actual != vector.expected {
+            mismatches.push(format!(
+                "{}: actual {actual}; expected {}",
+                vector.id, vector.expected
+            ));
+        }
         if vector.kind == "failure" && actual["ok"] == true {
             errors.insert(
                 actual["value"]["error"]["code"]
@@ -46,6 +52,7 @@ fn shared_abi_v2() {
             decisions.insert(actual["code"].as_str().unwrap().to_owned());
         }
     }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert_eq!(
         kinds,
         BTreeSet::from(["decision", "event", "failure", "filter", "request", "route", "success"])

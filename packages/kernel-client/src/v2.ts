@@ -164,6 +164,8 @@ const requests: Record<Control, Check> = {
 };
 
 function query(raw: string): Obj | undefined {
+  // RFC 3986 query: pchar plus '/' and '?'; decodeURIComponent checks %HH and UTF-8.
+  if (/[^A-Za-z0-9._~!$&'()*+,;=:@/?%-]/.test(raw)) return;
   const params: Obj = Object.create(null);
   for (const pair of raw.split("&")) {
     const at = pair.indexOf("=");
@@ -259,15 +261,29 @@ const node = either(
     manifest: closed({ title: text, description: text, entry: text, type: text, preview: nullable(text) }) }),
 );
 const entry = closed({ name: segment, cid, kind: is("file", "block", "directory", "bundle") });
+const page = closed({ ...resolvedFields, entries: many(entry, 0, 1024), next: nullable(segment) });
+const validPage: Check = (v) => {
+  if (!page(v) || !Array.isArray(v.entries)) return false;
+  let last: Buffer | undefined;
+  for (const item of v.entries) {
+    const name = Buffer.from(item.name, "utf8");
+    if (last && last.compare(name) >= 0) return false;
+    last = name;
+  }
+  return v.next === null || v.next === v.entries.at(-1)?.name;
+};
 const responses: Partial<Record<Operation, Check>> = {
   "kernel.ping": empty,
   "kernel.inspect": closed({ abiVersion: is(ABI_VERSION), implementation: closed({ name: text, version: semver }), deviceId: id, cursor }),
-  "root.create": rootSnapshot, "root.inspect": rootSnapshot, "root.renew": rootSnapshot, "root.delete": empty,
+  "root.create": (v) => obj(v) && rootSnapshot(v) && v.rootId !== "main",
+  "root.inspect": rootSnapshot,
+  "root.renew": (v) => obj(v) && rootSnapshot(v) && v.rootId !== "main" && v.expiresAt !== null,
+  "root.delete": empty,
   "root.list": (v) => closed({ roots: many(root, 1, MAX_ROOTS), cursor })(v) && Array.isArray(v.roots) &&
     v.roots.some((r) => r.rootId === "main") && v.roots.every((r, i, roots) => i === 0 || roots[i - 1].rootId < r.rootId),
   "content.commit": closed({ ...head, cursor }),
   "content.inspect": closed({ ...resolvedFields, node }),
-  "content.list": closed({ ...resolvedFields, entries: many(entry), next: nullable(segment) }),
+  "content.list": validPage,
   "content.probe": closed({ states: many(is("missing", "partial", "complete")), protectedUntil: time }),
   "content.uploadFile": receipt, "content.uploadCar": receipt,
   "gc.run": closed({ generation: u64, markedBlocks: u64, sweptBlocks: u64, reclaimedBytes: u64, skippedNewBlocks: u64 }),
