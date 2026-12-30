@@ -174,6 +174,19 @@ pub(super) struct Opened {
     pub generation: u64,
     pub version: u64,
     pub high: i64,
+    pub forward_ceiling: Option<i64>,
+}
+
+pub(super) fn check_directories(state_dir: &FsPath) -> Result<(), StoreError> {
+    for name in ["blocks", "tmp"] {
+        let valid = fs::metadata(state_dir.join(name)).is_ok_and(|m| m.is_dir());
+        if !valid {
+            return Err(StoreError::storage_failure(
+                "missing store block or temporary directory",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn open(state_dir: &FsPath, now: i64) -> Result<Opened, StoreError> {
@@ -194,6 +207,7 @@ pub(super) fn open(state_dir: &FsPath, now: i64) -> Result<Opened, StoreError> {
         Err(e) => return Err(e.into()),
     };
     let conn = connect(state_dir, fresh)?;
+    check_directories(state_dir)?;
     let (generation, version, high) = if fresh {
         roots::checked_utc(now)?;
         conn.execute_batch(SHARED).map_err(map_sqlite_err)?;
@@ -227,19 +241,32 @@ pub(super) fn open(state_dir: &FsPath, now: i64) -> Result<Opened, StoreError> {
         let (generation, version) = counters(&conn)?;
         (generation, version, high)
     };
+    let forward_ceiling = meta(&conn, "clock_guard_ceiling_utc_ms")?
+        .map(|value| {
+            value
+                .parse::<i64>()
+                .ok()
+                .filter(|v| *v >= high && *v < 253_402_300_799_999)
+                .ok_or_else(|| StoreError::storage_failure("invalid clock guard ceiling"))
+        })
+        .transpose()?;
     Ok(Opened {
         conn,
         fresh,
         generation,
         version,
         high,
+        forward_ceiling,
     })
 }
 
 fn legacy_head(conn: &Connection) -> Result<Cid, StoreError> {
     verify_layout(conn, false)?;
     counters(conn)?;
-    if meta(conn, "clock_high_utc_ms")?.is_some() || meta(conn, "schema_version")?.is_some() {
+    if meta(conn, "clock_high_utc_ms")?.is_some()
+        || meta(conn, "clock_guard_ceiling_utc_ms")?.is_some()
+        || meta(conn, "schema_version")?.is_some()
+    {
         return Err(StoreError::storage_failure("mixed single-root metadata"));
     }
     let head = meta(conn, "head_cid")?
@@ -263,6 +290,7 @@ impl ContentStore {
     /// state lock, and verify a restorable backup of the entire directory before calling.
     /// To roll back, restore that complete offline backup; never open the result with old code.
     pub fn migrate_single_root(config: StoreConfig) -> Result<Cid, StoreError> {
+        check_directories(&config.state_dir)?;
         let mut conn = connect(&config.state_dir, false)?;
         let budget = config
             .block_budget

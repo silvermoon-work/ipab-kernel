@@ -380,6 +380,30 @@ fn u5_hamt_threshold_murmur3_and_logical_listing() {
     let mut car_bytes = Vec::new();
     write_car_v1(&hamt.root_cid, &car_blocks, &mut car_bytes).unwrap();
     let receipt = harness.store.upload_car(&car_bytes[..]).unwrap();
+    let mounted = harness
+        .store
+        .root_create(Some(&hamt.root_cid), None)
+        .unwrap();
+    assert_eq!(mounted.root.head_cid, hamt.root_cid);
+    let mut invalid_car = Vec::new();
+    car_blocks.push((cid.clone(), bytes));
+    write_car_v1(&cid, &car_blocks, &mut invalid_car).unwrap();
+    assert_eq!(
+        harness
+            .store
+            .upload_car(invalid_car.as_slice())
+            .unwrap_err()
+            .code(),
+        ErrorCode::ContentInvalidGraph
+    );
+    assert_eq!(
+        harness
+            .store
+            .root_create(Some(&cid), None)
+            .unwrap_err()
+            .code(),
+        "content.invalidGraph"
+    );
     assert_eq!(receipt.cid, hamt.root_cid);
 
     let page = harness

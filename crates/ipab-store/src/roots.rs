@@ -20,6 +20,9 @@ pub enum RootCheckpoint {
     MigrationAfterCommit,
     RemovalBeforeCommit,
     RemovalAfterCommit,
+    StartupRootsValidated,
+    CreateBlockValidated,
+    RootExpiryBatch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +168,8 @@ fn clock_error() -> StoreError {
 
 pub(super) struct LeaseClock {
     high: i64,
+    forward_ceiling: Option<i64>,
+    renew_floor: Option<i64>,
     observed_utc: i64,
     last_mono: Option<u64>,
     mono_failed: bool,
@@ -177,12 +182,16 @@ pub(super) struct LeaseClock {
 struct ClockPlan {
     sample: Sample,
     deadlines: HashMap<String, u64>,
+    skewed: bool,
+    forward_ceiling: Option<i64>,
 }
 
 impl LeaseClock {
-    pub(super) fn new(high: i64) -> Self {
+    pub(super) fn new(high: i64, forward_ceiling: Option<i64>) -> Self {
         Self {
             high,
+            forward_ceiling,
+            renew_floor: None,
             observed_utc: high,
             last_mono: None,
             mono_failed: false,
@@ -230,6 +239,13 @@ impl LeaseClock {
             Some("monotonic clock regressed")
         } else if checked_utc(sample.utc).is_err() || sample.utc < self.observed_utc {
             Some("wall clock outside trusted range")
+        } else if self
+            .forward_ceiling
+            .is_some_and(|ceiling| sample.utc > ceiling)
+        {
+            Some("wall clock still beyond guarded lease deadline")
+        } else if self.renew_floor.is_some_and(|floor| sample.utc < floor) {
+            Some("wall clock still below the renewal guard floor")
         } else if sample.deadlines(OLD_HEAD_MS).is_err() {
             Some("protection deadline outside supported range")
         } else {
@@ -241,9 +257,19 @@ impl LeaseClock {
         }
 
         let mut deadlines = self.deadlines.clone();
+        let mut skewed = false;
+        let mut forward_ceiling: Option<i64> = None;
         for row in rows {
             if let Some(lease) = row.lease {
-                if deadlines.contains_key(&row.id) {
+                if let Some(&deadline) = deadlines.get(&row.id) {
+                    if deadline > sample.mono {
+                        skewed |= !(1..=lease.ttl as i64).contains(&(lease.utc - sample.utc));
+                        if lease.utc <= sample.utc {
+                            let ceiling = lease.utc - 1;
+                            forward_ceiling =
+                                Some(forward_ceiling.map_or(ceiling, |old| old.min(ceiling)));
+                        }
+                    }
                     continue;
                 }
                 let remaining = (lease.utc - sample.utc).max(0) as u64;
@@ -258,8 +284,18 @@ impl LeaseClock {
                 deadlines.insert(row.id.clone(), deadline);
             }
         }
-        self.observed_utc = sample.utc;
-        Ok(Some(ClockPlan { sample, deadlines }))
+        if self.guarded && skewed {
+            return Ok(None);
+        }
+        if !skewed {
+            self.observed_utc = sample.utc;
+        }
+        Ok(Some(ClockPlan {
+            sample,
+            deadlines,
+            skewed,
+            forward_ceiling,
+        }))
     }
 }
 
@@ -378,55 +414,69 @@ struct RootTxn<'a> {
     rows: Vec<Row>,
     plan: Option<ClockPlan>,
     protected: Vec<(Cid, u64)>,
+    detached: Vec<Row>,
     created: Option<Cid>,
-    #[cfg(feature = "fault-injection")]
-    removed: bool,
 }
 
 impl RootTxn<'_> {
+    fn expired(&self, row: &Row) -> bool {
+        self.plan.as_ref().is_some_and(|p| {
+            p.deadlines
+                .get(&row.id)
+                .is_some_and(|&d| d <= p.sample.mono)
+        })
+    }
+
     fn remove(&mut self, row: Row) -> Result<(), StoreError> {
         let plan = self.plan.as_mut().ok_or_else(clock_error)?;
-        let (utc, mono) = plan.sample.deadlines(OLD_HEAD_MS)?;
-        protect_head(&self.tx, &row.head, utc)?;
-        if self
-            .tx
-            .execute(
-                "DELETE FROM roots WHERE root_id=?1 AND root_id<>'main'",
-                [&row.id],
-            )
-            .map_err(map_sqlite_err)?
-            != 1
-        {
-            return Err(StoreError::storage_failure(
-                "root removal did not match exactly one row",
-            ));
-        }
         plan.deadlines.remove(&row.id);
-        self.protected.push((row.head, mono));
-        #[cfg(feature = "fault-injection")]
-        {
-            self.removed = true;
-        }
+        self.detached.push(row);
         Ok(())
     }
 
-    fn expire(&mut self) -> Result<(), StoreError> {
-        if self.plan.is_none() {
-            return Ok(());
-        }
-        let rows = std::mem::take(&mut self.rows);
-        for row in rows {
-            if self.plan.as_ref().is_some_and(|p| {
-                p.deadlines
-                    .get(&row.id)
-                    .is_some_and(|&d| d <= p.sample.mono)
-            }) {
-                self.remove(row)?;
-            } else {
-                self.rows.push(row);
-            }
-        }
+    fn refresh(&mut self, inner: &StoreInner, state: &mut LeaseClock) -> Result<(), StoreError> {
+        self.plan = state.plan(inner.clock.as_ref(), &self.rows)?;
         Ok(())
+    }
+
+    fn prepare(
+        &mut self,
+        inner: &StoreInner,
+        state: &mut LeaseClock,
+        require_utc: bool,
+    ) -> Result<(), StoreError> {
+        // Stage expiry decisions in memory, then resample before publishing any of them.
+        loop {
+            self.refresh(inner, state)?;
+            let has_expired = self.rows.iter().any(|row| self.expired(row));
+            if let Some(plan) = &self.plan {
+                if plan.skewed && (require_utc || has_expired || !self.detached.is_empty()) {
+                    state.guard("live lease cannot be represented in UTC", plan.sample.utc);
+                    if let Some(ceiling) = plan.forward_ceiling {
+                        state.forward_ceiling = Some(ceiling);
+                    }
+                    self.plan = None;
+                }
+            }
+            if self.plan.is_none() && !self.detached.is_empty() {
+                self.rows.append(&mut self.detached);
+                self.rows.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+            }
+            if !has_expired || self.plan.is_none() {
+                return Ok(());
+            }
+            for row in std::mem::take(&mut self.rows) {
+                if self.expired(&row) {
+                    self.remove(row)?;
+                } else {
+                    self.rows.push(row);
+                }
+            }
+            #[cfg(feature = "fault-injection")]
+            inner
+                .config
+                .root_checkpoint(RootCheckpoint::RootExpiryBatch);
+        }
     }
 
     fn locate(&self, id: &str) -> Result<usize, RootOpError> {
@@ -438,14 +488,75 @@ impl RootTxn<'_> {
         }
     }
 
-    fn finish(self, inner: &StoreInner, state: &mut LeaseClock) -> Result<(), StoreError> {
-        if let Some(plan) = &self.plan {
+    fn finish(mut self, inner: &StoreInner, state: &mut LeaseClock) -> Result<(), StoreError> {
+        if state.forward_ceiling.is_some() {
+            if self.plan.as_ref().is_some_and(|p| !p.skewed) {
+                self.tx
+                    .execute(
+                        "DELETE FROM meta WHERE key='clock_guard_ceiling_utc_ms'",
+                        [],
+                    )
+                    .map_err(map_sqlite_err)?;
+            } else if let Some(ceiling) = state.forward_ceiling {
+                let ceiling = ceiling.to_string();
+                if schema::meta(&self.tx, "clock_guard_ceiling_utc_ms")?.as_ref() != Some(&ceiling)
+                {
+                    schema::set_meta(&self.tx, "clock_guard_ceiling_utc_ms", ceiling)?;
+                }
+            }
+        }
+        if let Some(plan) = self.plan.as_ref().filter(|p| !p.skewed) {
+            if !state.old_heads_anchored {
+                let mut stmt = self
+                    .tx
+                    .prepare("SELECT cid,expires_utc_ms FROM old_heads WHERE expires_utc_ms>?1")
+                    .map_err(map_sqlite_err)?;
+                let rows = stmt
+                    .query_map([plan.sample.utc], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                    })
+                    .map_err(map_sqlite_err)?;
+                for row in rows {
+                    let (head, expiry) = row.map_err(map_sqlite_err)?;
+                    let head = Cid::parse(&head)
+                        .map_err(|_| StoreError::storage_failure("invalid protected old head"))?;
+                    let Some(deadline) = plan
+                        .sample
+                        .mono
+                        .checked_add((expiry - plan.sample.utc) as u64)
+                    else {
+                        state.guard("restored old-head deadline overflow", plan.sample.utc);
+                        return Err(clock_error());
+                    };
+                    self.protected.push((head, deadline));
+                }
+            }
             if plan.sample.utc > state.high {
                 schema::set_meta(&self.tx, "clock_high_utc_ms", plan.sample.utc)?;
             }
+            if !self.detached.is_empty() {
+                let (utc, mono) = plan.sample.deadlines(OLD_HEAD_MS)?;
+                for row in &self.detached {
+                    if self
+                        .tx
+                        .execute(
+                            "DELETE FROM roots WHERE root_id=?1 AND root_id<>'main'",
+                            [&row.id],
+                        )
+                        .map_err(map_sqlite_err)?
+                        != 1
+                    {
+                        return Err(StoreError::storage_failure(
+                            "root removal did not match exactly one row",
+                        ));
+                    }
+                    protect_head(&self.tx, &row.head, utc)?;
+                    self.protected.push((row.head.clone(), mono));
+                }
+            }
         }
         #[cfg(feature = "fault-injection")]
-        if self.removed {
+        if !self.detached.is_empty() {
             inner
                 .config
                 .root_checkpoint(RootCheckpoint::RemovalBeforeCommit);
@@ -455,12 +566,14 @@ impl RootTxn<'_> {
             return Err(map_sqlite_err(e));
         }
         #[cfg(feature = "fault-injection")]
-        if self.removed {
+        if !self.detached.is_empty() {
             inner
                 .config
                 .root_checkpoint(RootCheckpoint::RemovalAfterCommit);
         }
-        if let Some(plan) = self.plan {
+        if let Some(plan) = self.plan.filter(|p| !p.skewed) {
+            state.forward_ceiling = None;
+            state.renew_floor = None;
             state.high = plan.sample.utc;
             state.deadlines = plan.deadlines;
             state.old_heads_anchored = true;
@@ -501,51 +614,18 @@ impl StoreInner {
         self.push_barrier_if_active(head);
     }
 
-    fn root_txn<'a>(
-        &self,
-        conn: &'a mut Connection,
-        state: &mut LeaseClock,
-    ) -> Result<RootTxn<'a>, StoreError> {
+    fn root_txn<'a>(&self, conn: &'a mut Connection) -> Result<RootTxn<'a>, StoreError> {
         let tx = conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
             .map_err(map_sqlite_err)?;
         let rows = all_rows(&tx)?;
-        let mut plan = state.plan(self.clock.as_ref(), &rows)?;
-        let mut protected = Vec::new();
-        if let Some(sample) = plan
-            .as_ref()
-            .map(|plan| plan.sample)
-            .filter(|_| !state.old_heads_anchored)
-        {
-            let mut stmt = tx
-                .prepare("SELECT cid,expires_utc_ms FROM old_heads WHERE expires_utc_ms>?1")
-                .map_err(map_sqlite_err)?;
-            let rows = stmt
-                .query_map([sample.utc], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-                })
-                .map_err(map_sqlite_err)?;
-            for row in rows {
-                let (head, expiry) = row.map_err(map_sqlite_err)?;
-                let head = Cid::parse(&head)
-                    .map_err(|_| StoreError::storage_failure("invalid protected old head"))?;
-                let Some(deadline) = sample.mono.checked_add((expiry - sample.utc) as u64) else {
-                    state.guard("restored old-head deadline overflow", sample.utc);
-                    plan = None;
-                    protected.clear();
-                    break;
-                };
-                protected.push((head, deadline));
-            }
-        }
         Ok(RootTxn {
             tx,
             rows,
-            plan,
-            protected,
+            plan: None,
+            protected: Vec::new(),
+            detached: Vec::new(),
             created: None,
-            #[cfg(feature = "fault-injection")]
-            removed: false,
         })
     }
 
@@ -565,12 +645,13 @@ impl StoreInner {
             tx.commit().map_err(map_sqlite_err)?;
             #[cfg(feature = "fault-injection")]
             self.config.root_checkpoint(RootCheckpoint::InitAfterCommit);
-            *self.lease_clock.lock().unwrap_or_else(|e| e.into_inner()) = LeaseClock::new(now);
+            *self.lease_clock.lock().unwrap_or_else(|e| e.into_inner()) =
+                LeaseClock::new(now, None);
             return Ok(true);
         }
         let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self.lease_clock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut op = self.root_txn(&mut conn, &mut state)?;
+        let mut op = self.root_txn(&mut conn)?;
         if !op.rows.iter().any(|r| r.id == "main") {
             return Err(StoreError::storage_failure("missing durable main root"));
         }
@@ -596,17 +677,25 @@ impl StoreInner {
             return Err(StoreError::storage_failure("root has no issuance record"));
         }
         let mut checked = HashSet::new();
-        for row in &op.rows {
-            let expired = op.plan.as_ref().is_some_and(|p| {
-                p.deadlines
-                    .get(&row.id)
-                    .is_some_and(|&d| d <= p.sample.mono)
-            });
-            if !expired && checked.insert(row.head.clone()) {
-                verify_durable_root(&op.tx, &self.blocks_dir, &self.budget, &row.head)?;
+        op.refresh(self, &mut state)?;
+        loop {
+            for row in &op.rows {
+                if !op.expired(row) && checked.insert(row.head.clone()) {
+                    verify_durable_root(&op.tx, &self.blocks_dir, &self.budget, &row.head)?;
+                }
+            }
+            #[cfg(feature = "fault-injection")]
+            self.config
+                .root_checkpoint(RootCheckpoint::StartupRootsValidated);
+            op.prepare(self, &mut state, true)?;
+            if !op
+                .rows
+                .iter()
+                .any(|row| !op.expired(row) && !checked.contains(&row.head))
+            {
+                break;
             }
         }
-        op.expire()?;
         if op.rows.len() > MAX_ROOTS {
             return Err(StoreError::storage_failure(
                 "durable root count exceeds quota",
@@ -622,9 +711,9 @@ impl StoreInner {
         conn: &mut Connection,
     ) -> Result<Option<Sample>, StoreError> {
         let mut state = self.lease_clock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut op = self.root_txn(conn, &mut state)?;
+        let mut op = self.root_txn(conn)?;
+        op.prepare(self, &mut state, true)?;
         let sample = op.plan.as_ref().map(|plan| plan.sample);
-        op.expire()?;
         op.finish(self, &mut state)?;
         Ok(sample)
     }
@@ -633,7 +722,8 @@ impl StoreInner {
 impl ContentStore {
     fn with_roots<T>(
         &self,
-        f: impl FnOnce(&mut RootTxn<'_>) -> Result<Result<T, RootOpError>, StoreError>,
+        require_utc: bool,
+        f: impl FnOnce(&mut RootTxn<'_>, &mut LeaseClock) -> Result<Result<T, RootOpError>, StoreError>,
     ) -> Result<T, RootOpError> {
         let mut conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = self
@@ -641,9 +731,9 @@ impl ContentStore {
             .lease_clock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let mut op = self.inner.root_txn(&mut conn, &mut state)?;
-        op.expire()?;
-        let value = f(&mut op)?;
+        let mut op = self.inner.root_txn(&mut conn)?;
+        op.prepare(&self.inner, &mut state, require_utc)?;
+        let value = f(&mut op, &mut state)?;
         op.finish(&self.inner, &mut state)?;
         value
     }
@@ -687,10 +777,18 @@ impl ContentStore {
             if bytes.is_none() && cid == head {
                 return Err(StoreError::not_found("initial root block is absent"));
             }
+            #[cfg(feature = "fault-injection")]
+            if cid == head {
+                self.inner
+                    .config
+                    .root_checkpoint(RootCheckpoint::CreateBlockValidated);
+            }
             Ok(bytes)
         })?;
-        self.with_roots(|op| {
-            let Some(plan) = &mut op.plan else { return Ok(Err(clock_error().into())) };
+        self.with_roots(true, |op, state| {
+            if op.plan.is_none() {
+                return Ok(Err(clock_error().into()));
+            }
             if op.rows.len() >= MAX_ROOTS {
                 return Ok(Err(RootOpError::Root(ROOT_LIMIT)));
             }
@@ -699,36 +797,67 @@ impl ContentStore {
                 if id == "main" || !v2::root_id(&id) {
                     return Err(StoreError::storage_failure("generated invalid root ID"));
                 }
-                if op.tx.execute(
-                    "INSERT INTO issued_root_ids(root_id) VALUES (?1) ON CONFLICT(root_id) DO NOTHING", [&id],
-                ).map_err(map_sqlite_err)? == 0 {
+                let issued: bool = op
+                    .tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM issued_root_ids WHERE root_id=?1)",
+                        [&id],
+                        |r| r.get(0),
+                    )
+                    .map_err(map_sqlite_err)?;
+                if issued {
                     continue;
                 }
+                op.prepare(&self.inner, state, true)?;
+                let Some(plan) = &mut op.plan else {
+                    return Ok(Err(clock_error().into()));
+                };
+                if op.rows.len() >= MAX_ROOTS {
+                    return Ok(Err(RootOpError::Root(ROOT_LIMIT)));
+                }
+                op.tx
+                    .execute("INSERT INTO issued_root_ids(root_id) VALUES (?1)", [&id])
+                    .map_err(map_sqlite_err)?;
                 let expires_at = if let Some(ttl) = ttl_ms {
                     let (utc, mono) = plan.sample.deadlines(ttl)?;
-                    op.tx.execute("INSERT INTO roots VALUES (?1,?2,?3,?4)", params![id, head.as_str(), utc, ttl])
+                    op.tx
+                        .execute(
+                            "INSERT INTO roots VALUES (?1,?2,?3,?4)",
+                            params![id, head.as_str(), utc, ttl],
+                        )
                         .map_err(map_sqlite_err)?;
                     plan.deadlines.insert(id.clone(), mono);
                     Some(format_utc_millis(utc))
                 } else {
-                    op.tx.execute("INSERT INTO roots(root_id,head_cid) VALUES (?1,?2)", params![id, head.as_str()])
+                    op.tx
+                        .execute(
+                            "INSERT INTO roots(root_id,head_cid) VALUES (?1,?2)",
+                            params![id, head.as_str()],
+                        )
                         .map_err(map_sqlite_err)?;
                     None
                 };
                 op.created = Some(head.clone());
                 return Ok(Ok(RootSnapshot {
-                    root: RootRecord { root_id: id, head_cid: head.clone(), expires_at },
+                    root: RootRecord {
+                        root_id: id,
+                        head_cid: head.clone(),
+                        expires_at,
+                    },
                     cursor: self.inner.events.current_cursor(),
                 }));
             }
-            Ok(Err(StoreError::storage_failure("root ID allocation exhausted").into()))
+            Ok(Err(StoreError::storage_failure(
+                "root ID allocation exhausted",
+            )
+            .into()))
         })
     }
 
     /// Inspect one root and capture the cursor without publishing an event.
     pub fn root_inspect(&self, root_id: &str) -> Result<RootSnapshot, RootOpError> {
         check_id(root_id)?;
-        self.with_roots(|op| {
+        self.with_roots(false, |op, _| {
             Ok(op.locate(root_id).map(|i| RootSnapshot {
                 root: op.rows.remove(i).record(),
                 cursor: self.inner.events.current_cursor(),
@@ -738,7 +867,7 @@ impl ContentStore {
 
     /// Return live roots in binary root ID order with one cursor.
     pub fn root_list(&self) -> Result<RootList, RootOpError> {
-        self.with_roots(|op| {
+        self.with_roots(false, |op, _| {
             if op.plan.is_none() {
                 return Ok(Err(clock_error().into()));
             }
@@ -756,7 +885,7 @@ impl ContentStore {
     pub fn root_renew(&self, root_id: &str, ttl_ms: u64) -> Result<RootSnapshot, RootOpError> {
         check_id(root_id)?;
         let ttl = ttl(ttl_ms)?;
-        self.with_roots(|op| {
+        self.with_roots(true, |op, state| {
             let i = match op.locate(root_id) {
                 Ok(i) => i,
                 Err(e) => return Ok(Err(e)),
@@ -771,6 +900,13 @@ impl ContentStore {
             if mono > *deadline {
                 let utc = utc.max(lease.utc);
                 if utc - plan.sample.utc > ttl as i64 {
+                    state.guard(
+                        "extended lease cannot be represented in UTC",
+                        plan.sample.utc,
+                    );
+                    state.renew_floor = Some(utc - ttl as i64);
+                    op.plan = None;
+                    op.detached.clear();
                     return Ok(Err(clock_error().into()));
                 }
                 op.tx
@@ -792,7 +928,7 @@ impl ContentStore {
     /// Remove a private root, retaining its original closure for the fixed grace period.
     pub fn root_delete(&self, root_id: &str) -> Result<(), RootOpError> {
         check_id(root_id)?;
-        self.with_roots(|op| {
+        self.with_roots(true, |op, _| {
             let i = match op.locate(root_id) {
                 Ok(i) => i,
                 Err(e) => return Ok(Err(e)),
@@ -813,6 +949,32 @@ impl ContentStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_samples_after_id_selection_and_releases_a_crossed_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = StoreConfig::new(dir.path());
+        let clock = Arc::new(crate::gc::ManualClock::new(1_797_638_400_000));
+        cfg.clock = Some(clock.clone());
+        let store = ContentStore::open(cfg).unwrap();
+        let old = store.root_create(None, Some(1000)).unwrap().root;
+        let created = store
+            .create_with(None, Some(1000), || {
+                clock.advance(std::time::Duration::from_millis(1000));
+                "00000000-0000-4000-8000-000000000003".into()
+            })
+            .unwrap()
+            .root;
+        assert_eq!(
+            created.expires_at,
+            Some(format_utc_millis(1_797_638_402_000))
+        );
+        assert_eq!(
+            store.root_inspect(&old.root_id),
+            Err(RootOpError::Root(ROOT_NOT_FOUND))
+        );
+        assert!(store.root_inspect(&created.root_id).is_ok());
+    }
 
     #[test]
     fn issuance_retries_deleted_and_expired_ids_after_restart() {

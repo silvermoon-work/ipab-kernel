@@ -1218,11 +1218,6 @@ impl ContentStore {
             .clone()
             .unwrap_or_else(|| Arc::new(SystemClock));
         let opened = schema::open(&config.state_dir, clock.now_utc_millis())?;
-        if !blocks_dir.is_dir() || !tmp_dir.is_dir() {
-            return Err(StoreError::storage_failure(
-                "missing store block or temporary directory",
-            ));
-        }
         let budget = config
             .block_budget
             .clone()
@@ -1250,7 +1245,7 @@ impl ContentStore {
             fault_point: Mutex::new(FaultPoint::None),
             active_pins: Mutex::new(HashMap::new()),
             mono_deadlines: Mutex::new(HashMap::new()),
-            lease_clock: Mutex::new(roots::LeaseClock::new(opened.high)),
+            lease_clock: Mutex::new(roots::LeaseClock::new(opened.high, opened.forward_ceiling)),
             gc_active: AtomicBool::new(false),
             barrier_queue: Mutex::new(Vec::new()),
         });
@@ -1905,15 +1900,19 @@ impl ContentStore {
     pub fn run_gc_with_hooks(&self, hooks: &dyn GcHooks) -> Result<GcReport, StoreError> {
         let _gc_guard = self.inner.gc_lock.lock().unwrap_or_else(|e| e.into_inner());
 
-        let gen = self.inner.gc_generation.fetch_add(1, Ordering::SeqCst) + 1;
-        {
+        let gen = {
             let conn = self.inner.db.lock().unwrap_or_else(|e| e.into_inner());
-            conn.execute(
-                "INSERT OR REPLACE INTO meta (key, value) VALUES ('gc_generation', ?1)",
-                params![gen.to_string()],
-            )
-            .map_err(map_sqlite_err)?;
-        }
+            let gen = self
+                .inner
+                .gc_generation
+                .load(Ordering::SeqCst)
+                .checked_add(1)
+                .filter(|&gen| gen < i64::MAX as u64)
+                .ok_or_else(|| StoreError::storage_failure("GC generation exhausted"))?;
+            schema::set_meta(&conn, "gc_generation", gen)?;
+            self.inner.gc_generation.store(gen, Ordering::SeqCst);
+            gen
+        };
 
         self.inner
             .barrier_queue

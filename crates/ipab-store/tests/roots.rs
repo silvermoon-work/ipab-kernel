@@ -6,7 +6,7 @@ use std::time::Duration;
 use ipab_protocol::v2::{MAX_ROOTS, ROOT_IMMUTABLE, ROOT_LIMIT, ROOT_NOT_FOUND};
 use ipab_protocol::{Cid, Detail, ErrorCode};
 use ipab_store::blockstore::{compute_cid, CODEC_RAW};
-use ipab_store::gc::ManualClock;
+use ipab_store::gc::{Clock, ManualClock};
 use ipab_store::roots::RootOpError;
 use ipab_store::unixfs::dir::{encode_directory, DirEntryInput};
 use ipab_store::{ContentStore, StoreConfig};
@@ -141,6 +141,210 @@ fn root_create_rejects_missing_and_non_directory_content() {
     );
 }
 
+#[test]
+fn skewed_short_renewal_is_guarded_without_persisting_the_bad_sample() {
+    let h = common::TestHarness::new();
+    let root = h.store.root_create(None, Some(3000)).unwrap().root;
+    let dir = h.dir.path().join("content");
+    h.clock.jump_utc_forward(Duration::from_secs(30));
+    let err = h.store.root_renew(&root.root_id, 1000).unwrap_err();
+    assert_eq!(err.code(), "storage.failure");
+    assert_eq!(h.store.root_list().unwrap_err().code(), "storage.failure");
+    assert!(h.store.root_inspect("main").is_ok());
+    let db = db_at(&dir);
+    assert_eq!(
+        db.query_row(
+            "SELECT value FROM meta WHERE key='clock_high_utc_ms'",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        common::BASE_UTC_MILLIS.to_string()
+    );
+    drop(h.store);
+    let mut cfg = StoreConfig::new(dir);
+    cfg.clock = Some(h.clock.clone());
+    let store = ContentStore::open(cfg.clone()).unwrap();
+    assert_eq!(
+        store.root_inspect(&root.root_id).unwrap_err().code(),
+        "storage.failure"
+    );
+    h.clock.jump_utc_backward(Duration::from_secs(30));
+    assert_eq!(store.root_renew(&root.root_id, 1000).unwrap().root, root);
+    drop(store);
+    let store = ContentStore::open(cfg).unwrap();
+    assert_eq!(store.root_inspect(&root.root_id).unwrap().root, root);
+}
+
+#[test]
+fn skewed_longer_renewal_waits_until_utc_can_represent_its_grant() {
+    let h = common::TestHarness::new();
+    let root = h.store.root_create(None, Some(3000)).unwrap().root;
+    h.clock.advance_monotonic(Duration::from_millis(2500));
+    assert_eq!(
+        h.store.root_renew(&root.root_id, 1000).unwrap_err().code(),
+        "storage.failure"
+    );
+    assert_eq!(
+        h.store.root_inspect(&root.root_id).unwrap_err().code(),
+        "storage.failure"
+    );
+    h.clock.jump_utc_forward(Duration::from_millis(2000));
+    assert_eq!(
+        h.store
+            .root_renew(&root.root_id, 1000)
+            .unwrap()
+            .root
+            .expires_at,
+        root.expires_at
+    );
+    h.clock.advance(Duration::from_millis(501));
+    assert!(h.store.root_inspect(&root.root_id).is_ok());
+}
+
+#[test]
+fn clock_guard_transitions_once_and_requires_restart_after_monotonic_regression() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tracing_subscriber::{layer::Context, prelude::*, Layer};
+
+    struct ClockSource {
+        wall: ManualClock,
+        mono: AtomicU64,
+    }
+    impl Clock for ClockSource {
+        fn now_utc_millis(&self) -> i64 {
+            self.wall.now_utc_millis()
+        }
+        fn now_monotonic_millis(&self) -> u64 {
+            self.mono.load(Ordering::SeqCst)
+        }
+    }
+    #[derive(Clone)]
+    struct Events {
+        thread: std::thread::ThreadId,
+        levels: Arc<std::sync::Mutex<Vec<tracing::Level>>>,
+    }
+    impl<S: tracing::Subscriber> Layer<S> for Events {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if std::thread::current().id() == self.thread
+                && event.metadata().target() == "ipab_store::roots"
+            {
+                self.levels.lock().unwrap().push(*event.metadata().level());
+            }
+        }
+    }
+
+    let events = Events {
+        thread: std::thread::current().id(),
+        levels: Arc::default(),
+    };
+    tracing::subscriber::set_global_default(tracing_subscriber::registry().with(events.clone()))
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ClockSource {
+        wall: ManualClock::new(common::BASE_UTC_MILLIS),
+        mono: AtomicU64::new(1),
+    });
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.clock = Some(clock.clone());
+    let store = ContentStore::open(cfg.clone()).unwrap();
+    let root = store.root_create(None, Some(1000)).unwrap().root;
+    // Keep an otherwise structurally valid lease whose restart remainder exceeds the grant.
+    drop(store);
+    let db = db_at(dir.path());
+    db.execute(
+        "UPDATE roots SET expires_utc_ms=expires_utc_ms+10 WHERE root_id=?1",
+        [&root.root_id],
+    )
+    .unwrap();
+    let store = ContentStore::open(cfg.clone()).unwrap();
+    assert_eq!(store.root_list().unwrap_err().code(), "storage.failure");
+    assert_eq!(store.root_list().unwrap_err().code(), "storage.failure");
+    clock.wall.jump_utc_forward(Duration::from_millis(10));
+    assert!(store.root_inspect(&root.root_id).is_ok());
+    clock.mono.store(0, Ordering::SeqCst);
+    assert_eq!(
+        store.root_inspect(&root.root_id).unwrap_err().code(),
+        "storage.failure"
+    );
+    clock.mono.store(2, Ordering::SeqCst);
+    assert_eq!(store.root_list().unwrap_err().code(), "storage.failure");
+    assert_eq!(
+        *events.levels.lock().unwrap(),
+        [
+            tracing::Level::WARN,
+            tracing::Level::INFO,
+            tracing::Level::WARN
+        ]
+    );
+    drop(store);
+    assert!(ContentStore::open(cfg)
+        .unwrap()
+        .root_inspect(&root.root_id)
+        .is_ok());
+}
+
+#[cfg(feature = "fault-injection")]
+#[test]
+fn startup_and_expiry_batch_resample_before_renewal_and_protection() {
+    use ipab_store::roots::RootCheckpoint;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(common::BASE_UTC_MILLIS));
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.clock = Some(clock.clone());
+    let store = ContentStore::open(cfg.clone()).unwrap();
+    let (head, _) = private_tree(&store);
+    let boundary = store.root_create(Some(&head), Some(1000)).unwrap().root;
+    let initialized = store.root_create(None, Some(2000)).unwrap().root;
+    drop(store);
+    let step = clock.clone();
+    cfg.root_checkpoint = Some(Arc::new(move |point| {
+        if point == RootCheckpoint::StartupRootsValidated {
+            step.advance(Duration::from_millis(1200));
+        }
+    }));
+    let store = ContentStore::open(cfg.clone()).unwrap();
+    let db = db_at(dir.path());
+    let protection = |cid: &Cid| {
+        db.query_row(
+            "SELECT expires_utc_ms FROM old_heads WHERE cid=?1",
+            [cid.as_str()],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        protection(&boundary.head_cid),
+        common::BASE_UTC_MILLIS + 901200
+    );
+    assert_eq!(
+        store.root_inspect(&boundary.root_id),
+        Err(RootOpError::Root(ROOT_NOT_FOUND))
+    );
+    let exp = store.root_create(Some(&head), Some(1000)).unwrap().root;
+    let second = store.root_create(None, Some(1300)).unwrap().root;
+    drop(store);
+
+    let step = clock.clone();
+    cfg.root_checkpoint = Some(Arc::new(move |point| {
+        if point == RootCheckpoint::RootExpiryBatch {
+            step.advance(Duration::from_millis(400));
+        }
+    }));
+    let store = ContentStore::open(cfg).unwrap();
+    assert!(store.root_inspect(&initialized.root_id).is_ok());
+    clock.advance(Duration::from_millis(1000));
+    assert_eq!(
+        store.root_renew(&second.root_id, 5000),
+        Err(RootOpError::Root(ROOT_NOT_FOUND))
+    );
+    assert_eq!(
+        store.root_inspect(&exp.root_id),
+        Err(RootOpError::Root(ROOT_NOT_FOUND))
+    );
+    assert_eq!(protection(&head), common::BASE_UTC_MILLIS + 903000);
+}
+
 fn db_at(dir: &std::path::Path) -> Connection {
     Connection::open(dir.join("metadata.db")).unwrap()
 }
@@ -215,6 +419,65 @@ fn offline_migration_preserves_head_blocks_and_uploads() {
 }
 
 #[test]
+fn migration_rejects_missing_tmp_without_changing_the_legacy_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let (head, child) = legacy_store(dir.path());
+    let path = block_path(dir.path(), &child, 1);
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_dir(dir.path().join("tmp")).unwrap();
+    let cfg = StoreConfig::new(dir.path());
+    assert!(ContentStore::migrate_single_root(cfg.clone()).is_err());
+    let db = db_at(dir.path());
+    assert_eq!(
+        db.query_row("SELECT value FROM meta WHERE key='head_cid'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        head.to_string()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM meta WHERE key='schema_version'",
+            [],
+            |r| r.get::<_, u64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(std::fs::read(path).unwrap(), bytes);
+    std::fs::create_dir(dir.path().join("tmp")).unwrap();
+    assert_eq!(ContentStore::migrate_single_root(cfg).unwrap(), head);
+}
+
+#[test]
+fn failed_gc_generation_write_cannot_stamp_a_later_upload() {
+    let h = common::TestHarness::new();
+    let dir = h.dir.path().join("content");
+    let db = db_at(&dir);
+    db.execute_batch(
+        "CREATE TRIGGER fail_gc_insert BEFORE INSERT ON meta WHEN NEW.key='gc_generation'
+         BEGIN SELECT RAISE(ABORT,'generation write failed'); END;
+         CREATE TRIGGER fail_gc_update BEFORE UPDATE ON meta WHEN NEW.key='gc_generation'
+         BEGIN SELECT RAISE(ABORT,'generation write failed'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        h.store.run_gc().unwrap_err().code(),
+        ErrorCode::StorageFailure
+    );
+    let cid = h
+        .store
+        .put_raw_block(b"written after a failed GC")
+        .unwrap()
+        .cid;
+    db.execute_batch("DROP TRIGGER fail_gc_insert; DROP TRIGGER fail_gc_update;")
+        .unwrap();
+    drop(h.store);
+    let store = ContentStore::open(StoreConfig::new(dir)).unwrap();
+    assert!(store.has_block(&cid).unwrap());
+}
+
+#[test]
 fn migration_rejects_block_index_disagreement_without_recovering_uploads() {
     let dir = tempfile::tempdir().unwrap();
     let (head, _) = legacy_store(dir.path());
@@ -239,8 +502,45 @@ fn migration_rejects_block_index_disagreement_without_recovering_uploads() {
 }
 
 #[test]
+fn migration_rejects_missing_or_corrupt_descendant_without_versioning() {
+    for missing in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let (head, child) = legacy_store(dir.path());
+        let path = block_path(dir.path(), &child, 1);
+        if missing {
+            std::fs::remove_file(&path).unwrap();
+        } else {
+            std::fs::write(&path, b"wrong bytes").unwrap();
+        }
+        let err = ContentStore::migrate_single_root(StoreConfig::new(dir.path())).unwrap_err();
+        assert!(err.message.contains(if missing {
+            "content.incomplete"
+        } else {
+            "content.digestMismatch"
+        }));
+        let db = db_at(dir.path());
+        assert_eq!(
+            db.query_row("SELECT value FROM meta WHERE key='head_cid'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .unwrap(),
+            head.to_string()
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM meta WHERE key='schema_version'",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
 fn existing_database_does_not_repair_unknown_version_missing_main_or_corrupt_root() {
-    for damage in ["version", "main", "closure"] {
+    for damage in ["version", "main", "closure", "issuance", "unissued"] {
         let h = common::TestHarness::new();
         let dir = h.dir.path().join("content");
         let root = private_tree(&h.store);
@@ -274,6 +574,13 @@ fn existing_database_does_not_repair_unknown_version_missing_main_or_corrupt_roo
                     )
                     .unwrap();
                 std::fs::write(block_path(&dir, &root.1, version), b"corrupt").unwrap();
+            }
+            "issuance" => {
+                db.execute("INSERT INTO issued_root_ids VALUES ('bad')", [])
+                    .unwrap();
+            }
+            "unissued" => {
+                db.execute("DELETE FROM issued_root_ids", []).unwrap();
             }
             _ => unreachable!(),
         }
@@ -396,6 +703,62 @@ fn root_published_after_gc_snapshot_keeps_its_closure() {
     assert_eq!(h.store.root_list().unwrap().roots[0].head_cid, head);
 }
 
+#[cfg(feature = "fault-injection")]
+#[test]
+fn root_validation_pin_keeps_an_unpublished_closure_through_concurrent_gc() {
+    use ipab_store::roots::RootCheckpoint;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(common::BASE_UTC_MILLIS));
+    let mut cfg = StoreConfig::new(dir.path());
+    cfg.clock = Some(clock.clone());
+    let gate = Arc::new(std::sync::Barrier::new(2));
+    let step = gate.clone();
+    cfg.root_checkpoint = Some(Arc::new(move |point| {
+        if point == RootCheckpoint::CreateBlockValidated {
+            step.wait();
+            step.wait();
+        }
+    }));
+    let store = ContentStore::open(cfg).unwrap();
+    let (head, child) = private_tree(&store);
+    clock.advance(Duration::from_secs(7200));
+    std::thread::scope(|s| {
+        let create = s.spawn(|| store.root_create(Some(&head), None));
+        gate.wait();
+        let before = store.root_list();
+        let gc = store.run_gc();
+        let protected = store.has_block(&child);
+        gate.wait();
+        assert_eq!(before.unwrap().roots.len(), 1);
+        gc.unwrap();
+        assert!(protected.unwrap());
+        assert_eq!(create.join().unwrap().unwrap().root.head_cid, head);
+    });
+}
+
+#[test]
+fn concurrent_renew_and_delete_only_produce_serial_outcomes() {
+    let h = common::TestHarness::new();
+    let store = &h.store;
+    let root = store.root_create(None, Some(1000)).unwrap().root;
+    let gate = std::sync::Barrier::new(2);
+    std::thread::scope(|s| {
+        let renew = s.spawn(|| {
+            gate.wait();
+            store.root_renew(&root.root_id, 2000)
+        });
+        gate.wait();
+        store.root_delete(&root.root_id).unwrap();
+        match renew.join().unwrap() {
+            Ok(value) => assert!(value.root.expires_at != root.expires_at),
+            Err(error) => assert_eq!(error, RootOpError::Root(ROOT_NOT_FOUND)),
+        }
+    });
+    assert_eq!(
+        store.root_inspect(&root.root_id),
+        Err(RootOpError::Root(ROOT_NOT_FOUND))
+    );
+}
 #[test]
 fn competing_creates_claim_only_one_last_slot_and_expiry_releases_it() {
     let h = common::TestHarness::new();
