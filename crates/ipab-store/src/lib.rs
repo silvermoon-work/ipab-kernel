@@ -2298,7 +2298,7 @@ impl ContentStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
-            .any(|pin| pin == cid)
+            .any(|pin| pin.cid() == cid)
     }
 
     #[cfg(feature = "fault-injection")]
