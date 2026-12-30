@@ -550,12 +550,14 @@ impl EventPublisher for EventBusSink {
         self.bus.current_cursor()
     }
 
-    fn publish_head_changed(&self, previous_head: &Cid, head_cid: &Cid) -> Cursor {
-        self.bus
-            .publish(EventPayload::ContentHeadChanged(HeadChangedEvent {
+    fn publish_head_changed(&self, root_id: &str, previous_head: &Cid, head_cid: &Cid) -> Cursor {
+        self.bus.publish_head_changed(
+            root_id,
+            HeadChangedEvent {
                 previous_head: previous_head.clone(),
                 head_cid: head_cid.clone(),
-            }))
+            },
+        )
     }
 }
 

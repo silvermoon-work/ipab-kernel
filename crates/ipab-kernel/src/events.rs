@@ -38,6 +38,7 @@ impl Default for EventRingConfig {
 /// Single business event stored in the authoritative replay ring.
 #[derive(Debug, Clone)]
 pub struct PublishedEvent {
+    pub root_id: Option<String>,
     pub cursor: Cursor,
     pub payload: EventPayload,
     pub frame: SseFrame,
@@ -48,6 +49,16 @@ struct RingEntry {
     published_at: Instant,
     byte_len: usize,
     event: PublishedEvent,
+}
+
+impl RingEntry {
+    fn matches_legacy(&self, query: &EventSubscriptionQuery) -> bool {
+        self.event.root_id.as_deref().is_none_or(|id| id == "main")
+            && query.matches(
+                self.event.frame.event,
+                payload_session_id(&self.event.payload),
+            )
+    }
 }
 
 struct EventBusState {
@@ -163,10 +174,7 @@ impl EventSubscription {
                             break;
                         }
                         self.cursor_seq = entry.seq;
-                        if self.query.matches(
-                            entry.event.frame.event,
-                            payload_session_id(&entry.event.payload),
-                        ) {
+                        if entry.matches_legacy(&self.query) {
                             return Some(entry.event.frame.clone());
                         }
                     }
@@ -184,10 +192,7 @@ impl EventSubscription {
                         continue;
                     }
                     self.cursor_seq = entry.seq;
-                    if self.query.matches(
-                        entry.event.frame.event,
-                        payload_session_id(&entry.event.payload),
-                    ) {
+                    if entry.matches_legacy(&self.query) {
                         return Some(entry.event.frame.clone());
                     }
                 }
@@ -251,6 +256,21 @@ impl EventBus {
     /// Atomically assign the next sequence number, append `payload` to the ring,
     /// notify subscribers, and return the assigned [`Cursor`].
     pub fn publish(&self, payload: EventPayload) -> Cursor {
+        self.append(payload, None)
+    }
+
+    pub(crate) fn publish_head_changed(
+        &self,
+        root_id: &str,
+        change: ipab_protocol::HeadChangedEvent,
+    ) -> Cursor {
+        self.append(
+            EventPayload::ContentHeadChanged(change),
+            Some(root_id.to_owned()),
+        )
+    }
+
+    fn append(&self, payload: EventPayload, root_id: Option<String>) -> Cursor {
         let now = Instant::now();
         let cursor = {
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -262,13 +282,15 @@ impl EventBus {
                 event: payload.event_name(),
                 data: payload.clone(),
             };
-            let byte_len = frame.format().map(|s| s.len()).unwrap_or(128);
+            let byte_len = frame.format().map(|s| s.len()).unwrap_or(128)
+                + root_id.as_ref().map_or(0, String::len);
             state.total_bytes = state.total_bytes.saturating_add(byte_len);
             state.ring.push_back(RingEntry {
                 seq: next_seq,
                 published_at: now,
                 byte_len,
                 event: PublishedEvent {
+                    root_id,
                     cursor: cursor.clone(),
                     payload,
                     frame,
@@ -322,5 +344,70 @@ impl EventBus {
             catchup_target,
             last_checkpoint: now,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wiring::EventBusSink;
+    use ipab_protocol::{parse_event_subscription_query, Change, Condition, Path};
+    use ipab_store::{ContentStore, RootCommit, StoreConfig};
+
+    #[tokio::test]
+    async fn private_switch_advances_watermark_but_is_not_replayed_to_legacy_sse() {
+        let dir = tempfile::tempdir().unwrap();
+        let bus = Arc::new(EventBus::new(EventRingConfig::default()));
+        let mut config = StoreConfig::new(dir.path());
+        config.event_publisher = Some(Arc::new(EventBusSink::new(bus.clone())));
+        let store = ContentStore::open(config).unwrap();
+        let private = store.root_create(None, None).unwrap().root;
+        let raw = store.put_raw_block(b"shared").unwrap().cid;
+        let changes = [Change::Bind {
+            path: Path::parse("/name").unwrap(),
+            cid: raw,
+            expect: Condition::Absent,
+        }];
+        let query = parse_event_subscription_query("topics=*&sessions=*").unwrap();
+        let initial = bus.current_cursor();
+        let mut live = bus.subscribe(query.clone(), None).unwrap();
+        assert_eq!(live.next_frame().await.unwrap().id, initial);
+        let private_commit = store
+            .commit_root(RootCommit {
+                root_id: &private.root_id,
+                expected_head: None,
+                changes: &changes,
+            })
+            .unwrap();
+        assert_eq!(bus.current_cursor(), private_commit.cursor);
+        assert_eq!(
+            bus.inner
+                .state
+                .lock()
+                .unwrap()
+                .ring
+                .back()
+                .unwrap()
+                .event
+                .root_id
+                .as_deref(),
+            Some(private.root_id.as_str())
+        );
+        let main = store
+            .commit_root(RootCommit {
+                root_id: "main",
+                expected_head: None,
+                changes: &changes,
+            })
+            .unwrap();
+        let mut replay = bus.subscribe(query, Some(&initial.to_string())).unwrap();
+        for subscriber in [&mut live, &mut replay] {
+            let frame = tokio::time::timeout(Duration::from_secs(3), subscriber.next_frame())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.id, main.cursor);
+            assert_eq!(frame.event, EventName::ContentHeadChanged);
+        }
     }
 }
