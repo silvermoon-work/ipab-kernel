@@ -1,9 +1,14 @@
-use ipab_kernel::{ipc::Endpoint, KernelConfig, KernelDaemon};
+use ipab_kernel::{ipc::Endpoint, KernelConfig, KernelDaemon, KernelError, RunningKernel};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[path = "common/v2_downloads.rs"]
 mod downloads;
+
+async fn start_kernel(config: KernelConfig) -> Result<RunningKernel, KernelError> {
+    init_gc_logging();
+    KernelDaemon::start(config).await
+}
 
 #[cfg(windows)]
 async fn connect_pipe(endpoint: &Endpoint) -> tokio::net::windows::named_pipe::NamedPipeClient {
@@ -77,7 +82,7 @@ async fn request(endpoint: &Endpoint, method: &str, target: &str, body: &str) ->
 #[tokio::test]
 async fn only_v2_and_root_snapshots_use_the_closed_wire_contract() {
     let tmp = tempfile::tempdir().unwrap();
-    let kernel = KernelDaemon::start(KernelConfig::new(tmp.path().join("wb")))
+    let kernel = start_kernel(KernelConfig::new(tmp.path().join("wb")))
         .await
         .unwrap();
     let endpoint = kernel.endpoint();
@@ -199,7 +204,7 @@ async fn only_v2_and_root_snapshots_use_the_closed_wire_contract() {
 #[tokio::test]
 async fn v2_get_rejects_ambiguous_targets_and_requires_all_event_filters() {
     let tmp = tempfile::tempdir().unwrap();
-    let kernel = KernelDaemon::start(KernelConfig::new(tmp.path().join("wb")))
+    let kernel = start_kernel(KernelConfig::new(tmp.path().join("wb")))
         .await
         .unwrap();
     for kind in ["file", "car"] {
@@ -368,13 +373,13 @@ async fn bind(endpoint: &Endpoint, root: &Value, path: &str, cid: &ipab_protocol
     response
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
     use ipab_kernel::{GcTestHooks, StoreClockHook};
     use ipab_store::gc::ManualClock;
     use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
 
-    let (logs, _tracing) = gc_logs();
+    capture_gc_logs();
     fn snapshot(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         fs::read_dir(dir)
             .unwrap()
@@ -406,7 +411,7 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
             store_hooks: None,
             before_pressure_check: None,
         });
-        let kernel = KernelDaemon::start(config).await.unwrap();
+        let kernel = start_kernel(config).await.unwrap();
         let endpoint = kernel.endpoint();
         let startup_generation = gc_success(&mut rounds, "startup").await.generation;
         let x = upload(endpoint, "orphan X").await;
@@ -518,7 +523,7 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
                 expired
             );
             if expired {
-                let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+                let logs = gc_logs();
                 let line = logs
                     .lines()
                     .find(|line| {
@@ -699,7 +704,7 @@ async fn gc_busy_precedes_slow_budget_and_disconnected_manual_round_drains() {
         })),
         before_pressure_check: None,
     });
-    let kernel = KernelDaemon::start(config.clone()).await.unwrap();
+    let kernel = start_kernel(config.clone()).await.unwrap();
     let endpoint = kernel.endpoint();
     let enter = async |at_gate: &mut tokio::sync::mpsc::UnboundedReceiver<u64>| {
         tokio::time::timeout(Duration::from_secs(5), at_gate.recv())
@@ -791,7 +796,7 @@ async fn gc_busy_precedes_slow_budget_and_disconnected_manual_round_drains() {
     // Reset the isolated scheduling clock before reopening the same store.
     time.send_replace(Duration::ZERO);
     let reopen_config = KernelConfig::new(&config.state_dir);
-    let kernel = KernelDaemon::start(config).await.unwrap();
+    let kernel = start_kernel(config).await.unwrap();
     assert_eq!(enter(&mut at_gate).await, draining + 1);
     let (code, err) = request(kernel.endpoint(), "POST", "/v2/gc/run", "{}").await;
     assert_eq!((code, &err["error"]["code"]), (403, &json!("gc.disabled")));
@@ -806,7 +811,7 @@ async fn gc_busy_precedes_slow_budget_and_disconnected_manual_round_drains() {
         ("startup", "stopped")
     );
     shutdown.await.unwrap().unwrap();
-    let reopened = KernelDaemon::start(reopen_config).await.unwrap();
+    let reopened = start_kernel(reopen_config).await.unwrap();
     reopened.shutdown().await.unwrap();
 }
 
@@ -878,7 +883,7 @@ async fn gc_manual_race_has_one_winner_and_respects_non_gc_slow_budget() {
         store_hooks: Some(Arc::new(Gate(Mutex::new(latch)))),
         before_pressure_check: None,
     });
-    let kernel = KernelDaemon::start(config).await.unwrap();
+    let kernel = start_kernel(config).await.unwrap();
     let endpoint = kernel.endpoint();
     release.send(()).unwrap();
     let generation = gc_success(&mut rounds, "startup").await.generation;
@@ -966,7 +971,7 @@ async fn gc_frozen_rounds_back_off_without_disabling_manual_admission() {
         store_hooks: None,
         before_pressure_check: None,
     });
-    let kernel = KernelDaemon::start(config).await.unwrap();
+    let kernel = start_kernel(config).await.unwrap();
     let endpoint = kernel.endpoint();
     assert_eq!(gc_completed(&mut rounds).await.outcome, "complete");
     store_clock.jump_utc_backward(Duration::from_secs(3600));
@@ -1029,7 +1034,7 @@ async fn gc_pressure_threshold_and_cooldown_follow_committed_bytes() {
         store_hooks: None,
         before_pressure_check: None,
     });
-    let kernel = KernelDaemon::start(config).await.unwrap();
+    let kernel = start_kernel(config).await.unwrap();
     let endpoint = kernel.endpoint();
     assert_eq!(gc_completed(&mut rounds).await.sources, "startup");
     let no_round =
@@ -1073,7 +1078,7 @@ async fn gc_pressure_threshold_and_cooldown_follow_committed_bytes() {
     kernel.shutdown().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn gc_pressure_cooldown_starts_after_delayed_preflight_and_rechecks_usage() {
     use ipab_kernel::{GcTestHooks, StoreClockHook};
     use ipab_store::gc::ManualClock;
@@ -1082,7 +1087,7 @@ async fn gc_pressure_cooldown_starts_after_delayed_preflight_and_rechecks_usage(
         time::Duration,
     };
 
-    let (logs, _tracing) = gc_logs();
+    capture_gc_logs();
     for drops_below_threshold in [false, true] {
         let tmp = tempfile::tempdir().unwrap();
         let clock = Arc::new(ManualClock::new(1_750_000_000_000));
@@ -1106,7 +1111,7 @@ async fn gc_pressure_cooldown_starts_after_delayed_preflight_and_rechecks_usage(
                 }
             })),
         });
-        let kernel = KernelDaemon::start(config).await.unwrap();
+        let kernel = start_kernel(config).await.unwrap();
         let endpoint = kernel.endpoint();
         tokio::time::timeout(Duration::from_secs(5), preflight.recv())
             .await
@@ -1152,7 +1157,7 @@ async fn gc_pressure_cooldown_starts_after_delayed_preflight_and_rechecks_usage(
         }
         kernel.shutdown().await.unwrap();
     }
-    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    let logs = gc_logs();
     let line = logs
         .lines()
         .find(|line| line.contains("sources=startup,pressure") && line.contains("backlog=pressure"))
@@ -1160,30 +1165,42 @@ async fn gc_pressure_cooldown_starts_after_delayed_preflight_and_rechecks_usage(
     assert_gc_elapsed(line);
 }
 
-fn gc_logs() -> (
-    std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    tracing::dispatcher::DefaultGuard,
-) {
-    #[derive(Clone, Default)]
-    struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+thread_local! {
+    static GC_LOGS: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+}
+
+fn init_gc_logging() {
+    struct Capture;
     impl std::io::Write for Capture {
         fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(data);
+            GC_LOGS.with_borrow_mut(|logs| {
+                if let Some(logs) = logs {
+                    logs.extend_from_slice(data);
+                }
+            });
             Ok(data.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
     }
-    let capture = Capture::default();
-    let writer = capture.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .without_time()
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let guard = tracing::subscriber::set_default(subscriber);
-    (capture.0, guard)
+    // Install before any daemon starts so parallel tests share a stable callsite cache.
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(|| Capture)
+            .init();
+    });
+}
+
+fn capture_gc_logs() {
+    GC_LOGS.with_borrow_mut(|logs| *logs = Some(Vec::new()));
+}
+
+fn gc_logs() -> String {
+    GC_LOGS.with_borrow(|logs| String::from_utf8(logs.as_ref().unwrap().clone()).unwrap())
 }
 
 fn assert_gc_elapsed(line: &str) {
@@ -1196,13 +1213,13 @@ fn assert_gc_elapsed(line: &str) {
     );
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn gc_failed_physical_unlink_retries_the_pending_version() {
     use ipab_kernel::{GcTestHooks, StoreClockHook};
     use ipab_store::gc::ManualClock;
     use std::{fs, sync::Arc, time::Duration};
 
-    let (logs, _tracing) = gc_logs();
+    capture_gc_logs();
     let tmp = tempfile::tempdir().unwrap();
     let clock = Arc::new(ManualClock::new(1_750_000_000_000));
     let (completed, mut rounds) = tokio::sync::mpsc::unbounded_channel();
@@ -1216,7 +1233,7 @@ async fn gc_failed_physical_unlink_retries_the_pending_version() {
         store_hooks: None,
         before_pressure_check: None,
     });
-    let kernel = KernelDaemon::start(config).await.unwrap();
+    let kernel = start_kernel(config).await.unwrap();
     let endpoint = kernel.endpoint();
     gc_success(&mut rounds, "startup").await;
     let payload = "physical failure fixture";
@@ -1261,7 +1278,7 @@ async fn gc_failed_physical_unlink_retries_the_pending_version() {
     let report = gc_success(&mut rounds, "timer,retry").await;
     assert_eq!((report.swept_blocks, report.reclaimed_bytes), (1, bytes));
     assert!(!version.try_exists().unwrap());
-    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    let logs = gc_logs();
     let failure = logs
         .lines()
         .find(|line| line.contains("sources=timer ") && line.contains("retry_seconds=Some(60)"))
@@ -1279,7 +1296,7 @@ async fn gc_failed_physical_unlink_retries_the_pending_version() {
     let recovery = logs
         .lines()
         .find(|line| line.contains("sources=timer,retry") && line.contains("result=\"complete\""))
-        .expect("automatic recovery log");
+        .unwrap_or_else(|| panic!("missing automatic recovery log in:\n{logs}"));
     assert!(recovery.contains("swept=Some(1)"), "{recovery}");
     assert!(
         recovery.contains(&format!("bytes=Some({bytes})")),
@@ -1301,7 +1318,7 @@ async fn v2_http_snapshots_serialize_with_switches_and_replay_into_live() {
 
     for (route, list) in [("/v2/root/inspect", false), ("/v2/root/list", true)] {
         let tmp = tempfile::tempdir().unwrap();
-        let kernel = KernelDaemon::start(KernelConfig::new(tmp.path().join("wb")))
+        let kernel = start_kernel(KernelConfig::new(tmp.path().join("wb")))
             .await
             .unwrap();
         let endpoint = kernel.endpoint();
@@ -1450,7 +1467,7 @@ async fn v2_http_snapshots_serialize_with_switches_and_replay_into_live() {
 #[tokio::test]
 async fn v2_root_create_projects_initial_directory_and_graph_errors() {
     let tmp = tempfile::tempdir().unwrap();
-    let kernel = KernelDaemon::start(KernelConfig::new(tmp.path().join("wb")))
+    let kernel = start_kernel(KernelConfig::new(tmp.path().join("wb")))
         .await
         .unwrap();
     let store = kernel.content_store();
@@ -1557,7 +1574,7 @@ async fn v2_http_root_lane_is_distinct_from_the_global_slow_pool() {
         if expanded {
             config.max_slow_ops = 66;
         }
-        let kernel = KernelDaemon::start(config).await.unwrap();
+        let kernel = start_kernel(config).await.unwrap();
         let endpoint = kernel.endpoint().clone();
         let store = kernel.content_store();
         let raw = store.put_raw_block(b"lane test").unwrap().cid;
@@ -1624,7 +1641,7 @@ async fn v2_lease_renewal_never_shortens_and_expired_roots_are_not_visible() {
     let clock = Arc::new(ManualClock::new(1_750_000_000_000));
     let mut config = KernelConfig::new(tmp.path().join("wb"));
     config.store_clock = Some(StoreClockHook(clock.clone()));
-    let kernel = KernelDaemon::start(config).await.unwrap();
+    let kernel = start_kernel(config).await.unwrap();
     let endpoint = kernel.endpoint();
     for input in [
         r#"{"initialCid":null}"#,
@@ -1693,7 +1710,7 @@ async fn v2_concurrent_create_reports_root_limit_for_the_losing_request() {
             store.root_create(None, None).unwrap();
         }
     }
-    let kernel = KernelDaemon::start(KernelConfig::new(state)).await.unwrap();
+    let kernel = start_kernel(KernelConfig::new(state)).await.unwrap();
     let endpoint = kernel.endpoint();
     let create = || {
         request(
