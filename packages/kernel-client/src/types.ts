@@ -4,6 +4,7 @@ import type { Readable } from "node:stream";
 
 export type Cid = string;
 export type Id = string;
+export type RootId = "main" | Id;
 export type U64 = string;
 export type Time = string;
 export type BytesBase64Url = string;
@@ -22,23 +23,46 @@ export interface ImplementationInfo {
 }
 
 export interface KernelInfo {
-  headCid: Cid;
   cursor: Cursor;
-  abiVersion: SemVer;
+  abiVersion: "2.0.0";
   implementation: ImplementationInfo;
   deviceId: Id;
 }
 
-export interface Head {
+export interface Root {
+  rootId: RootId;
   headCid: Cid;
+  expiresAt: Time | null;
+}
+
+export interface RootSnapshot extends Root {
   cursor: Cursor;
 }
 
-export interface Target {
-  root: Cid | null;
-  path: Path;
+export interface RootListResponse {
+  roots: Root[];
+  cursor: Cursor;
 }
 
+export interface RootCreateRequest {
+  initialCid: Cid | null;
+  ttlMs: number | null;
+}
+
+export interface RootIdRequest { rootId: RootId }
+export interface RootRenewRequest extends RootIdRequest { ttlMs: number }
+
+export type Target =
+  | { rootId: RootId; path: Path; cid?: never }
+  | { cid: Cid; path: Path; rootId?: never };
+
+export interface GcReport {
+  generation: U64;
+  markedBlocks: U64;
+  sweptBlocks: U64;
+  reclaimedBytes: U64;
+  skippedNewBlocks: U64;
+}
 // ── Content Domain (ABI §4) ───────────────────────────────────────────────────
 
 export interface Manifest {
@@ -118,11 +142,13 @@ export interface ContentProbeRequest {
 }
 
 export interface ContentCommitRequest {
+  rootId: RootId;
   expectedHead: Cid | null;
   changes: Change[];
 }
 
 export interface ContentCommitResponse {
+  rootId: RootId;
   headCid: Cid;
   cursor: Cursor;
   previousHead: Cid;
@@ -331,6 +357,7 @@ export type EventName =
   | "events.checkpoint";
 
 export interface HeadChangedEvent {
+  rootId: RootId;
   previousHead: Cid;
   headCid: Cid;
 }
@@ -363,6 +390,35 @@ export type KernelSseEvent =
 export interface SubscribeEventsOptions {
   topics: readonly string[];
   sessions: readonly string[];
+  roots: readonly string[];
   lastEventId?: Cursor;
   signal?: AbortSignal;
+}
+
+export interface ControlOperations {
+  "kernel.ping": [Empty, Empty];
+  "kernel.inspect": [Empty, KernelInfo];
+  "root.create": [RootCreateRequest, RootSnapshot];
+  "root.inspect": [RootIdRequest, RootSnapshot];
+  "root.list": [Empty, RootListResponse];
+  "root.renew": [RootRenewRequest, RootSnapshot];
+  "root.delete": [RootIdRequest, Empty];
+  "content.inspect": [ContentInspectRequest, Inspection];
+  "content.list": [ContentListRequest, Page];
+  "content.commit": [ContentCommitRequest, ContentCommitResponse];
+  "content.probe": [ContentProbeRequest, Availability];
+  "gc.run": [Empty, GcReport];
+  "session.start": [SessionStartRequest, Snapshot];
+  "session.inspect": [SessionIdRequest, Snapshot];
+  "session.list": [Empty, SessionListResponse];
+  "session.stop": [SessionIdRequest, Snapshot];
+  "session.kill": [SessionIdRequest, Snapshot];
+  "session.request": [SessionRequestParams, Payload];
+  "session.notify": [SessionNotifyRequest, Empty];
+  "session.readLogs": [SessionReadLogsRequest, LogWindow];
+  "trust.inspect": [Empty, Authority];
+  "trust.install": [TrustInstallRequest, Authority];
+  "trust.evaluate": [TrustEvaluateRequest, Verdict];
+  "trust.apply": [TrustApplyRequest, TrustApplyResponse];
+  "trust.list": [TrustListRequest, Evidence];
 }

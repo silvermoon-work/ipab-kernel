@@ -1,30 +1,28 @@
-import { KernelProtocolError, parseStrictJson } from "./errors.js";
+import { KernelProtocolError } from "./errors.js";
 import type { KernelSseEvent } from "./types.js";
-import { validateEvent } from "./wire.js";
+import { encodeQueryValue } from "./range.js";
+import { decodeEvent, request } from "./v2.js";
 
 const MAX_FILTER_ENTRIES = 128;
 const MAX_LINE_BYTES = 256 * 1024;
 
 /**
- * Build and validate `topics=...&sessions=...` query string for `GET /v1/events` (§6).
+ * Build and validate the three ABI v2 SSE filters.
  */
 export function buildEventsQuery(
   topics: readonly string[],
-  sessions: readonly string[]
+  sessions: readonly string[],
+  roots: readonly string[]
 ): string {
-  if (topics.length === 0 || topics.length > MAX_FILTER_ENTRIES) {
-    throw new Error(`topics filter must contain 1..=${MAX_FILTER_ENTRIES} entries`);
-  }
-  if (sessions.length === 0 || sessions.length > MAX_FILTER_ENTRIES) {
-    throw new Error(`sessions filter must contain 1..=${MAX_FILTER_ENTRIES} entries`);
-  }
-  for (const t of topics) {
-    if (!t || /[,&=#]/.test(t)) throw new Error("Invalid topics filter entry");
-  }
-  for (const s of sessions) {
-    if (!s || /[,&=#]/.test(s)) throw new Error("Invalid sessions filter entry");
-  }
-  return `topics=${topics.join(",")}&sessions=${sessions.join(",")}`;
+  const query = Object.entries({ topics, sessions, roots }).map(([key, entries]) => {
+    if (!Array.isArray(entries) || entries.length < 1 || entries.length > MAX_FILTER_ENTRIES ||
+        [...entries].some((item) => typeof item !== "string" || item === "" || item.includes(","))) {
+      throw new KernelProtocolError(`Invalid ${key} filter`);
+    }
+    return `${key}=${encodeQueryValue(entries.join(","))}`;
+  }).join("&");
+  if (!request("GET", `/v2/events?${query}`).ok) throw new KernelProtocolError("Invalid SSE filters");
+  return query;
 }
 
 /**
@@ -155,8 +153,8 @@ export class SseFrameParser {
         `Invalid ABI SSE frame: requires id, event, and single-line JSON data`
       );
     }
-    const data = parseStrictJson(dataLines[0]!);
-    validateEvent(event, id, data);
-    return { id, event, data } as KernelSseEvent;
+    const frame = decodeEvent(id, event, dataLines[0]!);
+    if (!frame) throw new KernelProtocolError("Invalid ABI v2 SSE frame");
+    return frame;
   }
 }

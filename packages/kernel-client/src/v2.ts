@@ -1,5 +1,7 @@
 // Pure ABI 2.0.0 wire validation; not exported by the client entry point.
-import { ERROR_CODE_HTTP_STATUS, type ErrorCode } from "./errors.js";
+import { ERROR_CODE_HTTP_STATUS, ROOT_GC_ERRORS, isErrorCode, type ErrorCode } from "./error-codes.js";
+import type { Detail, Failure } from "./errors.js";
+import type { ControlOperations, EventName, KernelSseEvent, Receipt, Target } from "./types.js";
 import {
   MAX_CONTROL_REQUEST_BYTES, MAX_ERROR_RESPONSE_BYTES, MAX_JSON_SUCCESS_BYTES,
   parseStrictJson, StrictJsonError,
@@ -16,16 +18,13 @@ const controls = [
   "session.request", "session.notify", "session.readLogs", "trust.inspect", "trust.install",
   "trust.evaluate", "trust.apply", "trust.list",
 ] as const;
-type Control = (typeof controls)[number];
+export type Control = keyof ControlOperations;
 type Operation = Control | "content.file" | "content.car" | "content.uploadFile" | "content.uploadCar" | "events";
-const controlRoutes = new Map(controls.map((name) => [`/v2/${name.replace(".", "/")}`, name]));
+export const controlPath = (operation: Control): string => `/v2/${operation.replace(".", "/")}`;
+const controlRoutes = new Map(controls.map((name) => [controlPath(name), name]));
 
-export const newErrors = {
-  "root.notFound": 404,
-  "root.immutable": 409, "root.limit": 429, "root.busy": 429, "gc.disabled": 403, "gc.busy": 409,
-} as const;
-type NewCode = keyof typeof newErrors;
-type Rejection = { ok: false; status: number; code: ErrorCode | NewCode; allow?: string };
+export { ROOT_GC_ERRORS as newErrors };
+type Rejection = { ok: false; status: number; code: ErrorCode; allow?: string };
 const invalid: Rejection = { ok: false, status: 400, code: "protocol.invalidRequest" };
 const tooLarge: Rejection = { ok: false, status: 413, code: "protocol.tooLarge" };
 const invalidEnvelope = { ok: false, reason: "invalidEnvelope" } as const;
@@ -64,7 +63,7 @@ const uint = integer(0, 0xffffffff);
 const ttl = integer(1000, 900000);
 const u64: Check = (v) => text(v) && /^(?:0|[1-9]\d{0,19})(?![\s\S])/.test(v) && BigInt(v) <= 0xffffffffffffffffn;
 const id: Check = (v) => text(v) && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}(?![\s\S])/.test(v);
-const cursor: Check = (v) => text(v) && v[36] === ":" && id(v.slice(0, 36)) && u64(v.slice(37));
+export const cursor = (v: unknown): v is string => text(v) && v[36] === ":" && id(v.slice(0, 36)) && u64(v.slice(37));
 const time: Check = (v) => text(v) && v.length === 24 && Number.isFinite(Date.parse(v)) && new Date(v).toISOString() === v;
 const bytes: Check = (v) => text(v) && Buffer.from(v, "base64url").toString("base64url") === v;
 const keyId: Check = (v) => text(v) && v.length === 43 && bytes(v);
@@ -89,7 +88,7 @@ function cidCodec(v: unknown): number | undefined {
     return decoded[1];
   }
 }
-const cid: Check = (v) => [0x55, 0x70].includes(cidCodec(v) ?? -1);
+export const cid = (v: unknown): v is string => [0x55, 0x70].includes(cidCodec(v) ?? -1);
 const tid: Check = (v) => cidCodec(v) === 0x71;
 const segment: Check = (v) => text(v) && v.length > 0 && Buffer.byteLength(v) <= 255 &&
   v !== "." && v !== ".." && !/[\\/\p{Cc}]/u.test(v) && v.normalize("NFC") === v;
@@ -100,11 +99,9 @@ const path: Check = (v) => {
   return parts.length <= 256 && parts.every(segment);
 };
 const empty = closed({});
-export type Target = { rootId: string; path: string; cid?: never } |
-  { cid: string; path: string; rootId?: never };
 const rootTarget = closed({ rootId, path });
 const cidTarget = closed({ cid, path });
-const target = (v: unknown): v is Target => rootTarget(v) || cidTarget(v);
+export const target = (v: unknown): v is Target => rootTarget(v) || cidTarget(v);
 const condition = either(closed({ kind: is("any", "absent") }), closed({ kind: is("equal"), cid }));
 const change = either(closed({ kind: is("bind"), path, cid, expect: condition }),
   closed({ kind: is("remove"), path, expect: condition }));
@@ -162,6 +159,30 @@ const requests: Record<Control, Check> = {
   "trust.list": closed({ appCid: cid, deviceId: nullable(id), after: nullable(keyId), limit: integer(1, 16) }),
 };
 
+// Reject values JSON.stringify would drop, invoke, or silently coerce.
+export function jsonData(value: unknown, ancestors = new Set<object>()): boolean {
+  if (value === null || typeof value === "boolean" || typeof value === "string") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (typeof value !== "object" || ancestors.has(value)) return false;
+  const array = Array.isArray(value);
+  const proto = Object.getPrototypeOf(value);
+  if (array ? proto !== Array.prototype : proto !== Object.prototype && proto !== null) return false;
+  const descriptors = Object.getOwnPropertyDescriptors(value);
+  const keys = Reflect.ownKeys(descriptors);
+  if (array && keys.length !== value.length + 1) return false;
+  ancestors.add(value);
+  const valid = keys.every((key, index) => {
+    if (array && key === "length") return true;
+    if (typeof key !== "string" || (array && key !== String(index))) return false;
+    const descriptor = descriptors[key]!;
+    return descriptor.enumerable && "value" in descriptor && jsonData(descriptor.value, ancestors);
+  });
+  ancestors.delete(value);
+  return valid;
+}
+
+export const validControl = (op: Control, value: unknown): boolean => jsonData(value) && requests[op](value);
+
 function query(raw: string): Obj | undefined {
   // RFC 3986 query: pchar plus '/' and '?'; decodeURIComponent checks %HH and UTF-8.
   if (/[^A-Za-z0-9._~!$&'()*+,;=:@/?%-]/.test(raw)) return;
@@ -186,7 +207,7 @@ const exit = either(closed({ kind: is("code"), code: uint }), closed({ kind: is(
   closed({ kind: is("killed", "unknown") }));
 const state = either(closed({ kind: is("running", "stopping") }), closed({ kind: is("exited"), endedAt: time, exit }));
 const processInfo = closed({ sessionId: id, appCid: cid, argv, startedAt: time, state });
-const events: Record<string, Check> = {
+const events: Record<EventName, Check> = {
   "content.headChanged": (v) => closed(head)(v) && v.headCid !== v.previousHead,
   "session.stateChanged": processInfo,
   "session.message": closed({ sessionId: id, payload }),
@@ -195,6 +216,7 @@ const events: Record<string, Check> = {
   "trust.changed": closed({ revision: u64, epoch: u64, generation: u64 }),
   "events.checkpoint": empty,
 };
+const eventName = (name: string): name is EventName => Object.hasOwn(events, name);
 const topic: Check = (v) => text(v) && (Object.hasOwn(events, v) ||
   ["content.*", "session.*", "trust.*", "events.*"].includes(v));
 
@@ -271,7 +293,11 @@ const validPage: Check = (v) => {
   }
   return v.next === null || v.next === v.entries.at(-1)?.name;
 };
-const responses: Partial<Record<Operation, Check>> = {
+type Results = { [K in Control]: ControlOperations[K][1] } & {
+  "content.uploadFile": Receipt;
+  "content.uploadCar": Receipt;
+};
+const responses: Record<keyof Results, Check> = {
   "kernel.ping": empty,
   "kernel.inspect": closed({ abiVersion: is(ABI_VERSION), implementation: closed({ name: text, version: semver }), deviceId: id, cursor }),
   "root.create": (v) => obj(v) && rootSnapshot(v) && v.rootId !== "main",
@@ -295,17 +321,61 @@ const responses: Partial<Record<Operation, Check>> = {
   "trust.list": closed({ epoch: u64, records: many(signed), next: nullable(keyId), revision: u64 }),
 };
 
-export function success(operation: string, body: Body) {
+const responseOperation = (name: string): name is keyof Results => Object.hasOwn(responses, name);
+function validResult<K extends keyof Results>(operation: K, value: unknown): value is Results[K] {
+  return responses[operation](value);
+}
+export function success<K extends keyof Results>(operation: K, body: Body):
+  { ok: true; value: Results[K] } | typeof invalidEnvelope;
+export function success(operation: string, body: Body): { ok: true; value: unknown } | typeof invalidEnvelope;
+export function success(operation: string, body: Body): { ok: true; value: unknown } | typeof invalidEnvelope {
   const value = parse(body, MAX_JSON_SUCCESS_BYTES);
-  return Object.hasOwn(responses, operation) && responses[operation as Operation]?.(value)
+  return responseOperation(operation) && validResult(operation, value)
     ? { ok: true, value } : invalidEnvelope;
+}
+
+export function validExchange(operation: Control, input: unknown, output: unknown): boolean {
+  if (!obj(input) || !obj(output)) return false;
+  const resolved = () => target(input.target) && (input.target.cid === undefined || input.target.cid === output.rootCid) &&
+    (input.target.path !== "/" || output.rootCid === output.cid);
+  switch (operation) {
+    case "root.inspect":
+    case "root.renew":
+      return input.rootId === output.rootId;
+    case "root.create":
+      return (input.initialCid === null || input.initialCid === output.headCid) &&
+        (input.ttlMs === null) === (output.expiresAt === null);
+    case "content.commit":
+      return input.rootId === output.rootId &&
+        (input.expectedHead === null || input.expectedHead === output.previousHead);
+    case "content.probe":
+      return Array.isArray(input.cids) && Array.isArray(output.states) && input.cids.length === output.states.length;
+    case "content.list": {
+      const after = text(input.after) ? Buffer.from(input.after) : undefined;
+      return Array.isArray(output.entries) && typeof input.limit === "number" &&
+        output.entries.length <= input.limit && (output.next === null || output.entries.length === input.limit) &&
+        (!after || output.entries.every((entry) => Buffer.compare(Buffer.from(entry.name), after) > 0)) && resolved();
+    }
+    case "content.inspect":
+      return resolved();
+    default:
+      return true;
+  }
 }
 
 export function event(name: string, body: Body) {
   const value = parse(body, MAX_JSON_SUCCESS_BYTES);
-  return Object.hasOwn(events, name) && events[name]?.(value) ? { ok: true, value } : invalidEnvelope;
+  return eventName(name) && events[name](value) ? { ok: true, value } : invalidEnvelope;
 }
 
+function validFrame(frame: { id: string; event: EventName; data: unknown }): frame is KernelSseEvent {
+  return cursor(frame.id) && events[frame.event](frame.data);
+}
+export function decodeEvent(id: string, name: string, body: Body): KernelSseEvent | undefined {
+  if (!eventName(name)) return;
+  const frame = { id, event: name, data: parse(body, MAX_JSON_SUCCESS_BYTES) };
+  if (validFrame(frame)) return frame;
+}
 const details: Partial<Record<ErrorCode, Check>> = {
   "content.headConflict": closed({ kind: is("head"), actual: cid }),
   "content.pathConflict": closed({ kind: is("path"), index: uint, actual: nullable(cid) }),
@@ -317,18 +387,20 @@ const details: Partial<Record<ErrorCode, Check>> = {
 const field = nullable(closed({ kind: is("field"),
   pointer: (v) => text(v) && /^(?:\/(?:[^~]|~[01])*)?(?![\s\S])/.test(v) }));
 
-export function failure(status: number, body: Body) {
+function validDetail(code: ErrorCode, detail: unknown): detail is Detail | null {
+  return Object.hasOwn(ROOT_GC_ERRORS, code) ? detail === null : (details[code] ?? field)(detail);
+}
+
+export function failure(status: number, body: Body): { ok: true; status: number; value: Failure } | typeof invalidEnvelope {
   const value = parse(body, MAX_ERROR_RESPONSE_BYTES);
   if (!closed({ error: closed({ code: text, message: text, detail: () => true }) })(value) || !obj(value.error)) {
     return invalidEnvelope;
   }
-  const { code, detail } = value.error;
-  if (!text(code)) return invalidEnvelope;
-  if (Object.hasOwn(newErrors, code)) {
-    if (newErrors[code as NewCode] !== status || detail !== null) return invalidEnvelope;
-  } else if (!Object.hasOwn(ERROR_CODE_HTTP_STATUS, code) || ERROR_CODE_HTTP_STATUS[code as ErrorCode] !== status ||
-      !(details[code as ErrorCode] ?? field)(detail)) return invalidEnvelope;
-  return { ok: true, status, value };
+  const { code, message, detail } = value.error;
+  if (!isErrorCode(code) || !text(message) || ERROR_CODE_HTTP_STATUS[code] !== status || !validDetail(code, detail)) {
+    return invalidEnvelope;
+  }
+  return { ok: true, status, value: { error: { code, message, detail } } };
 }
 
 export function delivers(params: unknown, name: string, data: unknown): boolean {

@@ -1,7 +1,8 @@
 use ipab_protocol::v2::{self, RootError};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -21,19 +22,17 @@ struct Vector {
 
 #[test]
 fn shared_abi_v2() {
-    let suite: Suite = serde_json::from_str(include_str!(
-        "../../../spec/golden-vectors/kernel-abi-2.0.json"
-    ))
-    .unwrap();
+    let bytes = include_bytes!("../../../spec/golden-vectors/kernel-abi-2.0.json");
+    let suite: Suite = serde_json::from_slice(bytes).unwrap();
     assert_eq!(suite.abi_version, "2.0.0");
     let mut ids = BTreeSet::new();
-    let mut kinds = BTreeSet::new();
+    let mut kinds = BTreeMap::new();
     let mut errors = BTreeSet::new();
     let mut decisions = BTreeSet::new();
     let mut mismatches = Vec::new();
     for vector in &suite.vectors {
         assert!(!vector.id.is_empty() && ids.insert(&vector.id));
-        kinds.insert(vector.kind.as_str());
+        *kinds.entry(vector.kind.as_str()).or_insert(0) += 1;
         let actual = evaluate(&vector.kind, &vector.input);
         if actual != vector.expected {
             mismatches.push(format!(
@@ -55,7 +54,15 @@ fn shared_abi_v2() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
     assert_eq!(
         kinds,
-        BTreeSet::from(["decision", "event", "failure", "filter", "request", "route", "success"])
+        BTreeMap::from([
+            ("decision", 27),
+            ("event", 5),
+            ("failure", 53),
+            ("filter", 13),
+            ("request", 188),
+            ("route", 61),
+            ("success", 117),
+        ])
     );
     for error in [
         v2::ROOT_NOT_FOUND,
@@ -71,7 +78,15 @@ fn shared_abi_v2() {
             error.code
         );
     }
-    eprintln!("kernel-abi-2.0.json: {} vectors", ids.len());
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    assert_eq!(
+        digest,
+        "513eb9e6698a4b5b09d807f06d4f715874b155df4e11c7fb9c83a31df8c2295b"
+    );
+    eprintln!(
+        "kernel-abi-2.0.json: {} vectors {kinds:?} sha256={digest}",
+        ids.len()
+    );
 }
 
 fn evaluate(kind: &str, input: &Value) -> Value {

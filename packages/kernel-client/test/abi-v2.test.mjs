@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { isDeepStrictEqual } from "node:util";
 import * as v2 from "../dist/v2.js";
 
 const file = new URL("../../../spec/golden-vectors/kernel-abi-2.0.json", import.meta.url);
-const suite = JSON.parse(readFileSync(file, "utf8"));
+const bytes = readFileSync(file);
+const suite = JSON.parse(bytes.toString("utf8"));
 
 test("shared ABI v2 vectors", () => {
   assert.deepEqual(Object.keys(suite).sort(), ["abiVersion", "vectors"]);
   assert.equal(suite.abiVersion, "2.0.0");
   const ids = new Set();
-  const kinds = new Set();
+  const kinds = new Map();
   const errors = new Set();
   const decisions = new Set();
   const mismatches = [];
@@ -19,7 +21,7 @@ test("shared ABI v2 vectors", () => {
     assert.deepEqual(extra, {});
     assert.ok(typeof id === "string" && id.length > 0 && !ids.has(id));
     ids.add(id);
-    kinds.add(kind);
+    kinds.set(kind, (kinds.get(kind) ?? 0) + 1);
     const actual = evaluate(kind, input);
     if (!isDeepStrictEqual(actual, expected)) {
       mismatches.push(`${id}: actual ${JSON.stringify(actual)}; expected ${JSON.stringify(expected)}`);
@@ -28,11 +30,14 @@ test("shared ABI v2 vectors", () => {
     if (kind === "decision" && !actual.ok) decisions.add(actual.code);
   }
   assert.equal(mismatches.length, 0, mismatches.join("\n"));
-  assert.deepEqual([...kinds].sort(), ["decision", "event", "failure", "filter", "request", "route", "success"]);
+  const counts = Object.fromEntries(kinds);
+  assert.deepEqual(counts, { decision: 27, event: 5, failure: 53, filter: 13, request: 188, route: 61, success: 117 });
   for (const code of Object.keys(v2.newErrors)) {
     assert.ok(errors.has(code) && decisions.has(code), code);
   }
-  console.log(`kernel-abi-2.0.json: ${ids.size} vectors`);
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  assert.equal(digest, "513eb9e6698a4b5b09d807f06d4f715874b155df4e11c7fb9c83a31df8c2295b");
+  console.log(`kernel-abi-2.0.json: ${ids.size} vectors ${JSON.stringify(counts)} sha256=${digest}`);
 });
 
 function evaluate(kind, input) {

@@ -663,6 +663,170 @@ async fn gc_success(
 }
 
 #[tokio::test]
+async fn sdk_gc_busy_and_physical_reclaim_over_native_ipc() {
+    use ipab_kernel::{GcTestHooks, StoreClockHook};
+    use ipab_store::gc::{GcHooks, ManualClock};
+    use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
+    use tokio::{process::Command, sync::mpsc, time::timeout};
+
+    struct Gate {
+        entered: mpsc::UnboundedSender<()>,
+        release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl GcHooks for Gate {
+        fn on_before_sweep_batch(&self, _: u64, index: usize) {
+            if index == 0 {
+                self.entered.send(()).unwrap();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+        }
+    }
+    fn snapshot(dir: &Path) -> BTreeMap<std::path::PathBuf, u64> {
+        fs::read_dir(dir)
+            .unwrap()
+            .flat_map(|bucket| fs::read_dir(bucket.unwrap().path()).unwrap())
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.path(), entry.metadata().unwrap().len())
+            })
+            .collect()
+    }
+    fn node(endpoint: &Endpoint, mode: &str) -> Command {
+        let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/kernel-client/test/gc-native.mjs");
+        let mut command = Command::new("node");
+        command
+            .arg(script)
+            .arg(endpoint.as_endpoint_string())
+            .arg(mode)
+            .kill_on_drop(true);
+        command
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("wb");
+    let blocks = state.join("content").join("blocks");
+    let clock = Arc::new(ManualClock::new(1_750_000_000_000));
+    let (_time, elapsed) = tokio::sync::watch::channel(Duration::ZERO);
+    let (release, gate) = std::sync::mpsc::channel();
+    let (entered, mut at_gate) = mpsc::unbounded_channel();
+    let (completed, mut rounds) = mpsc::unbounded_channel();
+    let mut config = KernelConfig::new(&state);
+    config.allow_manual_gc = true;
+    config.store_clock = Some(StoreClockHook(clock.clone()));
+    config.gc_test_hooks = Some(GcTestHooks {
+        elapsed,
+        completed,
+        before_pressure_check: None,
+        store_hooks: Some(Arc::new(Gate {
+            entered,
+            release: std::sync::Mutex::new(gate),
+        })),
+    });
+    let kernel = start_kernel(config).await.unwrap();
+    let endpoint = kernel.endpoint();
+    timeout(Duration::from_secs(10), at_gate.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    release.send(()).unwrap();
+    gc_success(&mut rounds, "startup").await;
+
+    let orphan = upload(endpoint, "SDK GC orphan").await;
+    let live = upload(endpoint, "SDK GC live").await;
+    let (status, root) = request(
+        endpoint,
+        "POST",
+        "/v2/root/create",
+        r#"{"initialCid":null,"ttlMs":null}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    bind(endpoint, &root["rootId"], "/orphan", &orphan).await;
+    bind(endpoint, &json!("main"), "/live", &live).await;
+    let removal = json!({"rootId":root["rootId"],"expectedHead":null,"changes":[
+        {"kind":"remove","path":"/orphan","expect":{"kind":"any"}}
+    ]});
+    assert_eq!(
+        request(endpoint, "POST", "/v2/content/commit", &removal.to_string())
+            .await
+            .0,
+        200
+    );
+    let before = snapshot(&blocks);
+    clock.advance(Duration::from_secs(3601));
+
+    let child = node(endpoint, "reclaim")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(10), at_gate.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let busy = timeout(Duration::from_secs(10), node(endpoint, "busy").output()).await;
+    release.send(()).unwrap();
+    let busy = busy.unwrap().unwrap();
+    assert!(
+        busy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&busy.stderr)
+    );
+    let result = timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let after = snapshot(&blocks);
+    let deleted: Vec<_> = before
+        .iter()
+        .filter(|(path, _)| !after.contains_key(*path))
+        .collect();
+    assert!(deleted
+        .iter()
+        .any(|(path, _)| path.to_string_lossy().contains(orphan.as_str())));
+    assert_eq!(report["sweptBlocks"], deleted.len().to_string());
+    assert_eq!(
+        report["reclaimedBytes"],
+        deleted
+            .iter()
+            .map(|(_, size)| **size)
+            .sum::<u64>()
+            .to_string()
+    );
+    assert_eq!(
+        file(
+            endpoint,
+            &format!("/v2/content/file?cid={orphan}&path=%2F"),
+            "GET",
+            ""
+        )
+        .await
+        .0,
+        404
+    );
+    let (status, body) = file(
+        endpoint,
+        "/v2/content/file?rootId=main&path=%2Flive",
+        "GET",
+        "",
+    )
+    .await;
+    assert_eq!((status, body.as_slice()), (200, b"SDK GC live".as_slice()));
+    kernel.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn gc_busy_precedes_slow_budget_and_disconnected_manual_round_drains() {
     use ipab_kernel::GcTestHooks;
     use ipab_store::gc::GcHooks;

@@ -1,7 +1,7 @@
 {
   "name": "@ipab/kernel-client",
-  "version": "0.3.1-rc.1",
-  "description": "Zero-dependency TypeScript SDK client for the IPAB 1.0.0 local microkernel ABI",
+  "version": "0.4.0-rc.1",
+  "description": "Zero-dependency TypeScript SDK client for the IPAB 2.0.0 local microkernel ABI",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -20,7 +20,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.public-test.json"
   },
   "repository": {
     "type": "git",

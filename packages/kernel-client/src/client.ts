@@ -1,19 +1,19 @@
 import http, { type IncomingMessage } from "node:http";
+import path from "node:path";
 import { Readable } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import { deriveEndpoint } from "./endpoint.js";
 import {
   KernelProtocolError,
   parseFailureEnvelope,
-  parseStrictJson,
 } from "./errors.js";
 import {
-  MAX_CONTROL_REQUEST_BYTES,
   MAX_ERROR_RESPONSE_BYTES,
   MAX_JSON_SUCCESS_BYTES,
 } from "./json.js";
 import { buildTargetQuery, formatRangeHeader } from "./range.js";
 import { SseFrameParser, buildEventsQuery } from "./sse.js";
-import { validateSuccess } from "./wire.js";
+import { cid, controlPath, cursor, delivers, request, success, validControl, validExchange, type Control } from "./v2.js";
 import type {
   Authority,
   Availability,
@@ -22,12 +22,14 @@ import type {
   ContentInspectRequest,
   ContentListRequest,
   ContentProbeRequest,
+  ControlOperations,
   DownloadCarOptions,
   DownloadCarResult,
   DownloadFileOptions,
   DownloadFileResult,
   Empty,
   Evidence,
+  GcReport,
   Inspection,
   KernelInfo,
   KernelSseEvent,
@@ -35,6 +37,11 @@ import type {
   Page,
   Payload,
   Receipt,
+  RootCreateRequest,
+  RootIdRequest,
+  RootListResponse,
+  RootRenewRequest,
+  RootSnapshot,
   SessionIdRequest,
   SessionListResponse,
   SessionNotifyRequest,
@@ -64,6 +71,15 @@ export interface CallOptions {
   signal?: AbortSignal;
 }
 
+interface IpcRequest {
+  method: string;
+  path: string;
+  headers: http.OutgoingHttpHeaders;
+  signal?: AbortSignal;
+}
+
+class PipeBusyBeforeConnect extends Error {}
+
 function headerStr(headers: http.IncomingHttpHeaders, name: string): string | undefined {
   const val = headers[name.toLowerCase()];
   if (typeof val === "string") return val;
@@ -76,6 +92,23 @@ function mediaTypeMatches(contentType: string | undefined, expected: string): bo
   const base = contentType.split(";")[0]?.trim().toLowerCase();
   const expectedBase = expected.split(";")[0]?.trim().toLowerCase();
   return base === expectedBase;
+}
+
+function matchesTarget(fixed: string | undefined, path: string, root: string, node: string): boolean {
+  return (fixed === undefined || fixed === root) && (path !== "/" || root === node);
+}
+
+function matchesRange(sent: unknown, returned: RegExpExecArray): boolean {
+  const expected = typeof sent === "string" && /^bytes=(\d*)-(\d*)$/i.exec(sent.trim());
+  if (!expected || (!expected[1] && !expected[2])) return false;
+  const start = BigInt(returned[1]!);
+  const end = BigInt(returned[2]!);
+  const size = BigInt(returned[3]!);
+  const min = (a: bigint, b: bigint) => a < b ? a : b;
+  if (!expected[1]) return BigInt(expected[2]!) > 0n && end === size - 1n &&
+    start === size - min(size, BigInt(expected[2]!));
+  return start === BigInt(expected[1]) &&
+    end === (expected[2] ? min(BigInt(expected[2]), size - 1n) : size - 1n);
 }
 
 async function readBoundedBuffer(res: IncomingMessage, maxBytes: number): Promise<Buffer> {
@@ -93,11 +126,55 @@ async function readBoundedBuffer(res: IncomingMessage, maxBytes: number): Promis
     }
     chunks.push(buf);
   }
+  if (!res.complete || res.rawTrailers.length) throw new KernelProtocolError("Incomplete or trailed HTTP response", res.statusCode);
   return Buffer.concat(chunks, total);
 }
 
+async function failResponse(res: IncomingMessage): Promise<never> {
+  if (!mediaTypeMatches(res.headers["content-type"], MEDIA_TYPE_JSON)) {
+    res.destroy();
+    throw new KernelProtocolError("Expected JSON Failure response", res.statusCode);
+  }
+  throw parseFailureEnvelope(await readBoundedBuffer(res, MAX_ERROR_RESPONSE_BYTES), res.statusCode ?? 0, res.headers);
+}
+
+async function readJsonResponse(res: IncomingMessage): Promise<Buffer> {
+  if (res.statusCode !== 200) return failResponse(res);
+  if (!mediaTypeMatches(res.headers["content-type"], MEDIA_TYPE_JSON)) {
+    res.destroy();
+    throw new KernelProtocolError("Expected JSON success response", res.statusCode);
+  }
+  return readBoundedBuffer(res, MAX_JSON_SUCCESS_BYTES);
+}
+
+function validateFraming(res: IncomingMessage): boolean {
+  const headers = res.headersDistinct;
+  for (const key of ["content-length", "transfer-encoding", "content-type", "etag",
+    "accept-ranges", "content-range", "ipab-root-cid", "ipab-node-cid", "allow"]) {
+    if ((headers[key]?.length ?? 0) > 1) return false;
+  }
+  return !headers.trailer && (headers["transfer-encoding"]
+    ? res.headers["transfer-encoding"]?.toLowerCase() === "chunked" && !headers["content-length"]
+    : !!headers["content-length"]);
+}
+
+function completedStream(res: IncomingMessage): Readable {
+  const stream = Readable.from((async function* () {
+    try {
+      yield* res;
+      if (!res.complete || res.rawTrailers.length) throw new KernelProtocolError("Incomplete or trailed HTTP response", res.statusCode);
+    } finally {
+      res.destroy();
+    }
+  })(), { objectMode: false });
+  res.on("error", (error) => stream.destroy(error));
+  stream.on("error", () => {});
+  stream.once("close", () => res.destroy());
+  return stream;
+}
+
 /**
- * Zero-dependency local IPC HTTP/1.1 client for the IPAB 1.0.0 microkernel ABI.
+ * Zero-dependency local IPC HTTP/1.1 client for the IPAB 2.0.0 microkernel ABI.
  */
 export class KernelClient {
   readonly endpoint: string;
@@ -106,6 +183,16 @@ export class KernelClient {
     ping: (options?: CallOptions) => Promise<Empty>;
     inspect: (options?: CallOptions) => Promise<KernelInfo>;
   };
+
+  readonly root: {
+    create: (req: RootCreateRequest, options?: CallOptions) => Promise<RootSnapshot>;
+    inspect: (req: RootIdRequest, options?: CallOptions) => Promise<RootSnapshot>;
+    list: (options?: CallOptions) => Promise<RootListResponse>;
+    renew: (req: RootRenewRequest, options?: CallOptions) => Promise<RootSnapshot>;
+    delete: (req: RootIdRequest, options?: CallOptions) => Promise<Empty>;
+  };
+
+  readonly gc: { run: (req?: Empty, options?: CallOptions) => Promise<GcReport> };
 
   readonly content: {
     inspect: (req: ContentInspectRequest, options?: CallOptions) => Promise<Inspection>;
@@ -141,51 +228,64 @@ export class KernelClient {
     } else {
       throw new Error("KernelClient requires either { stateDir } or { endpoint }");
     }
+    if (this.endpoint.includes("\0") || (process.platform === "win32"
+      ? !/^\\\\\.\\pipe\\[^\\/:]+$/i.test(this.endpoint)
+      : !path.isAbsolute(this.endpoint))) {
+      throw new KernelProtocolError("Expected a native local IPC endpoint");
+    }
 
     this.kernel = {
-      ping: (opts) => this.postControl<Empty>("/v1/kernel/ping", {}, opts),
-      inspect: (opts) => this.postControl<KernelInfo>("/v1/kernel/inspect", {}, opts),
+      ping: (opts) => this.postControl("kernel.ping", {}, opts),
+      inspect: (opts) => this.postControl("kernel.inspect", {}, opts),
     };
 
+    this.root = {
+      create: (req, opts) => this.postControl("root.create", req, opts),
+      inspect: (req, opts) => this.postControl("root.inspect", req, opts),
+      list: (opts) => this.postControl("root.list", {}, opts),
+      renew: (req, opts) => this.postControl("root.renew", req, opts),
+      delete: (req, opts) => this.postControl("root.delete", req, opts),
+    };
+
+    this.gc = { run: (req = {}, opts) => this.postControl("gc.run", req, opts) };
+
     this.content = {
-      inspect: (req, opts) => this.postControl<Inspection>("/v1/content/inspect", req, opts),
-      list: (req, opts) => this.postControl<Page>("/v1/content/list", req, opts),
-      probe: (req, opts) => this.postControl<Availability>("/v1/content/probe", req, opts),
-      commit: (req, opts) =>
-        this.postControl<ContentCommitResponse>("/v1/content/commit", req, opts),
+      inspect: (req, opts) => this.postControl("content.inspect", req, opts),
+      list: (req, opts) => this.postControl("content.list", req, opts),
+      probe: (req, opts) => this.postControl("content.probe", req, opts),
+      commit: (req, opts) => this.postControl("content.commit", req, opts),
     };
 
     this.session = {
-      start: (req, opts) => this.postControl<Snapshot>("/v1/session/start", req, opts),
-      inspect: (req, opts) => this.postControl<Snapshot>("/v1/session/inspect", req, opts),
-      list: (opts) => this.postControl<SessionListResponse>("/v1/session/list", {}, opts),
-      stop: (req, opts) => this.postControl<Snapshot>("/v1/session/stop", req, opts),
-      kill: (req, opts) => this.postControl<Snapshot>("/v1/session/kill", req, opts),
-      request: (req, opts) => this.postControl<Payload>("/v1/session/request", req, opts),
-      notify: (req, opts) => this.postControl<Empty>("/v1/session/notify", req, opts),
-      readLogs: (req, opts) => this.postControl<LogWindow>("/v1/session/readLogs", req, opts),
+      start: (req, opts) => this.postControl("session.start", req, opts),
+      inspect: (req, opts) => this.postControl("session.inspect", req, opts),
+      list: (opts) => this.postControl("session.list", {}, opts),
+      stop: (req, opts) => this.postControl("session.stop", req, opts),
+      kill: (req, opts) => this.postControl("session.kill", req, opts),
+      request: (req, opts) => this.postControl("session.request", req, opts),
+      notify: (req, opts) => this.postControl("session.notify", req, opts),
+      readLogs: (req, opts) => this.postControl("session.readLogs", req, opts),
     };
 
     this.trust = {
-      inspect: (opts) => this.postControl<Authority>("/v1/trust/inspect", {}, opts),
-      install: (req, opts) => this.postControl<Authority>("/v1/trust/install", req, opts),
-      evaluate: (req, opts) => this.postControl<Verdict>("/v1/trust/evaluate", req, opts),
-      apply: (req, opts) => this.postControl<TrustApplyResponse>("/v1/trust/apply", req, opts),
-      list: (req, opts) => this.postControl<Evidence>("/v1/trust/list", req, opts),
+      inspect: (opts) => this.postControl("trust.inspect", {}, opts),
+      install: (req, opts) => this.postControl("trust.install", req, opts),
+      evaluate: (req, opts) => this.postControl("trust.evaluate", req, opts),
+      apply: (req, opts) => this.postControl("trust.apply", req, opts),
+      list: (req, opts) => this.postControl("trust.list", req, opts),
     };
   }
 
-  private async postControl<T>(
-    routePath: string,
-    body: unknown,
+  private async postControl<K extends Control>(
+    operation: K,
+    body: ControlOperations[K][0],
     options?: CallOptions
-  ): Promise<T> {
+  ): Promise<ControlOperations[K][1]> {
+    const routePath = controlPath(operation);
+    if (!validControl(operation, body)) throw new KernelProtocolError(`Invalid ${operation} request`);
     const jsonBytes = Buffer.from(JSON.stringify(body), "utf8");
-    if (jsonBytes.length > MAX_CONTROL_REQUEST_BYTES) {
-      throw new KernelProtocolError(
-        `Control request body exceeds 2 MiB limit (${jsonBytes.length} bytes)`
-      );
-    }
+    const encoded = request("POST", routePath, jsonBytes);
+    if (!encoded.ok || !("params" in encoded)) throw new KernelProtocolError(`Invalid encoded ${operation} request`);
 
     const res = await this.sendRequest(
       {
@@ -202,43 +302,35 @@ export class KernelClient {
       jsonBytes
     );
 
-    const status = res.statusCode ?? 0;
-    if (status !== 200) {
-      const errBuf = await readBoundedBuffer(res, MAX_ERROR_RESPONSE_BYTES);
-      throw parseFailureEnvelope(errBuf, status, res.headers);
+    const parsed = success(operation, await readJsonResponse(res));
+    if (!parsed.ok || !validExchange(operation, encoded.params, parsed.value)) {
+      throw new KernelProtocolError(`Invalid ${operation} response`, res.statusCode);
     }
-
-    const ct = headerStr(res.headers, "content-type");
-    if (!mediaTypeMatches(ct, MEDIA_TYPE_JSON)) {
-      res.destroy();
-      throw new KernelProtocolError(`Unexpected response Content-Type: "${ct ?? ""}"`, status);
-    }
-
-    const raw = await readBoundedBuffer(res, MAX_JSON_SUCCESS_BYTES);
-    return validateSuccess<T>(routePath, parseStrictJson(raw, MAX_JSON_SUCCESS_BYTES));
+    return parsed.value;
   }
 
   /**
-   * Stream a raw file upload (`POST /v1/content/file`) with backpressure and return its `Receipt`.
+   * Stream a raw file upload with backpressure and return its receipt.
    */
   async uploadFile(
     source: Readable | Buffer | Uint8Array,
     options?: CallOptions
   ): Promise<Receipt> {
-    return this.uploadStream("/v1/content/file", MEDIA_TYPE_OCTET_STREAM, source, options);
+    return this.uploadStream("content.uploadFile", "/v2/content/file", MEDIA_TYPE_OCTET_STREAM, source, options);
   }
 
   /**
-   * Stream a CARv1 archive upload (`POST /v1/content/car`) with backpressure and return its `Receipt`.
+   * Stream a CARv1 archive upload with backpressure and return its receipt.
    */
   async uploadCar(
     source: Readable | Buffer | Uint8Array,
     options?: CallOptions
   ): Promise<Receipt> {
-    return this.uploadStream("/v1/content/car", MEDIA_TYPE_CAR_V1, source, options);
+    return this.uploadStream("content.uploadCar", "/v2/content/car", MEDIA_TYPE_CAR_V1, source, options);
   }
 
   private async uploadStream(
+    operation: "content.uploadFile" | "content.uploadCar",
     routePath: string,
     contentType: string,
     source: Readable | Buffer | Uint8Array,
@@ -266,46 +358,40 @@ export class KernelClient {
       source
     );
 
-    const status = res.statusCode ?? 0;
-    if (status !== 200) {
-      const errBuf = await readBoundedBuffer(res, MAX_ERROR_RESPONSE_BYTES);
-      throw parseFailureEnvelope(errBuf, status, res.headers);
-    }
-
-    const ct = headerStr(res.headers, "content-type");
-    if (!mediaTypeMatches(ct, MEDIA_TYPE_JSON)) {
-      res.destroy();
-      throw new KernelProtocolError(`Unexpected upload response Content-Type: "${ct ?? ""}"`, status);
-    }
-
-    const raw = await readBoundedBuffer(res, MAX_JSON_SUCCESS_BYTES);
-    return validateSuccess<Receipt>(routePath, parseStrictJson(raw, MAX_JSON_SUCCESS_BYTES));
+    const parsed = success(operation, await readJsonResponse(res));
+    if (!parsed.ok) throw new KernelProtocolError("Invalid upload receipt", res.statusCode);
+    return parsed.value;
   }
 
   /**
-   * Stream a file or raw-block download (`GET /v1/content/file`), supporting HTTP `Range` (200/206/416/400).
+   * Stream a file or raw-block download, supporting HTTP single ranges.
    */
   async downloadFile(options: DownloadFileOptions): Promise<DownloadFileResult> {
-    const query = buildTargetQuery(options.target);
+    const { target, range: requestedRange, signal } = options;
+    const query = buildTargetQuery(target);
+    const { cid: fixed, path: requestedPath } = target;
     const headers: http.OutgoingHttpHeaders = {
       Host: "localhost",
       Connection: "close",
     };
-    if (options.range !== undefined) {
-      headers["Range"] = formatRangeHeader(options.range);
+    if (requestedRange !== undefined) {
+      headers["Range"] = formatRangeHeader(requestedRange);
     }
 
     const res = await this.sendRequest({
       method: "GET",
-      path: `/v1/content/file?${query}`,
+      path: `/v2/content/file?${query}`,
       headers,
-      signal: options.signal,
+      signal,
     });
 
     const status = res.statusCode ?? 0;
     if (status !== 200 && status !== 206) {
-      const errBuf = await readBoundedBuffer(res, MAX_ERROR_RESPONSE_BYTES);
-      throw parseFailureEnvelope(errBuf, status, res.headers);
+      if (status === 416 && !/^bytes \*\/(?:0|[1-9]\d*)$/.test(res.headers["content-range"] ?? "")) {
+        res.destroy();
+        throw new KernelProtocolError("Missing or invalid unsatisfied Content-Range", status);
+      }
+      return failResponse(res);
     }
 
     const rootCid = headerStr(res.headers, "ipab-root-cid");
@@ -317,11 +403,13 @@ export class KernelClient {
     const contentRange = headerStr(res.headers, "content-range") ?? null;
 
     const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(contentRange ?? "");
-    if (!rootCid || !nodeCid || !Number.isSafeInteger(contentLength) ||
+    if (!cid(rootCid) || !cid(nodeCid) || !matchesTarget(fixed, requestedPath, rootCid, nodeCid) ||
+        !clRaw || !/^\d+$/.test(clRaw) || !Number.isSafeInteger(contentLength) ||
         !mediaTypeMatches(res.headers["content-type"], MEDIA_TYPE_OCTET_STREAM) ||
         etag !== `"${nodeCid}"` || acceptRanges !== "bytes" ||
-        (status === 200 ? options.range !== undefined || contentRange !== null :
-          options.range === undefined || !range || contentLength === 0 ||
+        (status === 200 ? requestedRange !== undefined || contentRange !== null :
+          requestedRange === undefined || !range || contentLength === 0 ||
+          !matchesRange(headers["Range"], range) ||
           BigInt(range[2]!) - BigInt(range[1]!) + 1n !== BigInt(contentLength) ||
           BigInt(range[2]!) >= BigInt(range[3]!))) {
       res.destroy();
@@ -336,34 +424,35 @@ export class KernelClient {
       acceptRanges,
       contentLength,
       contentRange,
-      stream: res,
+      stream: completedStream(res),
     };
   }
 
   /**
-   * Stream a CARv1 export (`GET /v1/content/car`).
+   * Stream a complete CARv1 export.
    */
   async downloadCar(options: DownloadCarOptions): Promise<DownloadCarResult> {
-    const query = buildTargetQuery(options.target);
+    const { target, signal } = options;
+    const query = buildTargetQuery(target);
+    const { cid: fixed, path: requestedPath } = target;
     const res = await this.sendRequest({
       method: "GET",
-      path: `/v1/content/car?${query}`,
+      path: `/v2/content/car?${query}`,
       headers: {
         Host: "localhost",
         Connection: "close",
       },
-      signal: options.signal,
+      signal,
     });
 
     const status = res.statusCode ?? 0;
     if (status !== 200) {
-      const errBuf = await readBoundedBuffer(res, MAX_ERROR_RESPONSE_BYTES);
-      throw parseFailureEnvelope(errBuf, status, res.headers);
+      return failResponse(res);
     }
 
     const rootCid = headerStr(res.headers, "ipab-root-cid");
     const nodeCid = headerStr(res.headers, "ipab-node-cid");
-    if (!rootCid || !nodeCid ||
+    if (!cid(rootCid) || !cid(nodeCid) || !matchesTarget(fixed, requestedPath, rootCid, nodeCid) ||
         !/^application\/vnd\.ipld\.car\s*;\s*version=1$/i.test(res.headers["content-type"] ?? "") ||
         res.headers["transfer-encoding"] !== "chunked") {
       res.destroy();
@@ -373,74 +462,76 @@ export class KernelClient {
     return {
       rootCid,
       nodeCid,
-      stream: res,
+      stream: completedStream(res),
     };
   }
 
   /**
-   * Subscribe to the local SSE event plane (`GET /v1/events`).
+   * Subscribe to the local v2 SSE event plane.
    * - Validates HTTP status before opening stream: `409 events.invalidCursor` or `400` throws `KernelApiError` immediately.
    * - Supports `Last-Event-ID` resume and `events.checkpoint` safe-watermark `id`.
    * - Cleanly tears down the underlying IPC socket on `AbortSignal` or consumer break.
    */
   async *subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<KernelSseEvent> {
-    const query = buildEventsQuery(options.topics, options.sessions);
+    const path = `/v2/events?${buildEventsQuery(options.topics, options.sessions, options.roots)}`;
+    const filters = request("GET", path);
+    if (!filters.ok || !("params" in filters)) throw new KernelProtocolError("Invalid SSE filters");
     const headers: http.OutgoingHttpHeaders = {
       Host: "localhost",
       Accept: MEDIA_TYPE_SSE,
       Connection: "close",
     };
-    if (options.lastEventId !== undefined) {
-      headers["Last-Event-ID"] = options.lastEventId;
+    const lastEventId = options.lastEventId;
+    if (lastEventId !== undefined) {
+      if (!cursor(lastEventId)) throw new KernelProtocolError("Invalid Last-Event-ID");
+      headers["Last-Event-ID"] = lastEventId;
     }
 
     const res = await this.sendRequest({
       method: "GET",
-      path: `/v1/events?${query}`,
+      path,
       headers,
       signal: options.signal,
     });
 
     const status = res.statusCode ?? 0;
     if (status !== 200) {
-      const errBuf = await readBoundedBuffer(res, MAX_ERROR_RESPONSE_BYTES);
-      throw parseFailureEnvelope(errBuf, status, res.headers);
+      return failResponse(res);
     }
 
     const ct = headerStr(res.headers, "content-type");
-    if (!mediaTypeMatches(ct, MEDIA_TYPE_SSE)) {
+    if (!mediaTypeMatches(ct, MEDIA_TYPE_SSE) || res.headers["transfer-encoding"] !== "chunked") {
       res.destroy();
       throw new KernelProtocolError(`Unexpected SSE Content-Type: "${ct ?? ""}"`, status);
     }
 
     const parser = new SseFrameParser();
-    const signal = options.signal;
+    let previous = lastEventId;
+    const check = (event: KernelSseEvent): KernelSseEvent => {
+      const checkpoint = event.event === "events.checkpoint";
+      if (!delivers(filters.params, event.event, event.data) ||
+          (previous === undefined ? !checkpoint :
+            previous.slice(0, 36) !== event.id.slice(0, 36) ||
+            BigInt(event.id.slice(37)) < BigInt(previous.slice(37)) ||
+            (!checkpoint && previous === event.id))) {
+        throw new KernelProtocolError("SSE event violates filters or cursor order");
+      }
+      previous = event.id;
+      return event;
+    };
 
     try {
       for await (const chunk of res) {
-        if (signal?.aborted) {
-          break;
-        }
         const events = parser.push(
           Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array)
         );
         for (const ev of events) {
-          yield ev;
-          if (signal?.aborted) {
-            return;
-          }
+          yield check(ev);
         }
       }
-      if (!signal?.aborted) {
-        for (const ev of parser.finish()) {
-          yield ev;
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) {
-        return;
-      }
-      throw err;
+      if (!res.complete || res.rawTrailers.length) throw new KernelProtocolError("Incomplete or trailed SSE stream", status);
+      for (const ev of parser.finish()) yield check(ev);
+      if (previous === undefined) throw new KernelProtocolError("Missing initial SSE checkpoint");
     } finally {
       if (!res.destroyed) {
         res.destroy();
@@ -448,13 +539,30 @@ export class KernelClient {
     }
   }
 
-  private sendRequest(
-    reqOptions: {
-      method: string;
-      path: string;
-      headers: http.OutgoingHttpHeaders;
-      signal?: AbortSignal;
-    },
+  private async sendRequest(reqOptions: IpcRequest, body?: Readable | Uint8Array): Promise<IncomingMessage> {
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await this.sendOnce(reqOptions, body);
+        } catch (error) {
+          if (!(error instanceof PipeBusyBeforeConnect)) throw error;
+          if (attempt === 4) throw error.cause;
+          try {
+            await delay(10 << attempt, undefined, { signal: reqOptions.signal });
+          } catch (error) {
+            reqOptions.signal?.throwIfAborted();
+            throw error;
+          }
+        }
+      }
+    } catch (error) {
+      if (body instanceof Readable && !body.readableEnded) body.destroy();
+      throw error;
+    }
+  }
+
+  private sendOnce(
+    reqOptions: IpcRequest,
     body?: Readable | Buffer | Uint8Array
   ): Promise<IncomingMessage> {
     return new Promise<IncomingMessage>((resolve, reject) => {
@@ -469,14 +577,19 @@ export class KernelClient {
         path: reqOptions.path,
         headers: reqOptions.headers,
         agent: false,
+        maxHeaderSize: 32 * 1024,
       });
 
       let settled = false;
+      let connected = false;
+      let response: IncomingMessage | undefined;
       const onAbort = (): void => {
+        const reason = reqOptions.signal?.reason ?? new Error("Request aborted");
+        response?.destroy(reason);
         req.destroy();
         if (!settled) {
           settled = true;
-          reject(reqOptions.signal?.reason ?? new Error("Request aborted"));
+          reject(reason);
         }
       };
       reqOptions.signal?.addEventListener("abort", onAbort, { once: true });
@@ -491,12 +604,14 @@ export class KernelClient {
           return;
         }
         settled = true;
+        response = res;
+        // An abort can arrive before a returned stream is first consumed.
+        res.on("error", () => {});
         // Cancellation must remain active while a response body is being read.
         res.once("close", cleanupAbort);
-        if ((res.statusCode ?? 0) >= 300 &&
-            !mediaTypeMatches(res.headers["content-type"], MEDIA_TYPE_JSON)) {
+        if (!validateFraming(res)) {
           res.destroy();
-          reject(new KernelProtocolError("Expected JSON Failure response", res.statusCode));
+          reject(new KernelProtocolError("Invalid HTTP response framing", res.statusCode));
           return;
         }
         resolve(res);
@@ -506,23 +621,42 @@ export class KernelClient {
         cleanupAbort();
         if (!settled) {
           settled = true;
-          reject(err);
+          const busy = process.platform === "win32" && !connected && "code" in err && err.code === "EBUSY";
+          reject(busy ? new PipeBusyBeforeConnect("Named pipe busy before connect", { cause: err }) : err);
         }
       });
+      req.setTimeout(60_000, () => {
+        const error = new KernelProtocolError("IPC request made no progress for 60 seconds");
+        response?.destroy(error);
+        req.destroy(error);
+      });
 
-      if (body === undefined) {
-        req.end();
-      } else if (Buffer.isBuffer(body) || body instanceof Uint8Array) {
-        req.end(body);
-      } else {
-        const onError = (err: Error): void => { req.destroy(err); };
+      req.once("socket", (socket) => {
+        const transmit = () => {
+          if (settled || req.destroyed) return;
+          connected = true;
+          if (body instanceof Readable) body.pipe(req);
+          else req.end(body);
+        };
+        if (socket.connecting) socket.once("connect", transmit);
+        else transmit();
+      });
+
+      if (body instanceof Readable) {
+        const onError = (err: Error): void => {
+          // A valid early response owns the result even if the source fails during teardown.
+          if (!response) req.destroy(err);
+        };
         body.once("error", onError);
-        req.once("close", () => {
+        const detach = () => {
           body.unpipe(req);
+          if (connected && !body.readableEnded) body.destroy();
+        };
+        req.once("response", detach);
+        req.once("close", () => {
+          detach();
           body.removeListener("error", onError);
-          if (!body.readableEnded) body.destroy();
         });
-        body.pipe(req);
       }
     });
   }
