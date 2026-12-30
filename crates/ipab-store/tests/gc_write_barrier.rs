@@ -11,7 +11,7 @@ use ipab_protocol::{Cid, Condition, ErrorCode, Presence};
 use ipab_store::blockstore::{compute_cid, CODEC_RAW};
 use ipab_store::car::write_car_v1;
 use ipab_store::commit::FaultPoint;
-use ipab_store::gc::GcHooks;
+use ipab_store::gc::{GcCompletion, GcHooks};
 use ipab_store::unixfs::file::encode_file_bytes;
 
 use common::{bind_change, commit_req, inspect_req, probe_req, remove_change, target, TestHarness};
@@ -54,6 +54,54 @@ fn assert_unlinked(path: &std::path::Path) {
         path.metadata().unwrap_err().kind(),
         std::io::ErrorKind::NotFound
     );
+}
+
+#[test]
+fn controlled_gc_stops_at_batch_boundaries_without_losing_pending_versions() {
+    struct Stop<'a>(&'a AtomicBool, bool);
+    impl GcHooks for Stop<'_> {
+        fn on_before_sweep_batch(&self, _: u64, index: usize) {
+            if !self.1 && index == 1 {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        fn on_after_logical_delete(&self, _: u64) {
+            if self.1 {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    let h = TestHarness::new();
+    let cids: Vec<_> = (0u16..66)
+        .map(|i| h.store.put_raw_block(&i.to_le_bytes()).unwrap().cid)
+        .collect();
+    let paths: Vec<_> = cids.iter().map(|cid| block_path(&h, cid).1).collect();
+    h.advance(3601);
+    let stop = AtomicBool::new(false);
+    for after_commit in [false, true] {
+        stop.store(false, Ordering::Release);
+        let (report, outcome) = h
+            .store
+            .run_gc_controlled_with_hooks(Some(&stop), &Stop(&stop, after_commit));
+        assert_eq!(outcome.unwrap(), GcCompletion::Stopped);
+        assert_eq!(report.swept_blocks, 0);
+        assert_eq!(
+            pending_versions(&h).len(),
+            if after_commit { cids.len() } else { 0 }
+        );
+        for (cid, path) in cids.iter().zip(&paths) {
+            assert!(path.is_file());
+            assert_eq!(h.store.has_block(cid).unwrap(), !after_commit);
+        }
+    }
+    let (report, outcome) = h.store.run_gc_controlled(None);
+    assert_eq!(outcome.unwrap(), GcCompletion::Complete);
+    assert_eq!((report.swept_blocks, report.reclaimed_bytes), (66, 132));
+    assert!(pending_versions(&h).is_empty());
+    for path in &paths {
+        assert_unlinked(path);
+    }
 }
 
 fn blocks(h: &TestHarness) -> Vec<(String, i64, i64, i64, i64)> {
@@ -1145,7 +1193,8 @@ fn k5_mid_plan_clock_loss_discards_candidates_and_defers_replay() {
         .map(|data| h.store.put_raw_block(data).unwrap().cid);
     let paths = candidates.each_ref().map(|cid| block_path(&h, cid).1);
     h.advance(7200);
-    let frozen = h.store.run_gc_with_hooks(&Rollback(&h)).unwrap();
+    let (frozen, completion) = h.store.run_gc_controlled_with_hooks(None, &Rollback(&h));
+    assert_eq!(completion.unwrap(), GcCompletion::Frozen);
     assert_eq!((frozen.swept_blocks, frozen.reclaimed_bytes), (0, 0));
     assert!(old_path.is_file() && paths.iter().all(|path| path.is_file()));
     assert!(candidates.iter().all(|cid| h.store.has_block(cid).unwrap()));

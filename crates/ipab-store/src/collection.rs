@@ -1,7 +1,33 @@
 //! A GC cycle plans against immutable block versions, then commits the whole plan or none of it.
 
+use std::cell::Cell;
+
 use super::*;
+use crate::gc::GcCompletion;
 use roots::{checked_utc, indexed_block, mounted_heads, read_verified_index, Sample};
+
+#[derive(Default)]
+struct Cooperate<'a> {
+    stop: Option<&'a AtomicBool>,
+    interrupted: Cell<bool>,
+}
+
+impl Cooperate<'_> {
+    fn check(&self) -> Result<(), StoreError> {
+        if self.stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+            self.interrupted.set(true);
+            return Err(StoreError::storage_failure(
+                "GC stopped at a batch boundary",
+            ));
+        }
+        Ok(())
+    }
+
+    fn batch(&self) -> Result<(), StoreError> {
+        std::thread::yield_now();
+        self.check()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ProtectionKind {
@@ -119,8 +145,14 @@ impl StoreInner {
         Ok(protections)
     }
 
-    fn mark(&self, mut todo: Vec<Protection>) -> Result<(), StoreError> {
-        while let Some(Protection { cid, kind }) = todo.pop() {
+    fn mark(&self, mut todo: Vec<Protection>, control: &Cooperate<'_>) -> Result<(), StoreError> {
+        for i in 0.. {
+            let Some(Protection { cid, kind }) = todo.pop() else {
+                break;
+            };
+            if i % self.batch_size() == 0 {
+                control.batch()?;
+            }
             let index = {
                 let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
                 let known: Option<i64> = conn
@@ -156,7 +188,12 @@ impl StoreInner {
             // Acquiring the block budget while holding db would deadlock an installer
             // holding budget and waiting to publish. No collector deletes before commit.
             if kind == ProtectionKind::Head {
+                let mut reads = 0;
                 crate::unixfs::validate::validate_directory(&cid, |child| {
+                    if reads % self.batch_size() == 0 {
+                        control.batch()?;
+                    }
+                    reads += 1;
                     let child_index = if child == &cid {
                         None
                     } else {
@@ -255,8 +292,9 @@ impl StoreInner {
         self.config.sweep_batch_size.clamp(1, i64::MAX as usize) as i64
     }
 
-    fn mark_uploads(&self) -> Result<(), StoreError> {
+    fn mark_uploads(&self, control: &Cooperate<'_>) -> Result<(), StoreError> {
         loop {
+            control.batch()?;
             let pending = {
                 let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
                 read_query(
@@ -274,6 +312,7 @@ impl StoreInner {
                     .iter()
                     .map(|cid| Ok(Protection::new(stored_cid(cid)?, ProtectionKind::Block)))
                     .collect::<Result<_, StoreError>>()?,
+                control,
             )?;
             let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
             let tx = conn.transaction().map_err(map_sqlite_err)?;
@@ -299,18 +338,38 @@ impl StoreInner {
         )
     }
 
-    pub(super) fn collect(&self, hooks: &dyn GcHooks) -> Result<GcReport, StoreError> {
+    pub(super) fn collect(
+        &self,
+        hooks: &dyn GcHooks,
+        stop: Option<&AtomicBool>,
+    ) -> (GcReport, Result<GcCompletion, StoreError>) {
         let _gc = self.gc_lock.lock().unwrap_or_else(|e| e.into_inner());
         let reset = ActiveReset(&self.gc_active);
-        let result = self.collect_cycle(hooks);
+        let control = Cooperate {
+            stop,
+            ..Cooperate::default()
+        };
+        let mut report = GcReport::default();
+        let result = self.collect_cycle(hooks, &control, &mut report);
         let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         drop(reset);
         *self.barrier.lock().unwrap_or_else(|e| e.into_inner()) = Barrier::default();
         let cleanup = conn.execute_batch(DROP_PLAN).map_err(map_sqlite_err);
-        result.and_then(|report| cleanup.map(|()| report))
+        let result = if control.interrupted.get() {
+            Ok(GcCompletion::Stopped)
+        } else {
+            result
+        };
+        (report, result.and_then(|status| cleanup.map(|()| status)))
     }
 
-    fn collect_cycle(&self, hooks: &dyn GcHooks) -> Result<GcReport, StoreError> {
+    fn collect_cycle(
+        &self,
+        hooks: &dyn GcHooks,
+        control: &Cooperate<'_>,
+        report: &mut GcReport,
+    ) -> Result<GcCompletion, StoreError> {
+        control.check()?;
         let (generation, sample, protections) = {
             let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
             conn.execute_batch(DROP_PLAN).map_err(map_sqlite_err)?;
@@ -323,6 +382,7 @@ impl StoreInner {
                 .ok_or_else(|| StoreError::storage_failure("GC generation exhausted"))?;
             schema::set_meta(&conn, "gc_generation", generation)?;
             self.gc_generation.store(generation, Ordering::SeqCst);
+            report.generation = generation;
             let sample = self.check_gc_clock(&mut conn)?;
             *self.barrier.lock().unwrap_or_else(|e| e.into_inner()) = Barrier::default();
             self.gc_active.store(true, Ordering::SeqCst);
@@ -331,16 +391,13 @@ impl StoreInner {
             (generation, sample, protections)
         };
         hooks.on_mark_started(generation);
-        self.mark(protections)?;
-        self.mark_uploads()?;
+        self.mark(protections, control)?;
+        self.mark_uploads(control)?;
         #[cfg(feature = "fault-injection")]
         hooks.on_initial_mark(generation, &self.marked_cids()?);
 
-        let mut report = GcReport {
-            generation,
-            ..GcReport::default()
-        };
-        let (committed, deleted) = self.plan_collection(sample.is_some(), hooks, &mut report)?;
+        let (committed, deleted) =
+            self.plan_collection(sample.is_some(), hooks, report, control)?;
         if deleted != 0 {
             hooks.on_after_logical_delete(generation);
             if self.fault() == FaultPoint::BetweenGcLogicalDeleteAndUnlink {
@@ -350,9 +407,10 @@ impl StoreInner {
             }
         }
         if committed {
-            self.replay_pending(&mut report)?;
+            self.replay_pending(report, control)
+        } else {
+            Ok(GcCompletion::Frozen)
         }
-        Ok(report)
     }
 
     fn plan_collection(
@@ -360,14 +418,17 @@ impl StoreInner {
         mut clock_trusted: bool,
         hooks: &dyn GcHooks,
         report: &mut GcReport,
+        control: &Cooperate<'_>,
     ) -> Result<(bool, usize), StoreError> {
         let mut cursor = None;
         let mut batch = 0;
         loop {
+            control.batch()?;
             if clock_trusted {
                 hooks.on_before_sweep_batch(report.generation, batch);
             }
             loop {
+                control.check()?;
                 let drained = {
                     let mut barrier = self.barrier.lock().unwrap_or_else(|e| e.into_inner());
                     std::mem::take(&mut barrier.requests)
@@ -375,7 +436,7 @@ impl StoreInner {
                 if !drained.is_empty() {
                     #[cfg(feature = "fault-injection")]
                     let roots: Vec<_> = drained.iter().map(|p| p.cid.clone()).collect();
-                    self.mark(drained)?;
+                    self.mark(drained, control)?;
                     #[cfg(feature = "fault-injection")]
                     hooks.on_barrier_drained(report.generation, &roots, &self.marked_cids()?);
                     continue;
@@ -417,7 +478,7 @@ impl StoreInner {
                     .map_err(map_sqlite_err)?;
                 if uploads {
                     drop(conn);
-                    self.mark_uploads()?;
+                    self.mark_uploads(control)?;
                     continue;
                 }
                 (report.marked_blocks, report.skipped_new_blocks) = conn
@@ -639,18 +700,23 @@ impl StoreInner {
         Ok(outcome)
     }
 
-    fn replay_pending(&self, report: &mut GcReport) -> Result<(), StoreError> {
+    fn replay_pending(
+        &self,
+        report: &mut GcReport,
+        control: &Cooperate<'_>,
+    ) -> Result<GcCompletion, StoreError> {
         loop {
+            control.batch()?;
             let pending = {
                 let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
                 if self.check_gc_clock(&mut conn)?.is_none() {
-                    return Ok(());
+                    return Ok(GcCompletion::Frozen);
                 }
                 read_query(&conn, "SELECT storage_version,cid FROM pending_unlinks ORDER BY storage_version LIMIT ?1",
                     [self.batch_size()], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)))?
             };
             if pending.is_empty() {
-                return Ok(());
+                return Ok(GcCompletion::Complete);
             }
             for (version, cid) in pending {
                 let outcome = self.reclaim(&stored_cid(&cid)?, version)?;
@@ -706,14 +772,15 @@ impl StoreInner {
                 Self::snapshot_uploads(&conn, Some(sample))?;
                 self.collect_roots(&conn, Some(sample))?
             };
-            self.mark(protections)?;
-            self.mark_uploads()?;
+            let control = Cooperate::default();
+            self.mark(protections, &control)?;
+            self.mark_uploads(&control)?;
             self.db
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .execute_batch(DROP_PLAN)
                 .map_err(map_sqlite_err)?;
-            self.replay_pending(&mut GcReport::default())?;
+            self.replay_pending(&mut GcReport::default(), &control)?;
         }
         Ok(())
     }

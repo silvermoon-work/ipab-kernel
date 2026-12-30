@@ -1,5 +1,5 @@
-use super::{bind, read_chunk, request, start_get, status};
-use ipab_kernel::{DownloadBufferHook, KernelConfig, KernelDaemon};
+use super::{bind, read_chunk, request, start_get, start_kernel, status};
+use ipab_kernel::{DownloadBufferHook, KernelConfig};
 use ipab_protocol::{v2::Target, Cid, Path};
 use ipab_store::{car::read_car_v1_blocks, unixfs::CHUNK_SIZE, StoreIoCheckpoint};
 use serde_json::{json, Value};
@@ -118,7 +118,7 @@ struct RunningFixture {
 }
 
 async fn prepare(config: KernelConfig) -> RunningFixture {
-    let daemon = KernelDaemon::start(config).await.unwrap();
+    let daemon = start_kernel(config).await.unwrap();
     let data = data();
     let node = daemon
         .content_store()
@@ -168,7 +168,7 @@ async fn wait_stalled(
 #[tokio::test]
 async fn both_download_routes_decode_the_path_once_and_keep_literal_plus() {
     let tmp = tempfile::tempdir().unwrap();
-    let daemon = KernelDaemon::start(KernelConfig::new(tmp.path().join("wb")))
+    let daemon = start_kernel(KernelConfig::new(tmp.path().join("wb")))
         .await
         .unwrap();
     let bytes = b"literal path segment";

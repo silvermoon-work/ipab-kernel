@@ -980,6 +980,7 @@ fn longer_renewal_is_from_now_and_shorter_renewal_preserves_restart_grant() {
 
 #[test]
 fn gc_clock_rollback_leaves_logically_deleted_file_pending_until_calibration() {
+    use ipab_store::gc::GcCompletion;
     struct Rollback(Arc<ManualClock>);
     impl ipab_store::gc::GcHooks for Rollback {
         fn on_after_logical_delete(&self, _: u64) {
@@ -1004,16 +1005,41 @@ fn gc_clock_rollback_leaves_logically_deleted_file_pending_until_calibration() {
         .unwrap();
     let path = block_path(&dir, &cid, version);
     h.clock.advance(Duration::from_secs(7200));
-    let report = h
-        .store
-        .run_gc_with_hooks(&Rollback(h.clock.clone()))
-        .unwrap();
-    assert_eq!(report.swept_blocks, 0);
+    let hooks = Rollback(h.clock.clone());
+    #[cfg(feature = "fault-injection")]
+    let report = {
+        let (report, completion) = h.store.run_gc_controlled_with_hooks(None, &hooks);
+        assert_eq!(completion.unwrap(), GcCompletion::Frozen);
+        report
+    };
+    #[cfg(not(feature = "fault-injection"))]
+    let report = h.store.run_gc_with_hooks(&hooks).unwrap();
+    assert_eq!((report.swept_blocks, report.reclaimed_bytes), (0, 0));
     assert!(!h.store.has_block(&cid).unwrap());
-    assert!(path.exists());
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT storage_version FROM pending_unlinks WHERE cid=?1",
+            [cid.as_str()],
+            |row| row.get::<_, u64>(0)
+        )
+        .unwrap(),
+        version
+    );
     assert_eq!(h.store.root_list().unwrap_err().code(), "storage.failure");
     h.clock.jump_utc_forward(Duration::from_millis(100));
-    h.store.run_gc().unwrap();
+    let (report, completion) = h.store.run_gc_controlled(None);
+    assert_eq!(completion.unwrap(), GcCompletion::Complete);
+    assert_eq!(
+        (report.swept_blocks, report.reclaimed_bytes),
+        (1, bytes.len() as u64)
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM pending_unlinks", [], |row| row
+            .get::<_, usize>(0))
+            .unwrap(),
+        0
+    );
     assert!(!path.exists());
 }
 
