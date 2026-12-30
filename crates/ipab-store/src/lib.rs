@@ -67,6 +67,9 @@ type StoreIoHook = dyn Fn(StoreIoCheckpoint<'_>) + Send + Sync;
 #[doc(hidden)]
 pub enum StoreIoCheckpoint<'a> {
     BlockDurable { cid: &'a Cid, version: u64 },
+    BeforeBlockRead(&'a Cid),
+    SnapshotRowsRead,
+    PublishGateContended,
     CarImport,
     CarExport,
 }
@@ -743,6 +746,8 @@ impl StoreInner {
     }
 
     fn read_verified_block(&self, cid: &Cid) -> Result<Option<Vec<u8>>, StoreError> {
+        #[cfg(feature = "fault-injection")]
+        self.io_checkpoint(StoreIoCheckpoint::BeforeBlockRead(cid));
         let storage_version: Option<i64> = {
             let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
             conn.query_row(
@@ -2652,6 +2657,17 @@ impl ContentStore {
     #[doc(hidden)]
     pub fn set_io_hook(&self, hook: impl Fn(StoreIoCheckpoint<'_>) + Send + Sync + 'static) {
         assert!(self.inner.io_hook.set(Box::new(hook)).is_ok());
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub fn is_pinned(&self, cid: &Cid) -> bool {
+        self.inner
+            .active_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .any(|pin| pin == cid)
     }
 
     #[cfg(feature = "fault-injection")]

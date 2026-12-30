@@ -43,6 +43,7 @@ windows-sys.workspace = true
 ed25519-dalek.workspace = true
 ipab-kernel = { path = ".", features = ["fault-injection"] }
 tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

@@ -213,6 +213,8 @@ impl Read for ChannelReader {
 struct ChannelWriter {
     tx: mpsc::Sender<Result<Bytes, io::Error>>,
     buf: BytesMut,
+    #[cfg(feature = "fault-injection")]
+    download_hook: Option<crate::DownloadBufferHook>,
 }
 
 impl ChannelWriter {
@@ -220,7 +222,19 @@ impl ChannelWriter {
         Self {
             tx,
             buf: BytesMut::with_capacity(STREAM_CHUNK_BYTES),
+            #[cfg(feature = "fault-injection")]
+            download_hook: None,
         }
+    }
+
+    fn for_download(tx: mpsc::Sender<Result<Bytes, io::Error>>, _runtime: &KernelRuntime) -> Self {
+        let writer = Self::new(tx);
+        #[cfg(feature = "fault-injection")]
+        let writer = Self {
+            download_hook: _runtime.config.download_buffer_hook.clone(),
+            ..writer
+        };
+        writer
     }
 
     fn flush_chunk(&mut self) -> io::Result<()> {
@@ -228,9 +242,25 @@ impl ChannelWriter {
             return Ok(());
         }
         let chunk = self.buf.split().freeze();
-        self.tx
+        #[cfg(feature = "fault-injection")]
+        let chunk_len = chunk.len();
+        #[cfg(feature = "fault-injection")]
+        let observe = |sent| {
+            if let Some(hook) = &self.download_hook {
+                (hook.0)(chunk_len, self.tx.max_capacity() - self.tx.capacity(), sent);
+            }
+        };
+        #[cfg(feature = "fault-injection")]
+        observe(false);
+        let result = self
+            .tx
             .blocking_send(Ok(chunk))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "downstream client closed"))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "downstream client closed"));
+        #[cfg(feature = "fault-injection")]
+        if result.is_ok() {
+            observe(true);
+        }
+        result
     }
 }
 
@@ -1753,8 +1783,8 @@ async fn handle_file_download(
     let etag = format!("\"{}\"", node_cid.as_str());
 
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_CHANNEL_DEPTH);
+    let mut writer = ChannelWriter::for_download(tx.clone(), &runtime);
     runtime.blocking(move || {
-        let mut writer = ChannelWriter::new(tx.clone());
         let res = captured.download_to_writer(range.as_ref(), &mut writer);
         match res {
             Ok(_) => {
@@ -1818,8 +1848,8 @@ async fn handle_car_download(runtime: Arc<KernelRuntime>, params: Value) -> Resp
     let root_cid = captured.root_cid().clone();
     let node_cid = captured.cid().clone();
     let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(STREAM_CHANNEL_DEPTH);
+    let mut writer = ChannelWriter::for_download(tx.clone(), &runtime);
     runtime.blocking(move || {
-        let mut writer = ChannelWriter::new(tx.clone());
         let res = captured.export_to_writer(&mut writer);
         match res {
             Ok(_) => {

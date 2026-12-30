@@ -791,6 +791,16 @@ impl ContentStore {
         next: &Cid,
     ) -> Result<Cursor, RootOpError> {
         let changed = next != previous;
+        #[cfg(feature = "fault-injection")]
+        if self.inner.io_hook.get().is_some()
+            && matches!(
+                self.inner.db.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            )
+        {
+            self.inner
+                .io_checkpoint(crate::StoreIoCheckpoint::PublishGateContended);
+        }
         self.with_roots_then(
             changed,
             |op, _| {
@@ -962,9 +972,15 @@ impl ContentStore {
     pub fn root_inspect(&self, root_id: &str) -> Result<RootSnapshot, RootOpError> {
         check_id(root_id)?;
         self.with_roots(false, |op, _| {
-            Ok(op.locate(root_id).map(|i| RootSnapshot {
-                root: op.rows.remove(i).record(),
-                cursor: self.inner.events.current_cursor(),
+            Ok(op.locate(root_id).map(|i| {
+                let root = op.rows.remove(i).record();
+                #[cfg(feature = "fault-injection")]
+                self.inner
+                    .io_checkpoint(crate::StoreIoCheckpoint::SnapshotRowsRead);
+                RootSnapshot {
+                    root,
+                    cursor: self.inner.events.current_cursor(),
+                }
             }))
         })
     }
@@ -975,11 +991,15 @@ impl ContentStore {
             if op.plan.is_none() {
                 return Ok(Err(clock_error().into()));
             }
+            let roots = std::mem::take(&mut op.rows)
+                .into_iter()
+                .map(Row::record)
+                .collect();
+            #[cfg(feature = "fault-injection")]
+            self.inner
+                .io_checkpoint(crate::StoreIoCheckpoint::SnapshotRowsRead);
             Ok(Ok(RootList {
-                roots: std::mem::take(&mut op.rows)
-                    .into_iter()
-                    .map(Row::record)
-                    .collect(),
+                roots,
                 cursor: self.inner.events.current_cursor(),
             }))
         })

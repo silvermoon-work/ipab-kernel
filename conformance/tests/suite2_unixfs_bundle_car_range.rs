@@ -482,6 +482,57 @@ async fn content_05_06_07_car_roundtrip_probe_list_and_malformed_rejection() {
         "truncated CAR must be rejected, got {}",
         bad_car.status
     );
+
+    let updated: ContentCommitResponse = post_control(
+        daemon_a.socket_path(),
+        "/v2/content/commit",
+        &ContentCommitRequest {
+            root_id: "main".into(),
+            expected_head: Some(commit_a.head_cid.clone()),
+            changes: vec![Change::Remove {
+                path: IpabPath::parse("/dir/b.txt").unwrap(),
+                expect: Condition::Equal {
+                    cid: file2.cid.clone(),
+                },
+            }],
+        },
+    )
+    .await;
+    assert_eq!(updated.previous_head, commit_a.head_cid);
+    assert_ne!(updated.head_cid, commit_a.head_cid);
+    let current: Page = post_control(
+        daemon_a.socket_path(),
+        "/v2/content/list",
+        &ContentListRequest {
+            target: Target::Root {
+                root_id: "main".into(),
+                path: IpabPath::parse("/dir").unwrap(),
+            },
+            after: page1.next.clone(),
+            limit: UInt::new(1),
+        },
+    )
+    .await;
+    assert!(current.entries.is_empty() && current.next.is_none());
+    assert_ne!(current.cid, page1.cid);
+    let page2: Page = post_control(
+        daemon_a.socket_path(),
+        "/v2/content/list",
+        &ContentListRequest {
+            target: Target::Cid {
+                cid: page1.cid.clone(),
+                path: IpabPath::parse("/").unwrap(),
+            },
+            after: page1.next,
+            limit: UInt::new(1),
+        },
+    )
+    .await;
+    assert_eq!(page2.cid, page1.cid);
+    assert_eq!(page2.entries.len(), 1);
+    assert_eq!(page2.entries[0].name, "b.txt");
+    assert_eq!(page2.entries[0].cid, file2.cid);
+    assert!(page2.next.is_none());
 }
 
 #[tokio::test]

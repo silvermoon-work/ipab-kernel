@@ -45,6 +45,18 @@ pub use crate::wiring::{
 pub struct StoreClockHook(pub Arc<dyn ipab_store::gc::Clock>);
 
 #[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct DownloadBufferHook(pub Arc<dyn Fn(usize, usize, bool) + Send + Sync>);
+
+#[cfg(feature = "fault-injection")]
+impl std::fmt::Debug for DownloadBufferHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DownloadBufferHook(..)")
+    }
+}
+
+#[cfg(feature = "fault-injection")]
 impl std::fmt::Debug for StoreClockHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("StoreClockHook(..)")
@@ -136,6 +148,9 @@ pub struct KernelConfig {
     #[cfg(feature = "fault-injection")]
     #[doc(hidden)]
     pub store_sweep_batch_size: Option<usize>,
+    #[cfg(feature = "fault-injection")]
+    #[doc(hidden)]
+    pub download_buffer_hook: Option<DownloadBufferHook>,
 }
 
 impl KernelConfig {
@@ -178,6 +193,8 @@ impl KernelConfig {
             store_old_head_grace: None,
             #[cfg(feature = "fault-injection")]
             store_sweep_batch_size: None,
+            #[cfg(feature = "fault-injection")]
+            download_buffer_hook: None,
         }
     }
 }

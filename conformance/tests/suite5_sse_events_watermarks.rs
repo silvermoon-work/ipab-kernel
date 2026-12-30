@@ -23,6 +23,194 @@ use ipab_protocol::{
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
+async fn v2_interleaved_sessions_trust_and_heads_are_filtered_independently() {
+    use ipab_protocol::v2::{self, RootSnapshot};
+    use serde_json::json;
+
+    let tmp = WorkspaceTempDir::new("s5-v2-mixed");
+    let fixture = TestTrustFixture::generate(64);
+    let root_jwk = fixture.write_root_jwk_file(tmp.path());
+    let daemon =
+        DaemonProcess::spawn(SpawnOptions::new(tmp.path().join("wb")).with_trust_root(&root_jwk))
+            .await;
+    let sock = daemon.socket_path();
+    let app = upload_and_commit_node_bundle(sock, "/app", "setInterval(() => {}, 1000);\n").await;
+    let info: KernelInfo = post_control(sock, "/v2/kernel/inspect", &Empty {}).await;
+    let roster =
+        |generation| fixture.sign_roster(generation, 1, &[(&info.device_id, &fixture.hot_a.jwk)]);
+    let _: Authority = post_control(
+        sock,
+        "/v2/trust/install",
+        &TrustInstallRequest { roster: roster(1) },
+    )
+    .await;
+    let verdict: Verdict = post_control(
+        sock,
+        "/v2/trust/evaluate",
+        &TrustEvaluateRequest {
+            app_cid: app.clone(),
+            device_id: info.device_id.clone(),
+        },
+    )
+    .await;
+    let decision = fixture.sign_approve(
+        &fixture.hot_a,
+        1,
+        &app,
+        None,
+        1,
+        &verdict.barrier.to_base64url(),
+    );
+    let _: TrustApplyResponse =
+        post_control(sock, "/v2/trust/apply", &TrustApplyRequest { decision }).await;
+    let a: RootSnapshot = post_control(
+        sock,
+        "/v2/root/create",
+        &json!({"initialCid":null,"ttlMs":null}),
+    )
+    .await;
+    let b: RootSnapshot = post_control(
+        sock,
+        "/v2/root/create",
+        &json!({"initialCid":null,"ttlMs":null}),
+    )
+    .await;
+    let start_cursor = b.cursor.to_string();
+    let start = || {
+        let body = SessionStartRequest {
+            app_cid: app.clone(),
+            argv: vec![],
+        };
+        async move { post_control::<_, Snapshot>(sock, "/v2/session/start", &body).await }
+    };
+    let commit = |id: &str, path: &str| {
+        let body = ContentCommitRequest {
+            root_id: id.into(),
+            expected_head: None,
+            changes: vec![Change::Bind {
+                path: IpabPath::parse(path).unwrap(),
+                cid: app.clone(),
+                expect: Condition::Absent,
+            }],
+        };
+        async move { post_control::<_, ContentCommitResponse>(sock, "/v2/content/commit", &body).await }
+    };
+
+    let a1 = commit(&a.root_id, "/first").await;
+    let matching = start().await.process.session_id;
+    let b1 = commit(&b.root_id, "/other").await;
+    let nonmatching = start().await.process.session_id;
+    assert_ne!(matching, nonmatching);
+    let _: Authority = post_control(
+        sock,
+        "/v2/trust/install",
+        &TrustInstallRequest { roster: roster(2) },
+    )
+    .await;
+    let fence = commit(&a.root_id, "/last").await;
+
+    let mut all = SseClient::connect(sock, "topics=*&sessions=*&roots=*", Some(&start_cursor))
+        .await
+        .unwrap();
+    let mut reference = Vec::new();
+    loop {
+        let frame = all.next_event(Duration::from_secs(3)).await.unwrap();
+        if frame.event == "events.checkpoint" {
+            assert_eq!(frame.id.as_deref(), Some(fence.cursor.to_string().as_str()));
+            assert_eq!(frame.data, "{}");
+            break;
+        }
+        let data = v2::event(&frame.event, frame.data.as_bytes()).unwrap();
+        reference.push((frame, data));
+    }
+    let head_frames: Vec<_> = reference
+        .iter()
+        .filter(|(frame, _)| frame.event == "content.headChanged")
+        .collect();
+    assert_eq!(head_frames.len(), 3);
+    for ((frame, data), (commit, previous)) in head_frames.into_iter().zip([
+        (&a1, &a.head_cid),
+        (&b1, &b.head_cid),
+        (&fence, &a1.head_cid),
+    ]) {
+        assert_eq!(
+            frame.id.as_deref(),
+            Some(commit.cursor.to_string().as_str())
+        );
+        assert_eq!(
+            *data,
+            json!({"rootId":commit.root_id,"previousHead":previous,"headCid":commit.head_cid})
+        );
+    }
+    assert_eq!(
+        reference
+            .iter()
+            .filter(|(frame, _)| frame.event == "trust.changed")
+            .count(),
+        1
+    );
+    for id in [&matching, &nonmatching] {
+        assert!(reference
+            .iter()
+            .any(|(frame, data)| frame.event == "session.stateChanged"
+                && data["sessionId"] == id.as_str()));
+    }
+    let topics =
+        "content.*,content.headChanged,session.*,session.stateChanged,trust.*,trust.changed";
+    for (roots, heads) in [
+        (a.root_id.as_str(), 2),
+        ("*", 3),
+        ("33333333-3333-4333-8333-333333333333", 0),
+    ] {
+        let query = format!("topics={topics}&sessions={matching}&roots={roots}");
+        let params = v2::request("GET", &format!("/v2/events?{query}"), None)
+            .unwrap()
+            .params;
+        let expected: Vec<_> = reference
+            .iter()
+            .filter(|(frame, data)| v2::delivers(&params, &frame.event, data))
+            .collect();
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|(f, _)| f.event == "content.headChanged")
+                .count(),
+            heads
+        );
+        assert_eq!(
+            expected
+                .iter()
+                .filter(|(f, _)| f.event == "trust.changed")
+                .count(),
+            1
+        );
+        assert!(expected
+            .iter()
+            .any(|(f, data)| f.event == "session.stateChanged"
+                && data["sessionId"] == matching.as_str()));
+        assert!(!expected
+            .iter()
+            .any(|(_, data)| data["sessionId"] == nonmatching.as_str()));
+        let mut filtered = SseClient::connect(sock, &query, Some(&start_cursor))
+            .await
+            .unwrap();
+        for (frame, _) in expected {
+            assert_eq!(
+                &filtered.next_event(Duration::from_secs(3)).await.unwrap(),
+                frame
+            );
+        }
+        let checkpoint = filtered.next_event(Duration::from_secs(3)).await.unwrap();
+        assert_eq!(checkpoint.event, "events.checkpoint");
+        assert_eq!(
+            checkpoint.id.as_deref(),
+            Some(fence.cursor.to_string().as_str())
+        );
+        assert_eq!(checkpoint.data, "{}");
+    }
+}
+
+#[tokio::test]
 async fn v2_root_snapshot_replay_and_live_filter_share_one_watermark() {
     use ipab_protocol::v2::{self, RootSnapshot};
     use serde_json::json;

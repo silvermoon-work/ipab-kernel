@@ -4,7 +4,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use bytes::Bytes;
 use ipab_protocol::{
@@ -14,6 +14,7 @@ use ipab_protocol::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::Notify;
+use tokio::time::Instant;
 
 /// Configuration for the bounded SSE replay ring and subscriber backpressure.
 #[derive(Debug, Clone)]
@@ -237,9 +238,7 @@ impl EventSubscription {
                 }
             }
 
-            let next_checkpoint = tokio::time::Instant::from_std(
-                self.last_checkpoint + self.inner.config.checkpoint_interval,
-            );
+            let next_checkpoint = self.last_checkpoint + self.inner.config.checkpoint_interval;
 
             tokio::select! {
                 _ = &mut notified => {}
@@ -411,6 +410,56 @@ mod tests {
     use crate::wiring::EventBusSink;
     use ipab_protocol::{Change, Condition, Path};
     use ipab_store::{ContentStore, RootCommit, StoreConfig};
+
+    #[tokio::test(start_paused = true)]
+    async fn default_checkpoint_does_not_skip_matching_frames_while_publishing() {
+        let bus = EventBus::new(EventRingConfig::default());
+        let query = serde_json::from_value(json!({
+            "topics":"*", "sessions":"*", "roots":["main"]
+        }))
+        .unwrap();
+        let mut sub = bus.subscribe(query, None).unwrap();
+        let initial = sub.next_frame().await.unwrap().unwrap();
+        assert_eq!(initial.id, bus.current_cursor());
+        assert_eq!(initial.event, EventName::EventsCheckpoint);
+        let cid =
+            Cid::parse("bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku").unwrap();
+        let next =
+            Cid::parse("bafybeiatqrf5qpcdvxj4bh574zy2fjx6u373pnxb3jhnus4mtodpg4w4f4").unwrap();
+        let mut reversed = false;
+        let mut publish = || {
+            reversed = !reversed;
+            let (before, after) = if reversed {
+                (&cid, &next)
+            } else {
+                (&next, &cid)
+            };
+            bus.publish_head_changed("main", before, after)
+        };
+        for _ in 1..15 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let committed = publish();
+            let frame = sub.next_frame().await.unwrap().unwrap();
+            assert_eq!(frame.event, EventName::ContentHeadChanged);
+            assert_eq!(frame.id, committed);
+        }
+        tokio::time::advance(Duration::from_millis(999)).await;
+        let last = publish();
+        assert_eq!(sub.next_frame().await.unwrap().unwrap().id, last);
+        let pending = publish();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        let checkpoint = sub.next_frame().await.unwrap().unwrap();
+        assert_eq!(checkpoint.event, EventName::EventsCheckpoint);
+        assert_eq!(checkpoint.id, last);
+        assert_eq!(
+            checkpoint.wire,
+            PublishedEvent::new(last, EventName::EventsCheckpoint, "{}").wire
+        );
+        assert_eq!(bus.current_cursor(), pending);
+        let frame = sub.next_frame().await.unwrap().unwrap();
+        assert_eq!(frame.event, EventName::ContentHeadChanged);
+        assert_eq!(frame.id, pending);
+    }
 
     #[tokio::test]
     async fn private_switch_advances_watermark_but_main_filter_excludes_it() {
