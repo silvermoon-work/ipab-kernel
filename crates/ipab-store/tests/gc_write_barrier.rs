@@ -38,16 +38,535 @@ fn block_path(h: &TestHarness, cid: &Cid) -> (i64, std::path::PathBuf) {
     (version, path)
 }
 
-#[test]
-fn k5_verified_links_abort_without_replaying_pending() {
-    let h = TestHarness::new();
-    let pending = h.store.put_raw_block(b"prior pending").unwrap().cid;
-    let (_, pending_path) = block_path(&h, &pending);
+fn pending_versions(h: &TestHarness) -> Vec<(i64, String, i64)> {
+    let db = gc_db(h);
+    let mut stmt = db
+        .prepare("SELECT storage_version,cid,size FROM pending_unlinks ORDER BY storage_version")
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn assert_unlinked(path: &std::path::Path) {
+    assert_eq!(
+        path.metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+}
+
+fn blocks(h: &TestHarness) -> Vec<(String, i64, i64, i64, i64)> {
+    let db = gc_db(h);
+    let mut stmt = db
+        .prepare("SELECT cid,codec,size,storage_version,generation FROM blocks ORDER BY cid")
+        .unwrap();
+    stmt.query_map([], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    })
+    .unwrap()
+    .collect::<Result<_, _>>()
+    .unwrap()
+}
+
+fn leave_pending(h: &TestHarness) -> std::path::PathBuf {
+    let cid = h.store.put_raw_block(b"prior pending").unwrap().cid;
+    let path = block_path(h, &cid).1;
     h.advance(7200);
     h.store
         .set_fault_point(FaultPoint::BetweenGcLogicalDeleteAndUnlink);
-    assert!(h.store.run_gc().is_err());
+    assert_eq!(
+        h.store.run_gc().unwrap_err().code(),
+        ErrorCode::StorageFailure
+    );
     h.store.set_fault_point(FaultPoint::None);
+    assert_eq!(pending_versions(h).len(), 1);
+    assert!(path.is_file());
+    path
+}
+
+#[test]
+fn k5_one_cycle_marks_the_union_at_the_full_root_limit() {
+    use std::collections::HashSet;
+    use std::io::{self, Read, Write};
+    use std::sync::{mpsc, Mutex};
+
+    use ipab_protocol::v2::{root_id, MAX_ROOTS};
+    use ipab_store::commit::CommitCheckpoint;
+    use ipab_store::unixfs::dir::{encode_directory, DirEntryInput};
+
+    struct AtIo<F>(Option<F>);
+    impl<F: FnOnce()> Read for AtIo<F> {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+            Ok(0)
+        }
+    }
+    impl<F: FnOnce()> Write for AtIo<F> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    struct Expected<'a>(&'a HashSet<String>);
+    impl GcHooks for Expected<'_> {
+        fn on_initial_mark(&self, _: u64, marked: &HashSet<String>) {
+            assert_eq!(marked, self.0);
+        }
+    }
+
+    let h = TestHarness::new();
+    let directory = |label: &str| {
+        let leaf = compute_cid(CODEC_RAW, label.as_bytes());
+        let graph = encode_directory(&[DirEntryInput {
+            name: "entry".into(),
+            cid: leaf.clone(),
+            tsize: label.len() as u64,
+        }])
+        .unwrap();
+        let mut car = Vec::new();
+        write_car_v1(
+            &graph.root_cid,
+            &[
+                (graph.root_cid.clone(), graph.root_bytes),
+                (leaf.clone(), label.as_bytes().to_vec()),
+            ],
+            &mut car,
+        )
+        .unwrap();
+        h.store.upload_car(car.as_slice()).unwrap();
+        [graph.root_cid, leaf]
+    };
+    let raw = |label| h.store.put_raw_block(label).unwrap().cid;
+    let main = h.store.root_inspect("main").unwrap().root.head_cid;
+    let snapshot = directory("snapshot only");
+    let old = directory("old head only");
+    let staged = directory("staged closure only");
+    let program = raw(b"program only");
+    let file = raw(b"file stream only");
+    let car = raw(b"CAR stream only");
+    let bound_bytes = b"unpublished commit input only";
+    let bound = raw(bound_bytes);
+    let upload_bytes = b"active upload only";
+    let upload = raw(upload_bytes);
+    let victim = raw(b"not protected by any source");
+    let victim_path = block_path(&h, &victim).1;
+    let victim_bytes = victim_path.metadata().unwrap().len();
+    let mounted: Vec<_> = (1..MAX_ROOTS)
+        .map(|i| directory(&format!("mounted {i}")))
+        .collect();
+    h.advance(7200);
+
+    let detached = h.store.root_create(Some(&old[0]), None).unwrap().root;
+    h.store.root_delete(&detached.root_id).unwrap();
+    for (i, [head, _]) in mounted.iter().enumerate() {
+        let root = h
+            .store
+            .root_create(Some(head), (i % 2 == 0).then_some(900_000))
+            .unwrap()
+            .root;
+        assert!(root_id(&root.root_id));
+    }
+    // The ABI list is not paginated; exercise every supported row, not a page-size proxy.
+    assert_eq!(h.store.root_list().unwrap().roots.len(), MAX_ROOTS);
+    assert_eq!(
+        h.store.root_create(None, None),
+        Err(ipab_store::RootOpError::Root(ipab_protocol::v2::ROOT_LIMIT))
+    );
+    assert_eq!(
+        h.store
+            .probe(&probe_req(vec![staged[0].clone()]))
+            .unwrap()
+            .states,
+        [Presence::Complete]
+    );
+    let _snapshot = h.store.pin_snapshot(Some(&snapshot[0])).unwrap();
+    let _program = h.store.pin_closure(&program).unwrap();
+    let _duplicate = h.store.pin_closure(&mounted[0][1]).unwrap();
+    let candidate = encode_directory(&[DirEntryInput {
+        name: "commit".into(),
+        cid: bound.clone(),
+        tsize: bound_bytes.len() as u64,
+    }])
+    .unwrap()
+    .root_cid;
+    let expected: HashSet<_> = mounted
+        .iter()
+        .flatten()
+        .chain(&snapshot)
+        .chain(&old)
+        .chain(&staged)
+        .chain([&main, &program, &file, &car, &bound, &candidate, &upload])
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(expected.len(), 2 * MAX_ROOTS + 11);
+
+    let timeout = Duration::from_secs(60);
+    let (arrive, paused) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    h.store.set_commit_hook(move |id, phase| {
+        if id == "main" && phase == CommitCheckpoint::AfterBlockInstallBeforeHeadSwitch {
+            arrive.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(timeout).unwrap();
+        }
+    });
+    std::thread::scope(|s| {
+        let store = &h.store;
+        let commit = s.spawn(|| {
+            store.commit(&commit_req(
+                Some(main.clone()),
+                vec![bind_change("/commit", bound.clone(), Condition::Absent)],
+            ))
+        });
+        paused.recv_timeout(timeout).unwrap();
+        let download_target = target(Some(file), "/");
+        let export_target = target(Some(car), "/");
+        let mut upload_car = Vec::new();
+        write_car_v1(
+            &upload,
+            &[(upload.clone(), upload_bytes.to_vec())],
+            &mut upload_car,
+        )
+        .unwrap();
+        let report = std::cell::OnceCell::new();
+        store
+            .download_file_to_writer(
+                &download_target,
+                None,
+                AtIo(Some(|| {
+                    store
+                        .export_car_to_writer(
+                            &export_target,
+                            AtIo(Some(|| {
+                                store
+                                    .upload_car(upload_car.as_slice().chain(AtIo(Some(|| {
+                                        report
+                                            .set(
+                                                store
+                                                    .run_gc_with_hooks(&Expected(&expected))
+                                                    .unwrap(),
+                                            )
+                                            .unwrap();
+                                    }))))
+                                    .unwrap();
+                            })),
+                        )
+                        .unwrap();
+                })),
+            )
+            .unwrap();
+        resume.send(()).unwrap();
+        assert_eq!(commit.join().unwrap().unwrap().head_cid, candidate);
+        assert_eq!(
+            report.into_inner().unwrap(),
+            ipab_store::gc::GcReport {
+                generation: 2,
+                marked_blocks: expected.len(),
+                swept_blocks: 1,
+                reclaimed_bytes: victim_bytes,
+                skipped_new_blocks: 0,
+            }
+        );
+    });
+    assert_unlinked(&victim_path);
+    assert_eq!(
+        blocks(&h)
+            .iter()
+            .map(|row| row.0.clone())
+            .collect::<HashSet<_>>(),
+        expected
+    );
+}
+
+#[test]
+fn k5_short_config_preserves_success_failure_and_disconnect_for_one_hour() {
+    use std::io::{self, Read};
+
+    struct Disconnect;
+    impl Read for Disconnect {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::ConnectionReset))
+        }
+    }
+
+    for mode in ["success", "truncated", "disconnect"] {
+        let h = TestHarness::new();
+        let mut cfg = ipab_store::StoreConfig::new(h.dir.path().join("content"));
+        cfg.clock = Some(h.clock.clone());
+        cfg.staging_ttl = Duration::from_secs(60);
+        let h = TestHarness {
+            store: ipab_store::ContentStore::open(cfg).unwrap(),
+            ..h
+        };
+        let bytes = b"verified CAR prefix";
+        let cid = compute_cid(CODEC_RAW, bytes);
+        let missing = compute_cid(CODEC_RAW, b"incomplete block");
+        let mut car = Vec::new();
+        write_car_v1(
+            &cid,
+            &[
+                (cid.clone(), bytes.to_vec()),
+                (missing.clone(), b"incomplete block".to_vec()),
+            ],
+            &mut car,
+        )
+        .unwrap();
+        match mode {
+            "success" => {
+                let receipt = h.store.upload_car(car.as_slice()).unwrap();
+                let expected =
+                    ipab_store::gc::ManualClock::new(common::BASE_UTC_MILLIS + 3_600_000)
+                        .now_time();
+                assert_eq!(receipt.protected_until, expected);
+            }
+            "truncated" => assert!(h.store.upload_car(&car[..car.len() - 1]).is_err()),
+            "disconnect" => assert!(h
+                .store
+                .upload_car((&car[..car.len() - 1]).chain(Disconnect))
+                .is_err()),
+            _ => unreachable!(),
+        }
+        let paths = if mode == "success" {
+            vec![block_path(&h, &cid).1, block_path(&h, &missing).1]
+        } else {
+            assert!(!h.store.has_block(&missing).unwrap());
+            vec![block_path(&h, &cid).1]
+        };
+        let db = gc_db(&h);
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM active_uploads", [], |r| r
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        h.clock.advance(Duration::from_millis(3_599_999));
+        assert_eq!(h.store.run_gc().unwrap().swept_blocks, 0, "{mode}");
+        assert!(paths.iter().all(|p| p.is_file()), "{mode}");
+        h.clock.advance(Duration::from_millis(1));
+        assert_eq!(h.store.run_gc().unwrap().swept_blocks, paths.len());
+        for path in paths {
+            assert_unlinked(&path);
+        }
+    }
+}
+
+#[test]
+fn k5_upload_dedup_uses_disk_barrier_during_paused_mark_and_handoff() {
+    use std::io::{self, Read};
+    use std::sync::{mpsc, Mutex};
+
+    const TIMEOUT: Duration = Duration::from_secs(30);
+    struct Eof {
+        ready: mpsc::Sender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+    impl Read for Eof {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            self.ready.send(()).unwrap();
+            self.resume.recv_timeout(TIMEOUT).unwrap();
+            Ok(0)
+        }
+    }
+    struct PausedMark<'a> {
+        h: &'a TestHarness,
+        start: mpsc::Sender<()>,
+        ready: Mutex<mpsc::Receiver<()>>,
+        finish: mpsc::Sender<()>,
+        staged: Mutex<mpsc::Receiver<()>>,
+        handoff: bool,
+        old: &'a [(Cid, Vec<u8>)],
+        new: &'a Cid,
+        car_root: &'a Cid,
+        queued: std::sync::atomic::AtomicUsize,
+    }
+    impl GcHooks for PausedMark<'_> {
+        fn on_mark_started(&self, generation: u64) {
+            self.start.send(()).unwrap();
+            self.ready.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            let db = gc_db(self.h);
+            assert_eq!(
+                db.query_row("SELECT COUNT(*) FROM active_uploads", [], |r| r
+                    .get::<_, usize>(0))
+                    .unwrap(),
+                self.old.len() + 1
+            );
+            for (cid, _) in self.old {
+                let born: u64 = db
+                    .query_row(
+                        "SELECT generation FROM blocks WHERE cid=?1",
+                        [cid.as_str()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(born < generation);
+            }
+            assert_eq!(
+                db.query_row(
+                    "SELECT generation FROM blocks WHERE cid=?1",
+                    [self.new.as_str()],
+                    |r| r.get::<_, u64>(0)
+                )
+                .unwrap(),
+                generation
+            );
+            if self.handoff {
+                self.finish.send(()).unwrap();
+                self.staged.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                assert_eq!(
+                    db.query_row("SELECT COUNT(*) FROM active_uploads", [], |r| r
+                        .get::<_, usize>(0))
+                        .unwrap(),
+                    0
+                );
+                assert_eq!(
+                    db.query_row(
+                        "SELECT COUNT(*) FROM upload_staging WHERE utc>?1",
+                        [ipab_store::gc::Clock::now_utc_millis(&*self.h.clock)],
+                        |r| r.get::<_, usize>(0),
+                    )
+                    .unwrap(),
+                    self.old.len() + 1
+                );
+            }
+        }
+
+        fn on_barrier_drained(&self, _: u64, roots: &[Cid], _: &std::collections::HashSet<String>) {
+            self.queued.fetch_add(
+                roots.iter().filter(|cid| *cid != self.car_root).count(),
+                Ordering::SeqCst,
+            );
+        }
+    }
+
+    for handoff in [false, true] {
+        let h = TestHarness::new();
+        let old: Vec<_> = (0_u8..64)
+            .map(|i| {
+                let bytes = vec![b'o', i];
+                (h.store.put_raw_block(&bytes).unwrap().cid, bytes)
+            })
+            .collect();
+        let witness = h.store.put_raw_block(b"unprotected witness").unwrap().cid;
+        let (_, witness_path) = block_path(&h, &witness);
+        let new_bytes = b"installed within GC".to_vec();
+        let new = compute_cid(CODEC_RAW, &new_bytes);
+        let missing = compute_cid(CODEC_RAW, b"absent CAR root");
+        let mut records = vec![(new.clone(), new_bytes); 64];
+        records.extend(old.iter().cloned().cycle().take(4096));
+        let mut car = Vec::new();
+        write_car_v1(&missing, &records, &mut car).unwrap();
+        h.advance(7200);
+
+        std::thread::scope(|s| {
+            let (start, go) = mpsc::channel();
+            let (ready, paused) = mpsc::channel();
+            let (finish, resume) = mpsc::channel();
+            let (done, staged) = mpsc::channel();
+            let store = &h.store;
+            s.spawn(move || {
+                go.recv_timeout(TIMEOUT).unwrap();
+                assert!(store
+                    .upload_car(car.as_slice().chain(Eof { ready, resume }))
+                    .is_err());
+                done.send(()).unwrap();
+            });
+            let hook = PausedMark {
+                h: &h,
+                start,
+                ready: Mutex::new(paused),
+                finish,
+                staged: Mutex::new(staged),
+                handoff,
+                old: &old,
+                new: &new,
+                car_root: &missing,
+                queued: Default::default(),
+            };
+            let report = h.store.run_gc_with_hooks(&hook);
+            if !handoff {
+                hook.finish.send(()).unwrap();
+                hook.staged.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+            }
+            let report = report.unwrap();
+            assert_eq!(
+                hook.queued.load(Ordering::SeqCst),
+                0,
+                "upload CID queued in memory"
+            );
+            assert_eq!(
+                (
+                    report.generation,
+                    report.marked_blocks,
+                    report.skipped_new_blocks
+                ),
+                (2, 66, 1)
+            );
+            assert_eq!((report.swept_blocks, report.reclaimed_bytes), (1, 19));
+            assert_unlinked(&witness_path);
+            for cid in old.iter().map(|(cid, _)| cid).chain([&new]) {
+                assert!(block_path(&h, cid).1.is_file());
+            }
+        });
+        h.advance(3600);
+        assert_eq!(h.store.run_gc().unwrap().swept_blocks, 65);
+    }
+}
+
+#[test]
+fn k5_upload_reinstalls_if_gc_wins_between_verification_and_registration() {
+    let h = TestHarness::new();
+    let data = b"stale upload reuse";
+    let cid = h.store.put_raw_block(data).unwrap().cid;
+    let (version, path) = block_path(&h, &cid);
+    h.advance(3600);
+    let (arrive, paused) = std::sync::mpsc::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let target = cid.clone();
+    let timeout = Duration::from_secs(30);
+    h.store.set_io_hook(move |phase| {
+        if let ipab_store::StoreIoCheckpoint::ReuseVerified {
+            cid,
+            version: observed,
+        } = phase
+        {
+            assert_eq!(cid, &target);
+            assert_eq!(observed as i64, version);
+            arrive.send(()).unwrap();
+            wait.lock().unwrap().recv_timeout(timeout).unwrap();
+        }
+    });
+    std::thread::scope(|s| {
+        let upload = s.spawn(|| h.store.put_raw_block(data));
+        paused.recv_timeout(timeout).unwrap();
+        let report = h.store.run_gc().unwrap();
+        assert_eq!(
+            (report.swept_blocks, report.reclaimed_bytes),
+            (1, data.len() as u64)
+        );
+        assert_unlinked(&path);
+        assert!(!h.store.has_block(&cid).unwrap());
+        resume.send(()).unwrap();
+        assert_eq!(upload.join().unwrap().unwrap().cid, cid);
+    });
+    let (new_version, new_path) = block_path(&h, &cid);
+    assert!(new_version > version);
+    assert_eq!(std::fs::read(&new_path).unwrap(), data);
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 0);
+}
+
+#[test]
+fn k5_verified_links_abort_without_replaying_pending() {
+    let h = TestHarness::new();
+    let pending_path = leave_pending(&h);
 
     let file = h.store.upload_file(b"live child".as_slice()).unwrap().cid;
     let head = h
@@ -68,30 +587,42 @@ fn k5_verified_links_abort_without_replaying_pending() {
         [head.as_str()],
     )
     .unwrap();
+    let before = blocks(&h);
+    let pending = pending_versions(&h);
     assert_eq!(
         h.store.run_gc().unwrap_err().code(),
         ErrorCode::StorageFailure
     );
     assert!(victim_path.is_file() && file_path.is_file() && pending_path.is_file());
-    assert!(h.store.has_block(&victim).unwrap());
-    assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM pending_unlinks", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        1
-    );
+    assert_eq!(blocks(&h), before);
+    assert_eq!(pending_versions(&h), pending);
+    db.execute(
+        "INSERT INTO block_links VALUES(?1,?2)",
+        [head.as_str(), file.as_str()],
+    )
+    .unwrap();
+    assert!(h.store.run_gc().unwrap().swept_blocks >= 2);
+    assert_unlinked(&victim_path);
+    assert_unlinked(&pending_path);
+    assert!(file_path.is_file());
+    assert!(pending_versions(&h).is_empty());
 }
 
 #[test]
 fn k5_invalid_root_index_and_stage_fail_closed() {
     for fault in [
         "missing main",
+        "invalid main head",
+        "root query",
+        "illegal non-main",
         "staged flag",
         "extra link",
         "wrong version",
         "missing descendant",
+        "damaged reachable file",
     ] {
         let h = TestHarness::new();
+        let pending_path = leave_pending(&h);
         let v = h
             .store
             .put_raw_block(b"untouched on uncertain mark")
@@ -99,7 +630,8 @@ fn k5_invalid_root_index_and_stage_fail_closed() {
             .cid;
         let (_, watch) = block_path(&h, &v);
         let leaf = h.store.put_raw_block(b"verified child").unwrap().cid;
-        let (_, leaf_path) = block_path(&h, &leaf);
+        let (version, leaf_path) = block_path(&h, &leaf);
+        let leaf_bytes = std::fs::read(&leaf_path).unwrap();
         let head = h
             .store
             .commit(&commit_req(
@@ -110,12 +642,43 @@ fn k5_invalid_root_index_and_stage_fail_closed() {
             .head_cid;
         h.advance(7200);
         let db = gc_db(&h);
+        let original_blocks = blocks(&h);
+        let (_, codec, size, _, generation) = original_blocks
+            .iter()
+            .find(|row| row.0 == leaf.as_str())
+            .unwrap();
+        let main_trigger: String = db
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name='roots_keep_main'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
         match fault {
             "missing main" => db
                 .execute_batch(
                     "DROP TRIGGER roots_keep_main; DELETE FROM roots WHERE root_id='main'",
                 )
                 .unwrap(),
+            "invalid main head" => {
+                db.execute(
+                    "UPDATE roots SET head_cid='not-a-cid' WHERE root_id='main'",
+                    [],
+                )
+                .unwrap();
+            }
+            "root query" => db
+                .execute_batch("ALTER TABLE roots RENAME TO inaccessible_roots")
+                .unwrap(),
+            "illegal non-main" => {
+                db.execute_batch("PRAGMA ignore_check_constraints=ON")
+                    .unwrap();
+                db.execute(
+                    "INSERT INTO roots(root_id,head_cid) VALUES('invalid-root',?1)",
+                    [head.as_str()],
+                )
+                .unwrap();
+            }
             "staged flag" => {
                 db.execute("UPDATE staged SET is_closure=2 WHERE cid=?1", [v.as_str()])
                     .unwrap();
@@ -135,39 +698,105 @@ fn k5_invalid_root_index_and_stage_fail_closed() {
                 .unwrap();
             }
             "missing descendant" => {
-                std::fs::remove_file(leaf_path).unwrap();
+                std::fs::remove_file(&leaf_path).unwrap();
                 db.execute("DELETE FROM blocks WHERE cid=?1", [leaf.as_str()])
                     .unwrap();
             }
+            "damaged reachable file" => std::fs::write(&leaf_path, b"wrong bytes!!!").unwrap(),
             _ => unreachable!(),
         }
-        let count = |table| {
-            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| {
-                r.get::<_, usize>(0)
+        let before = blocks(&h);
+        let pending = pending_versions(&h);
+        let files = [&watch, &pending_path, &block_path(&h, &head).1, &leaf_path];
+        let snapshot = || {
+            files.map(|path| match std::fs::read(path) {
+                Ok(data) => Some(data),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => panic!("{path:?}: {error}"),
             })
-            .unwrap()
         };
-        let before = count("blocks");
+        let before_files = snapshot();
         assert_eq!(
             h.store.run_gc().unwrap_err().code(),
             ErrorCode::StorageFailure,
             "{fault}"
         );
-        assert_eq!(count("blocks"), before, "{fault}");
-        assert_eq!(count("pending_unlinks"), 0, "{fault}");
-        assert!(watch.is_file(), "{fault}");
+        assert_eq!(blocks(&h), before, "{fault}");
+        assert_eq!(pending_versions(&h), pending, "{fault}");
+        assert_eq!(snapshot(), before_files, "{fault}");
+        match fault {
+            "missing main" => {
+                db.execute(
+                    "INSERT INTO roots(root_id,head_cid) VALUES('main',?1)",
+                    [head.as_str()],
+                )
+                .unwrap();
+                db.execute_batch(&main_trigger).unwrap();
+            }
+            "invalid main head" => {
+                db.execute(
+                    "UPDATE roots SET head_cid=?1 WHERE root_id='main'",
+                    [head.as_str()],
+                )
+                .unwrap();
+            }
+            "root query" => db
+                .execute_batch("ALTER TABLE inaccessible_roots RENAME TO roots")
+                .unwrap(),
+            "illegal non-main" => {
+                db.execute("DELETE FROM roots WHERE root_id='invalid-root'", [])
+                    .unwrap();
+            }
+            "staged flag" => {
+                db.execute("UPDATE staged SET is_closure=1 WHERE cid=?1", [v.as_str()])
+                    .unwrap();
+            }
+            "extra link" => {
+                db.execute(
+                    "DELETE FROM block_links WHERE parent_cid=?1 AND child_cid=?2",
+                    [head.as_str(), v.as_str()],
+                )
+                .unwrap();
+            }
+            "wrong version" => {
+                db.execute(
+                    "UPDATE blocks SET storage_version=?2 WHERE cid=?1",
+                    rusqlite::params![leaf.as_str(), version],
+                )
+                .unwrap();
+            }
+            "missing descendant" => {
+                db.execute(
+                    "INSERT INTO blocks VALUES(?1,?2,?3,?4,?5)",
+                    rusqlite::params![leaf.as_str(), codec, size, version, generation],
+                )
+                .unwrap();
+                std::fs::write(&leaf_path, &leaf_bytes).unwrap();
+            }
+            "damaged reachable file" => std::fs::write(&leaf_path, &leaf_bytes).unwrap(),
+            _ => unreachable!(),
+        }
+        assert!(h.store.run_gc().unwrap().swept_blocks >= 2, "{fault}");
+        assert_unlinked(&watch);
+        assert_unlinked(&pending_path);
+        assert!(pending_versions(&h).is_empty(), "{fault}");
+        assert_eq!(std::fs::read(&leaf_path).unwrap(), leaf_bytes, "{fault}");
     }
 }
 
 #[test]
 fn k5_startup_will_not_replay_pending_if_staged_metadata_is_invalid() {
     let h = TestHarness::new();
-    let victim = h.store.put_raw_block(b"deferred version file").unwrap().cid;
-    let (_, path) = block_path(&h, &victim);
+    let path = leave_pending(&h);
+    let watch = h
+        .store
+        .put_raw_block(b"startup failure witness")
+        .unwrap()
+        .cid;
+    let (_, watch_path) = block_path(&h, &watch);
     h.advance(7200);
-    h.store
-        .set_fault_point(FaultPoint::BetweenGcLogicalDeleteAndUnlink);
-    assert!(h.store.run_gc().is_err());
+    let before = blocks(&h);
+    let pending = pending_versions(&h);
     gc_db(&h)
         .execute(
             "INSERT INTO staged VALUES('not-a-cid',1,?1)",
@@ -183,12 +812,21 @@ fn k5_startup_will_not_replay_pending_if_staged_metadata_is_invalid() {
             .code(),
         ErrorCode::StorageFailure
     );
-    assert!(path.is_file());
+    assert_eq!(blocks(&h), before);
+    assert_eq!(pending_versions(&h), pending);
+    assert_eq!(std::fs::read(&path).unwrap(), b"prior pending");
+    assert_eq!(
+        std::fs::read(&watch_path).unwrap(),
+        b"startup failure witness"
+    );
     gc_db(&h)
         .execute("DELETE FROM staged WHERE cid='not-a-cid'", [])
         .unwrap();
-    ipab_store::ContentStore::open(cfg).unwrap();
-    assert!(!path.try_exists().unwrap());
+    let store = ipab_store::ContentStore::open(cfg).unwrap();
+    assert_unlinked(&path);
+    assert!(pending_versions(&h).is_empty());
+    assert_eq!(store.run_gc().unwrap().swept_blocks, 1);
+    assert_unlinked(&watch_path);
 }
 
 #[test]
@@ -203,6 +841,7 @@ fn k5_lease_gc_uses_actual_detachment_time_for_the_full_grace_period() {
         ..h
     };
     let file = h.store.upload_file(b"leased leaf".as_slice()).unwrap().cid;
+    h.advance(3600);
     let lease = h.store.root_create(None, Some(1000)).unwrap().root;
     let head = h
         .store
@@ -330,18 +969,27 @@ fn k5_replay_counts_actual_old_version_files_without_touching_reinsertion() {
     let mut h = TestHarness::new();
     let payload = b"reinsert with delayed startup replay";
     let cid = h.store.put_raw_block(payload).unwrap().cid;
-    let (_, old_path) = block_path(&h, &cid);
+    let (old_version, old_path) = block_path(&h, &cid);
     let absent = h
         .store
         .put_raw_block(b"already physically absent")
         .unwrap()
         .cid;
-    let (_, absent_path) = block_path(&h, &absent);
+    let (absent_version, absent_path) = block_path(&h, &absent);
     h.advance(7200);
     h.store
         .set_fault_point(FaultPoint::BetweenGcLogicalDeleteAndUnlink);
     assert!(h.store.run_gc().is_err());
     assert!(!h.store.has_block(&cid).unwrap());
+    let pending = vec![
+        (old_version, cid.to_string(), payload.len() as i64),
+        (
+            absent_version,
+            absent.to_string(),
+            b"already physically absent".len() as i64,
+        ),
+    ];
+    assert_eq!(pending_versions(&h), pending);
     std::fs::remove_file(absent_path).unwrap();
     std::fs::write(&old_path, b"actual bytes").unwrap();
 
@@ -349,18 +997,42 @@ fn k5_replay_counts_actual_old_version_files_without_touching_reinsertion() {
     h.reopen();
     assert!(old_path.is_file());
     assert_eq!(h.store.put_raw_block(payload).unwrap().cid, cid);
-    let (_, new_path) = block_path(&h, &cid);
-    assert_ne!(old_path, new_path);
+    let (new_version, new_path) = block_path(&h, &cid);
+    assert!(new_version > absent_version);
+    assert_eq!(pending_versions(&h), pending);
+    let live_before = blocks(&h);
+    assert!(live_before
+        .iter()
+        .any(|row| row.0 == cid.as_str() && row.3 == new_version));
     assert!(old_path.is_file() && new_path.is_file());
     h.clock.jump_utc_forward(Duration::from_secs(60));
 
+    let db = gc_db(&h);
+    db.execute_batch(
+        "CREATE TABLE unlink_audit(storage_version INTEGER, cid TEXT, size INTEGER);
+         CREATE TRIGGER record_unlink AFTER DELETE ON pending_unlinks
+         BEGIN INSERT INTO unlink_audit VALUES(OLD.storage_version, OLD.cid, OLD.size); END;",
+    )
+    .unwrap();
     let report = h.store.run_gc().unwrap();
     assert_eq!(report.generation, 3);
     assert_eq!(report.marked_blocks, 2);
     assert_eq!(report.skipped_new_blocks, 0);
     assert_eq!(report.swept_blocks, 1);
     assert_eq!(report.reclaimed_bytes, b"actual bytes".len() as u64);
-    assert!(!old_path.try_exists().unwrap());
+    assert_unlinked(&old_path);
+    assert_eq!(blocks(&h), live_before);
+    assert!(pending_versions(&h).is_empty());
+    let confirmed = db
+        .prepare("SELECT storage_version,cid,size FROM unlink_audit ORDER BY rowid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(confirmed, pending);
+    db.execute_batch("DROP TRIGGER record_unlink; DROP TABLE unlink_audit")
+        .unwrap();
     assert_eq!(std::fs::read(&new_path).unwrap(), payload);
     h.reopen();
     assert_eq!(h.store.block_bytes(&cid).unwrap().unwrap(), payload);
@@ -502,10 +1174,6 @@ fn k5_late_failure_cancels_every_planned_batch() {
         }
     }
     let h = TestHarness::new();
-    let a = h.store.put_raw_block(b"sentinel a").unwrap().cid;
-    let b = h.store.put_raw_block(b"sentinel b").unwrap().cid;
-    let leaf = h.store.put_raw_block(b"late closure").unwrap().cid;
-    let paths = [&a, &b, &leaf].map(|cid| block_path(&h, cid).1);
     let mut cfg = ipab_store::StoreConfig::new(h.dir.path().join("content"));
     cfg.clock = Some(h.clock.clone());
     cfg.sweep_batch_size = 1;
@@ -513,25 +1181,31 @@ fn k5_late_failure_cancels_every_planned_batch() {
         store: ipab_store::ContentStore::open(cfg).unwrap(),
         ..h
     };
+    let pending_path = leave_pending(&h);
+    let a = h.store.put_raw_block(b"sentinel a").unwrap().cid;
+    let b = h.store.put_raw_block(b"sentinel b").unwrap().cid;
+    let leaf = h.store.put_raw_block(b"late closure").unwrap().cid;
+    let paths = [&a, &b, &leaf].map(|cid| block_path(&h, cid).1);
     h.advance(7200);
-    let db = gc_db(&h);
+    let before = blocks(&h);
+    let pending = pending_versions(&h);
     let hook = LateCorruption { h: &h, leaf };
     assert_eq!(
         h.store.run_gc_with_hooks(&hook).unwrap_err().code(),
         ErrorCode::StorageFailure
     );
-    assert!(paths.iter().all(|p| p.is_file()));
-    assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM pending_unlinks", [], |r| r
-            .get::<_, i64>(0))
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        db.query_row("SELECT COUNT(*) FROM blocks", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        4
-    );
+    assert_eq!(blocks(&h), before);
+    assert_eq!(pending_versions(&h), pending);
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"sentinel a");
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"sentinel b");
+    assert_eq!(std::fs::read(&paths[2]).unwrap(), b"broken");
+    assert_eq!(std::fs::read(&pending_path).unwrap(), b"prior pending");
+    std::fs::write(&paths[2], b"late closure").unwrap();
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 4);
+    for path in paths.iter().chain([&pending_path]) {
+        assert_unlinked(path);
+    }
+    assert!(pending_versions(&h).is_empty());
 }
 
 #[test]
@@ -669,6 +1343,144 @@ fn k5_physical_failure_keeps_unfinished_versions_and_retry_counts_only_removals(
     let report = h.store.run_gc().unwrap();
     assert_eq!((report.swept_blocks, report.reclaimed_bytes), (1, 0));
     assert!(!path_d.try_exists().unwrap());
+}
+
+#[test]
+fn k5_unlink_succeeds_before_confirmation_failure_and_retry_does_not_count_it() {
+    let h = TestHarness::new();
+    let first = h
+        .store
+        .put_raw_block(b"unlink before confirmation")
+        .unwrap()
+        .cid;
+    let second = h
+        .store
+        .put_raw_block(b"only counted removal on retry")
+        .unwrap()
+        .cid;
+    let (v1, p1) = block_path(&h, &first);
+    let (v2, p2) = block_path(&h, &second);
+    let bytes1 = p1.metadata().unwrap().len();
+    let bytes2 = p2.metadata().unwrap().len();
+    let db = gc_db(&h);
+    db.execute_batch(&format!(
+        "CREATE TRIGGER reject_confirmation BEFORE DELETE ON pending_unlinks
+         WHEN OLD.storage_version={v1} BEGIN SELECT RAISE(ABORT,'confirmation denied'); END;"
+    ))
+    .unwrap();
+    h.advance(3600);
+    let error = h.store.run_gc().unwrap_err();
+    assert_eq!(error.code(), ErrorCode::StorageFailure);
+    assert_unlinked(&p1);
+    assert!(p2.is_file());
+    assert!(!h.store.has_block(&first).unwrap() && !h.store.has_block(&second).unwrap());
+    assert_eq!(
+        pending_versions(&h),
+        [
+            (v1, first.to_string(), bytes1 as i64),
+            (v2, second.to_string(), bytes2 as i64),
+        ]
+    );
+    db.execute_batch("DROP TRIGGER reject_confirmation")
+        .unwrap();
+    let report = h.store.run_gc().unwrap();
+    assert_eq!((report.swept_blocks, report.reclaimed_bytes), (1, bytes2));
+    assert_unlinked(&p1);
+    assert_unlinked(&p2);
+    assert!(pending_versions(&h).is_empty());
+    let empty = h.store.run_gc().unwrap();
+    assert_eq!(
+        (empty.generation, empty.swept_blocks, empty.reclaimed_bytes),
+        (report.generation + 1, 0, 0)
+    );
+}
+
+#[test]
+fn k5_final_empty_batch_rechecks_protection_for_already_planned_blocks() {
+    struct Tail<'a> {
+        h: &'a TestHarness,
+        empty_batch: usize,
+        first: Cid,
+        second: Cid,
+        drains: std::sync::atomic::AtomicUsize,
+    }
+    impl GcHooks for Tail<'_> {
+        fn on_before_sweep_batch(&self, _: u64, index: usize) {
+            assert!(index <= self.empty_batch);
+            if index == self.empty_batch {
+                assert_eq!(
+                    self.h
+                        .store
+                        .probe(&probe_req(vec![self.first.clone()]))
+                        .unwrap()
+                        .states,
+                    [Presence::Complete]
+                );
+            }
+        }
+
+        fn on_barrier_drained(
+            &self,
+            _: u64,
+            _: &[Cid],
+            marked: &std::collections::HashSet<String>,
+        ) {
+            assert!(marked.contains(self.first.as_str()));
+            if self.drains.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert!(!marked.contains(self.second.as_str()));
+                assert_eq!(
+                    self.h
+                        .store
+                        .probe(&probe_req(vec![self.second.clone()]))
+                        .unwrap()
+                        .states,
+                    [Presence::Complete]
+                );
+            } else {
+                assert!(marked.contains(self.second.as_str()));
+            }
+        }
+    }
+    let h = TestHarness::new();
+    let mut cfg = ipab_store::StoreConfig::new(h.dir.path().join("content"));
+    cfg.clock = Some(h.clock.clone());
+    cfg.sweep_batch_size = 1;
+    let h = TestHarness {
+        store: ipab_store::ContentStore::open(cfg).unwrap(),
+        ..h
+    };
+    let first = h.store.put_raw_block(b"first tail rescue").unwrap().cid;
+    let second = h.store.put_raw_block(b"second tail rescue").unwrap().cid;
+    let victim = h.store.put_raw_block(b"not rescued").unwrap().cid;
+    let paths = [&first, &second, &victim].map(|cid| block_path(&h, cid).1);
+    let bytes = paths[2].metadata().unwrap().len();
+    h.advance(3600);
+    let empty_batch = blocks(&h).len();
+    assert_eq!(empty_batch, 4);
+    let hook = Tail {
+        h: &h,
+        empty_batch,
+        first,
+        second,
+        drains: Default::default(),
+    };
+    let report = h.store.run_gc_with_hooks(&hook).unwrap();
+    assert_eq!(hook.drains.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        report,
+        ipab_store::gc::GcReport {
+            generation: 2,
+            marked_blocks: 3,
+            swept_blocks: 1,
+            reclaimed_bytes: bytes,
+            skipped_new_blocks: 0
+        }
+    );
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"first tail rescue");
+    assert_eq!(std::fs::read(&paths[1]).unwrap(), b"second tail rescue");
+    assert_unlinked(&paths[2]);
+    h.advance(3600);
+    assert_eq!(h.store.run_gc().unwrap().swept_blocks, 2);
 }
 
 #[test]

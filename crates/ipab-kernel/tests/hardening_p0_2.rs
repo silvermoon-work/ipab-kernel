@@ -297,10 +297,10 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
     let keep_bytes = pattern_bytes(29, 2 * CHUNK_SIZE + 73);
     let keep_cid = upload_file_http(&old_endpoint, &keep_bytes).await.cid;
 
-    // Advance past staging TTL (60s); the protocol's 15 minute old-HEAD grace still applies.
-    child.send_cmd("ADVANCE 120");
+    // The short configured TTL cannot override the one-hour upload minimum.
+    child.send_cmd("ADVANCE 3600");
     let (stdout, advanced) = read_child_marker(stdout, "P0_2_ADVANCED ").await;
-    assert_eq!(advanced, "120");
+    assert_eq!(advanced, "3600");
 
     // 3. Start a real concurrent GC sweep cycle. It completes the initial mark phase against
     //    earlier HEAD `head1` and pauses deterministically at `on_before_sweep_batch` (batch 0,
@@ -393,7 +393,7 @@ async fn p0_2_scenario_1_multipath_cas_overlapping_concurrent_gc_and_sigkill_res
     assert!(victim_paths.iter().all(|path| path.is_file()));
 
     // 7. Reopen the identical `--state-dir` with a fresh daemon instance.
-    let restart_clock = Arc::new(ManualClock::new(BASE_UTC_MILLIS + 120_000));
+    let restart_clock = Arc::new(ManualClock::new(BASE_UTC_MILLIS + 3_600_000));
     let mut restart_cfg = KernelConfig::new(&state_dir);
     restart_cfg.store_clock = Some(StoreClockHook(Arc::clone(&restart_clock) as Arc<dyn Clock>));
     restart_cfg.store_staging_ttl = Some(Duration::from_secs(60));
@@ -570,7 +570,7 @@ async fn p0_2_scenario_2_receipt_cid_text_is_not_a_dag_retention_link() {
     assert_ne!(head_cid, commit.previous_head);
 
     // 3. Expire staged protection + old-HEAD grace using ManualClock (zero sleeps) and run GC.
-    clock.advance(Duration::from_secs(120));
+    clock.advance(Duration::from_secs(3600));
     assert!(running.content_store().has_block(&x_cid).unwrap());
     let report = running
         .content_store()

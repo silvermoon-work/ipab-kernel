@@ -900,6 +900,7 @@ fn deleted_shared_head_is_retained_until_both_clocks_cross_restart_grace() {
     cfg.staging_ttl = Duration::from_millis(1);
     let store = ContentStore::open(cfg.clone()).unwrap();
     let (head, child) = private_tree(&store);
+    clock.advance(Duration::from_secs(3600));
     let a = store.root_create(Some(&head), None).unwrap().root;
     let b = store.root_create(Some(&head), None).unwrap().root;
     store.root_delete(&a.root_id).unwrap();

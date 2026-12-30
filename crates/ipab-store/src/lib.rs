@@ -69,6 +69,7 @@ type StoreIoHook = dyn Fn(StoreIoCheckpoint<'_>) + Send + Sync;
 #[doc(hidden)]
 pub enum StoreIoCheckpoint<'a> {
     BlockDurable { cid: &'a Cid, version: u64 },
+    ReuseVerified { cid: &'a Cid, version: u64 },
     CarImport,
     CarExport,
 }
@@ -288,7 +289,7 @@ pub struct StoreConfig {
     pub block_budget: Option<Arc<BlockBudget>>,
     /// Optional storage byte quota for testing/enforcing `507 storage.full`.
     pub max_storage_bytes: Option<u64>,
-    /// Post-completion staging retention lifetime (defaults to 1 hour).
+    /// Staging retention lifetime (defaults to 1 hour). Uploads enforce a one-hour minimum.
     pub staging_ttl: Duration,
     /// Old-HEAD grace retention lifetime after switch (defaults to 15 minutes).
     pub old_head_grace: Duration,
@@ -658,28 +659,31 @@ impl StoreInner {
             .optional()
             .map_err(map_sqlite_err)
         };
-        let reuse = |ver, _pin: ProtectionHandle| {
+        let verify_version = |ver| {
             let mut bytes = Vec::new();
             fs::File::open(block_file_path(&self.blocks_dir, cid, ver))?
                 .take(MAX_BLOCK_BYTES as u64 + 1)
                 .read_to_end(&mut bytes)?;
-            verify_content_block(cid, &bytes)?;
-            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-            if version(&conn)? != Some(ver) {
-                return Err(StoreError::storage_failure(
-                    "pinned block changed storage version",
-                ));
-            }
-            register(&conn)
+            verify_content_block(cid, &bytes)
         };
 
-        // Fast check if already present and quota check.
-        let storage_version = {
+        let (mut conn, storage_version) = loop {
             let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(ver) = version(&conn)? {
-                let pin = self.register_pin(cid, ProtectionKind::Block);
+            let storage_version = if let Some(ver) = version(&conn)? {
                 drop(conn);
-                return reuse(ver, pin);
+                let verified = verify_version(ver);
+                #[cfg(feature = "fault-injection")]
+                if upload.is_some() && verified.is_ok() {
+                    self.io_checkpoint(StoreIoCheckpoint::ReuseVerified { cid, version: ver });
+                }
+                let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+                // Verification did not hold the DB lock. Only publish protection for
+                // the same live version; if GC won, resolve the CID again.
+                if version(&conn)? != Some(ver) {
+                    continue;
+                }
+                verified?;
+                return register(&conn);
             } else {
                 if let Some(limit) = self.config.max_storage_bytes {
                     let current = Self::total_stored_bytes(&conn)?;
@@ -688,36 +692,35 @@ impl StoreInner {
                     }
                 }
                 self.alloc_storage_version(&conn)?
+            };
+            drop(conn);
+
+            // Write external CAS file durably BEFORE committing metadata to SQLite.
+            self.write_block_file_durable(cid, storage_version, data)?;
+            #[cfg(feature = "fault-injection")]
+            self.io_checkpoint(StoreIoCheckpoint::BlockDurable {
+                cid,
+                version: storage_version,
+            });
+
+            let path = block_file_path(&self.blocks_dir, cid, storage_version);
+            if self.fault() == FaultPoint::DiskFullOnMetadataWrite {
+                let _ = fs::remove_file(path);
+                return Err(StoreError::storage_full(
+                    "simulated disk full on metadata write",
+                ));
             }
+
+            let conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+            if version(&conn)?.is_none() {
+                break (conn, storage_version);
+            }
+            // A concurrent install won. Discard our unpublished file and verify its version.
+            drop(conn);
+            fs::remove_file(path)?;
         };
-
-        // Write external CAS file durably BEFORE committing metadata to SQLite.
-        self.write_block_file_durable(cid, storage_version, data)?;
-        #[cfg(feature = "fault-injection")]
-        self.io_checkpoint(StoreIoCheckpoint::BlockDurable {
-            cid,
-            version: storage_version,
-        });
-
-        if self.fault() == FaultPoint::DiskFullOnMetadataWrite {
-            let _ = fs::remove_file(block_file_path(&self.blocks_dir, cid, storage_version));
-            return Err(StoreError::storage_full(
-                "simulated disk full on metadata write",
-            ));
-        }
-
-        let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let gen = self.gc_generation.load(Ordering::SeqCst);
         let tx = conn.transaction().map_err(map_sqlite_err)?;
-
-        // Re-check existence inside transaction to handle concurrent identical uploads.
-        if let Some(ver) = version(&tx)? {
-            let pin = self.register_pin(cid, ProtectionKind::Block);
-            drop(tx);
-            drop(conn);
-            fs::remove_file(block_file_path(&self.blocks_dir, cid, storage_version))?;
-            return reuse(ver, pin);
-        }
 
         if let Some(limit) = self.config.max_storage_bytes {
             if Self::total_stored_bytes(&tx)?.saturating_add(data.len() as u64) > limit {
@@ -790,10 +793,10 @@ impl StoreInner {
         }
         let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction().map_err(map_sqlite_err)?;
-        let ttl = if matches!(source, StageSource::Recovery) {
-            self.config.staging_ttl.max(DEFAULT_STAGING_TTL)
-        } else {
+        let ttl = if matches!(source, StageSource::Probe) {
             self.config.staging_ttl
+        } else {
+            self.config.staging_ttl.max(DEFAULT_STAGING_TTL)
         };
         let ttl_ms = i64::try_from(ttl.as_millis())
             .map_err(|_| StoreError::storage_failure("staging deadline overflow"))?;
