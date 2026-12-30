@@ -410,7 +410,8 @@ async fn ctrl_15_to_19_trust_lifecycle_over_uds() {
     assert!(auth1.roster.is_some());
 
     // 3. trust.evaluate returns trusted=false before approval.
-    let app_cid = Cid::parse(MANDATORY_JSON_TID).unwrap();
+    let app_cid = Cid::parse("bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku")
+        .expect("valid content CID not present in the store");
     let v0: Verdict = common::post_control(
         running.endpoint(),
         "/v2/trust/evaluate",

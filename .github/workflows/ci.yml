@@ -35,7 +35,7 @@ jobs:
       - name: Run workspace tests and require seven non-empty native suites
         shell: bash
         run: |
-          cargo test --workspace --color never 2>&1 | tee cargo-test.log
+          cargo test --workspace --no-fail-fast --color never 2>&1 | tee cargo-test.log
           awk '
             /Running tests[\/\\]suite[1-7]_/ {
               match($0, /suite[1-7]_/)
