@@ -4,6 +4,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[path = "common/v2_downloads.rs"]
 mod downloads;
+#[path = "common/gc_cli.rs"]
+mod gc_cli;
 
 async fn start_kernel(config: KernelConfig) -> Result<RunningKernel, KernelError> {
     init_gc_logging();
@@ -1118,7 +1120,7 @@ async fn gc_manual_race_has_one_winner_and_respects_non_gc_slow_budget() {
 
 #[tokio::test]
 async fn gc_frozen_rounds_back_off_without_disabling_manual_admission() {
-    use ipab_kernel::{GcTestHooks, StoreClockHook};
+    use ipab_kernel::{GcInterval, GcTestHooks, StoreClockHook};
     use ipab_store::gc::ManualClock;
     use std::{sync::Arc, time::Duration};
 
@@ -1128,6 +1130,7 @@ async fn gc_frozen_rounds_back_off_without_disabling_manual_admission() {
     let (time, elapsed) = tokio::sync::watch::channel(Duration::ZERO);
     let mut config = KernelConfig::new(tmp.path().join("wb"));
     config.allow_manual_gc = true;
+    config.gc_interval = GcInterval::from_millis(250).unwrap();
     config.store_clock = Some(StoreClockHook(store_clock.clone()));
     config.gc_test_hooks = Some(GcTestHooks {
         elapsed,
@@ -1139,8 +1142,14 @@ async fn gc_frozen_rounds_back_off_without_disabling_manual_admission() {
     let endpoint = kernel.endpoint();
     assert_eq!(gc_completed(&mut rounds).await.outcome, "complete");
     store_clock.jump_utc_backward(Duration::from_secs(3600));
-    let mut now = 900;
-    time.send_replace(Duration::from_secs(now));
+    time.send_replace(Duration::from_millis(249));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), rounds.recv())
+            .await
+            .is_err()
+    );
+    let mut now = 250;
+    time.send_replace(Duration::from_millis(now));
     for (index, seconds) in [60, 120, 240, 480, 900, 900].into_iter().enumerate() {
         let round = gc_completed(&mut rounds).await;
         assert!(round
@@ -1148,7 +1157,7 @@ async fn gc_frozen_rounds_back_off_without_disabling_manual_admission() {
             .contains(if index == 0 { "timer" } else { "retry" }));
         assert_eq!(round.outcome, "failed");
         assert_eq!(round.retry_after, Some(Duration::from_secs(seconds)));
-        time.send_replace(Duration::from_secs(now + seconds - 1));
+        time.send_replace(Duration::from_millis(now + seconds * 1000 - 1));
         if index == 0 {
             let (code, error) = request(endpoint, "POST", "/v2/gc/run", "{}").await;
             assert_eq!(
@@ -1166,15 +1175,21 @@ async fn gc_frozen_rounds_back_off_without_disabling_manual_admission() {
             200
         );
         assert!(rounds.try_recv().is_err());
-        now += seconds;
+        now += seconds * 1000;
         if index == 5 {
             store_clock.jump_utc_forward(Duration::from_secs(3600));
         }
-        time.send_replace(Duration::from_secs(now));
+        time.send_replace(Duration::from_millis(now));
     }
     assert_eq!(gc_completed(&mut rounds).await.outcome, "complete");
     store_clock.jump_utc_backward(Duration::from_secs(3600));
-    time.send_replace(Duration::from_secs((now / 900 + 1) * 900));
+    time.send_replace(Duration::from_millis(now + 249));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), rounds.recv())
+            .await
+            .is_err()
+    );
+    time.send_replace(Duration::from_millis(now + 250));
     assert_eq!(
         gc_completed(&mut rounds).await.retry_after,
         Some(Duration::from_secs(60))

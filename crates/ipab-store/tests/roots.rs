@@ -921,6 +921,46 @@ fn deleted_shared_head_is_retained_until_both_clocks_cross_restart_grace() {
 }
 
 #[test]
+fn explicit_grace_starts_at_detachment_for_deleted_and_late_expired_roots() {
+    use ipab_store::gc::ProtectionWindow;
+
+    for lease in [None, Some(1000)] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(common::BASE_UTC_MILLIS));
+        let mut cfg = StoreConfig::new(dir.path());
+        cfg.clock = Some(clock.clone());
+        cfg.staging_window = ProtectionWindow::from_millis(1);
+        cfg.old_head_window = ProtectionWindow::from_millis(250);
+        let store = ContentStore::open(cfg).unwrap();
+        let (head, child) = private_tree(&store);
+        let root = store.root_create(Some(&head), lease).unwrap().root;
+        clock.advance(Duration::from_millis(2000));
+        if lease.is_some() {
+            assert_eq!(
+                store.root_inspect(&root.root_id),
+                Err(RootOpError::Root(ROOT_NOT_FOUND))
+            );
+        } else {
+            store.root_delete(&root.root_id).unwrap();
+        }
+        let expiry: i64 = db_at(dir.path())
+            .query_row(
+                "SELECT expires_utc_ms FROM old_heads WHERE cid=?1",
+                [head.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(expiry, common::BASE_UTC_MILLIS + 2250);
+        clock.advance(Duration::from_millis(249));
+        store.run_gc().unwrap();
+        assert!(store.has_block(&child).unwrap());
+        clock.advance(Duration::from_millis(1));
+        store.run_gc().unwrap();
+        assert!(!store.has_block(&child).unwrap());
+    }
+}
+
+#[test]
 fn failed_protection_write_does_not_remove_an_expired_root() {
     let h = common::TestHarness::new();
     let lease = h.store.root_create(None, Some(1000)).unwrap().root;

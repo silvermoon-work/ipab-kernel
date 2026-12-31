@@ -8,7 +8,6 @@ use crate::unixfs::validate::validate_directory;
 const MAX_UTC: i64 = 253_402_300_799_999;
 const MIN_TTL: u64 = 1000;
 const MAX_TTL: u64 = 900_000;
-const OLD_HEAD_MS: u64 = 900_000;
 
 /// Transaction boundaries for process-exit tests.
 #[cfg(feature = "fault-injection")]
@@ -173,6 +172,10 @@ fn clock_error() -> StoreError {
     StoreError::storage_failure("root lease clock is guarded")
 }
 
+fn old_head_grace_ms(config: &StoreConfig) -> Result<u64, StoreError> {
+    u64::try_from(config.effective_old_head_grace().as_millis()).map_err(|_| clock_error())
+}
+
 pub(super) struct LeaseClock {
     high: i64,
     forward_ceiling: Option<i64>,
@@ -237,6 +240,7 @@ impl LeaseClock {
         clock: &dyn Clock,
         rows: &[Row],
         verified_wall: bool,
+        old_head_grace_ms: u64,
     ) -> Result<Option<ClockPlan>, StoreError> {
         if self.unusable {
             return Err(StoreError::storage_failure(
@@ -267,7 +271,7 @@ impl LeaseClock {
             Some("wall clock still beyond guarded lease deadline")
         } else if self.renew_floor.is_some_and(|floor| sample.utc < floor) {
             Some("wall clock still below the renewal guard floor")
-        } else if sample.deadlines(OLD_HEAD_MS).is_err() {
+        } else if sample.deadlines(old_head_grace_ms).is_err() {
             Some("protection deadline outside supported range")
         } else {
             None
@@ -484,7 +488,12 @@ impl RootTxn<'_> {
     }
 
     fn refresh(&mut self, inner: &StoreInner, state: &mut LeaseClock) -> Result<(), StoreError> {
-        self.plan = state.plan(inner.clock.as_ref(), &self.rows, self.verified_wall)?;
+        self.plan = state.plan(
+            inner.clock.as_ref(),
+            &self.rows,
+            self.verified_wall,
+            old_head_grace_ms(&inner.config)?,
+        )?;
         Ok(())
     }
 
@@ -584,9 +593,7 @@ impl RootTxn<'_> {
                 schema::set_meta(&self.tx, "clock_high_utc_ms", plan.sample.utc)?;
             }
             if !self.detached.is_empty() {
-                let grace = inner.config.old_head_grace.max(DEFAULT_OLD_HEAD_GRACE);
-                let ms = u64::try_from(grace.as_millis()).map_err(|_| clock_error())?;
-                let (utc, mono) = plan.sample.deadlines(ms)?;
+                let (utc, mono) = plan.sample.deadlines(old_head_grace_ms(&inner.config)?)?;
                 for row in &self.detached {
                     if self
                         .tx
@@ -850,14 +857,12 @@ impl ContentStore {
                     return Ok(Err(head_conflict(actual).into()));
                 }
                 if changed {
-                    let grace = self.inner.config.old_head_grace.max(DEFAULT_OLD_HEAD_GRACE);
-                    let ms = u64::try_from(grace.as_millis()).map_err(|_| clock_error())?;
                     let (utc, mono) = op
                         .plan
                         .as_ref()
                         .ok_or_else(clock_error)?
                         .sample
-                        .deadlines(ms)?;
+                        .deadlines(old_head_grace_ms(&self.inner.config)?)?;
                     if op
                         .tx
                         .execute(

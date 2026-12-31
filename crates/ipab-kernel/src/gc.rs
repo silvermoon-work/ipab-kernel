@@ -11,7 +11,36 @@ use tokio::time::Instant;
 
 use crate::server::KernelRuntime;
 
-const PERIOD: Duration = Duration::from_secs(900);
+/// Validated running timer cadence; startup, pressure and retry scheduling are separate.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GcInterval(u64);
+
+impl GcInterval {
+    pub const MIN_MS: u64 = 100;
+
+    pub fn from_millis(ms: u64) -> Option<Self> {
+        (Self::MIN_MS..=ipab_store::gc::MAX_GC_TIMING_MS)
+            .contains(&ms)
+            .then_some(Self(ms))
+    }
+
+    pub fn duration(self) -> Duration {
+        Duration::from_millis(self.0)
+    }
+
+    fn next_tick(self, elapsed: Duration) -> Option<Duration> {
+        let period = u128::from(self.0);
+        let now = elapsed.as_millis();
+        let next = now.checked_add(period - now % period)?;
+        Some(Duration::from_millis(next.try_into().ok()?))
+    }
+}
+
+impl Default for GcInterval {
+    fn default() -> Self {
+        Self(900_000)
+    }
+}
 const PRESSURE_INTERVAL: Duration = Duration::from_secs(60);
 const STARTUP: u8 = 1;
 const TIMER: u8 = 2;
@@ -163,7 +192,12 @@ impl Clock {
         }
         // Also take &mut self in non-test builds so both clocks use the same call site.
         let Self { start, .. } = self;
-        tokio::time::sleep_until(*start + deadline).await;
+        if let Some(at) = start.checked_add(deadline) {
+            tokio::time::sleep_until(at).await;
+        } else {
+            tracing::error!("GC wake deadline cannot be represented");
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -247,7 +281,8 @@ pub(crate) async fn schedule(runtime: Arc<KernelRuntime>) {
             .as_ref()
             .map(|test| test.elapsed.clone()),
     };
-    let mut tick = PERIOD;
+    let interval = runtime.config.gc_interval;
+    let mut tick = Some(interval.duration());
     let mut pressure_at = Duration::ZERO;
     let mut failures = 0u32;
     let mut retry_at = Duration::ZERO;
@@ -266,10 +301,12 @@ pub(crate) async fn schedule(runtime: Arc<KernelRuntime>) {
         {
             let mut state = gc.state();
             let stopping = gc.stopping.load(Ordering::Acquire);
-            if !stopping && now >= tick {
+            if !stopping && tick.is_some_and(|at| now >= at) {
                 state.pending |= TIMER;
-                tick =
-                    Duration::from_secs((now.as_secs() / PERIOD.as_secs() + 1) * PERIOD.as_secs());
+                tick = interval.next_tick(now);
+                if tick.is_none() {
+                    tracing::error!("GC periodic deadline overflow; disabling the timer");
+                }
                 deadline = tick;
             }
             if active.is_none() {
@@ -284,17 +321,21 @@ pub(crate) async fn schedule(runtime: Arc<KernelRuntime>) {
                     return;
                 } else {
                     let mut eligible = state.pending;
+                    if eligible & TIMER != 0 && now < retry_at {
+                        deadline = None;
+                    }
                     if now < pressure_at {
                         eligible &= !PRESSURE;
                         if state.pending & PRESSURE != 0 {
-                            deadline = deadline.min(pressure_at.max(retry_at));
+                            let at = pressure_at.max(retry_at);
+                            deadline = Some(deadline.map_or(at, |old| old.min(at)));
                         }
                     }
                     if now >= retry_at {
                         bits = eligible;
                         state.pending &= !eligible;
                     } else if eligible != 0 {
-                        deadline = deadline.min(retry_at);
+                        deadline = Some(deadline.map_or(retry_at, |old| old.min(retry_at)));
                     }
                 }
                 if bits != 0 {
@@ -391,7 +432,11 @@ pub(crate) async fn schedule(runtime: Arc<KernelRuntime>) {
                 }
             }
             _ = gc.wake.notified() => {}
-            _ = clock.wait(deadline), if !gc.stopping.load(Ordering::Acquire) => {}
+            _ = async {
+                if let Some(at) = deadline {
+                    clock.wait(at).await;
+                }
+            }, if deadline.is_some() && !gc.stopping.load(Ordering::Acquire) => {}
         }
     }
 }

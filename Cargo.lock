@@ -594,7 +594,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-conformance"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 dependencies = [
  "base64",
  "cid",
@@ -612,7 +612,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-kernel"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 dependencies = [
  "base64",
  "bytes",
@@ -631,6 +631,7 @@ dependencies = [
  "ipab-trust",
  "libc",
  "multihash",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
@@ -645,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-protocol"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 dependencies = [
  "base64",
  "cid",
@@ -660,7 +661,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-session"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 dependencies = [
  "base64",
  "cid",
@@ -680,7 +681,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-store"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 dependencies = [
  "cid",
  "hex",
@@ -703,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "ipab-trust"
-version = "0.4.0-rc.1"
+version = "0.4.0-rc.2"
 dependencies = [
  "base64",
  "cid",

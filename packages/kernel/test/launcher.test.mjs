@@ -79,8 +79,8 @@ function readCargoWorkspaceVersion() {
 describe("@ipab/kernel distribution manifests (P01, P02)", () => {
   const expectedVersion = readCargoWorkspaceVersion();
 
-  it("workspace version is pinned to 0.4.0-rc.1", () => {
-    assert.equal(expectedVersion, "0.4.0-rc.1");
+  it("workspace version is pinned to 0.4.0-rc.2", () => {
+    assert.equal(expectedVersion, "0.4.0-rc.2");
     const rootPkg = readJson("package.json");
     assert.equal(rootPkg.version, expectedVersion);
   });

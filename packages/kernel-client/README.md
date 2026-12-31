@@ -1,6 +1,6 @@
 # `@ipab/kernel-client`：本机 ABI 2.0.0
 
-`0.4.0-rc.1` 候选要求 Node.js 22+，与同候选版本的 `@ipab/kernel`、平台包和 Rust 内核一起使用。没有 v1 协商或回退；`kernel.inspect()` 不再返回全局头。Windows 走本机 Named Pipe，Linux/macOS 走 UDS。宿主可以传已有 `stateDir`；受管子进程只应使用注入的 `IPAB_KERNEL_ENDPOINT`，不能回退到其他工作台。IPC 由内核的 OS 同用户策略保护，根不是访问控制边界。
+`0.4.0-rc.2` 候选要求 Node.js 22+，与同候选版本的 `@ipab/kernel`、平台包和 Rust 内核一起使用。没有 v1 协商或回退；`kernel.inspect()` 不再返回全局头。Windows 走本机 Named Pipe，Linux/macOS 走 UDS。宿主可以传已有 `stateDir`；受管子进程只应使用注入的 `IPAB_KERNEL_ENDPOINT`，不能回退到其他工作台。IPC 由内核的 OS 同用户策略保护，根不是访问控制边界。
 
 ```ts
 import { KernelClient } from "@ipab/kernel-client";

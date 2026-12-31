@@ -1,16 +1,22 @@
-//! IPAB 0.3.0 Microkernel Daemon CLI binary.
+//! IPAB microkernel daemon CLI binary.
 
 use std::path::PathBuf;
 
 use clap::Parser;
-use ipab_kernel::{KernelConfig, KernelDaemon};
+use ipab_kernel::{GcInterval, KernelConfig, KernelDaemon};
+use ipab_store::gc::{
+    ProtectionWindow, DEFAULT_OLD_HEAD_GRACE, DEFAULT_STAGING_TTL, MAX_GC_TIMING_MS,
+};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "ipab-kernel",
     version,
-    about = "IPAB 0.3.0 Local Microkernel Daemon"
+    about = "IPAB local microkernel daemon",
+    after_help = "Use shortened GC windows only in isolated CI/test state directories. \
+                  Shorter windows waive the ABI 2.0.0 §4.5 production retention guarantees; \
+                  a custom interval changes the production timer cadence."
 )]
 struct Cli {
     /// Workbench state directory (deterministically derives the local IPC endpoint).
@@ -33,9 +39,40 @@ struct Cli {
     #[arg(long)]
     allow_manual_gc: bool,
 
+    /// Upload, unbound block and probe protection in integer ms (1..=2592000000; default 3600000).
+    #[arg(long, value_parser = parse_window, allow_hyphen_values = true)]
+    gc_staging_ttl_ms: Option<ProtectionWindow>,
+
+    /// Detached old HEAD protection in integer ms (1..=2592000000; default 900000).
+    #[arg(long, value_parser = parse_window, allow_hyphen_values = true)]
+    gc_old_head_grace_ms: Option<ProtectionWindow>,
+
+    /// Running automatic GC interval in integer ms (100..=2592000000; default 900000).
+    #[arg(long, value_parser = parse_interval, allow_hyphen_values = true)]
+    gc_interval_ms: Option<GcInterval>,
+
     /// Limit content store size in bytes (positive integer; no limit by default).
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
     max_storage_bytes: Option<u64>,
+}
+
+fn parse_gc_ms<T>(value: &str, min: u64, new: impl FnOnce(u64) -> Option<T>) -> Result<T, String> {
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        if let Some(parsed) = value.parse().ok().and_then(new) {
+            return Ok(parsed);
+        }
+    }
+    Err(format!(
+        "expected ASCII decimal milliseconds in {min}..={MAX_GC_TIMING_MS}"
+    ))
+}
+
+fn parse_window(value: &str) -> Result<ProtectionWindow, String> {
+    parse_gc_ms(value, 1, ProtectionWindow::from_millis)
+}
+
+fn parse_interval(value: &str) -> Result<GcInterval, String> {
+    parse_gc_ms(value, GcInterval::MIN_MS, GcInterval::from_millis)
 }
 
 fn main() {
@@ -65,6 +102,27 @@ async fn run() {
     config.node_path = cli.node_bin;
     config.allow_manual_gc = cli.allow_manual_gc;
     config.max_storage_bytes = cli.max_storage_bytes;
+    config.gc_staging_window = cli.gc_staging_ttl_ms;
+    config.gc_old_head_window = cli.gc_old_head_grace_ms;
+    config.gc_interval = cli.gc_interval_ms.unwrap_or_default();
+    let staging = config
+        .gc_staging_window
+        .map_or(DEFAULT_STAGING_TTL, ProtectionWindow::duration);
+    let grace = config
+        .gc_old_head_window
+        .map_or(DEFAULT_OLD_HEAD_GRACE, ProtectionWindow::duration);
+    let interval = config.gc_interval.duration();
+    if staging != DEFAULT_STAGING_TTL
+        || grace != DEFAULT_OLD_HEAD_GRACE
+        || config.gc_interval != GcInterval::default()
+    {
+        eprintln!(
+            "ipab-kernel: non-default GC timings: staging-ttl-ms={}, old-head-grace-ms={}, interval-ms={}; \
+             use shortened windows only in isolated CI/test state directories; shorter windows waive \
+             ABI 2.0.0 §4.5 production retention guarantees",
+            staging.as_millis(), grace.as_millis(), interval.as_millis(),
+        );
+    }
 
     let running = match KernelDaemon::start(config).await {
         Ok(k) => k,
@@ -111,6 +169,41 @@ async fn wait_for_shutdown_signal() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_timing_options_are_independent() {
+        let flags = [
+            "--gc-staging-ttl-ms",
+            "--gc-old-head-grace-ms",
+            "--gc-interval-ms",
+        ];
+        for values in [["01", "2", "0250"], ["2592000000"; 3], ["1", "1", "100"]] {
+            for mask in 0..8 {
+                let cli = Cli::try_parse_from(
+                    ["ipab-kernel", "--state-dir", "unused"].into_iter().chain(
+                        flags
+                            .into_iter()
+                            .zip(values)
+                            .enumerate()
+                            .filter(|(i, _)| mask & (1 << i) != 0)
+                            .flat_map(|(_, (flag, value))| [flag, value]),
+                    ),
+                )
+                .unwrap();
+                let actual = [
+                    cli.gc_staging_ttl_ms.map(ProtectionWindow::duration),
+                    cli.gc_old_head_grace_ms.map(ProtectionWindow::duration),
+                    cli.gc_interval_ms.map(GcInterval::duration),
+                ];
+                assert_eq!(
+                    actual,
+                    std::array::from_fn(|i| (mask & (1 << i) != 0)
+                        .then(|| std::time::Duration::from_millis(values[i].parse().unwrap())))
+                );
+                assert!(!cli.allow_manual_gc);
+            }
+        }
+    }
 
     #[test]
     fn gc_startup_flags_are_explicit_and_do_not_accept_controls() {

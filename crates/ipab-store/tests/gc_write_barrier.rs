@@ -2099,6 +2099,54 @@ fn g3_g4_g5_upload_staging_and_abandoned_recovery_lifetimes() {
     assert!(!harness.store.has_block(&verified_cid).unwrap());
 }
 
+#[test]
+fn explicit_staging_recovery_merges_deadlines_across_configuration_changes() {
+    use ipab_store::gc::{ManualClock, ProtectionWindow};
+    use ipab_store::{ContentStore, StoreConfig};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(ManualClock::new(common::BASE_UTC_MILLIS));
+    let mut config = StoreConfig::new(dir.path());
+    config.clock = Some(clock.clone());
+    let store = ContentStore::open(config.clone()).unwrap();
+    let original = store.upload_file(b"original".as_slice()).unwrap();
+    assert_eq!(
+        original.protected_until.as_str(),
+        "2026-12-19T01:00:00.000Z"
+    );
+    let bytes = b"recovered bytes".to_vec();
+    let recovered = compute_cid(CODEC_RAW, &bytes);
+    store
+        .record_abandoned_upload_for_recovery(&[(recovered.clone(), bytes)], None)
+        .unwrap();
+    drop(store);
+
+    clock.advance(Duration::from_millis(1000));
+    config.staging_window = ProtectionWindow::from_millis(250);
+    config.staging_ttl = Duration::from_secs(60);
+    let store = ContentStore::open(config.clone()).unwrap();
+    let dedup = store.upload_file(b"original".as_slice()).unwrap();
+    assert_eq!(dedup.protected_until.as_str(), "2026-12-19T00:00:01.250Z");
+    let missing = compute_cid(CODEC_RAW, b"missing");
+    let probe = store.probe(&probe_req(vec![missing])).unwrap();
+    assert_eq!(probe.states, [Presence::Missing]);
+    assert_eq!(probe.protected_until, dedup.protected_until);
+    drop(store);
+
+    config.staging_window = None;
+    let store = ContentStore::open(config).unwrap();
+    clock.advance(Duration::from_millis(249));
+    store.run_gc().unwrap();
+    assert!(store.has_block(&recovered).unwrap());
+    clock.advance_monotonic(Duration::from_millis(1));
+    store.run_gc().unwrap();
+    assert!(store.has_block(&recovered).unwrap());
+    clock.jump_utc_forward(Duration::from_millis(1));
+    store.run_gc().unwrap();
+    assert!(!store.has_block(&recovered).unwrap());
+    assert!(store.has_block(&original.cid).unwrap());
+}
+
 // ============================================================================
 // G-6 & G-7: Probe hit protection, max-deadline merge, renewal, conflict safety
 // ============================================================================

@@ -200,7 +200,7 @@ describe("@ipab/kernel-client real-binary E2E", () => {
     const info = await client.kernel.inspect();
     assert.equal(info.abiVersion, "2.0.0");
     assert.equal(info.implementation.name, "ipab-kernel");
-    assert.equal(info.implementation.version, "0.4.0-rc.1");
+    assert.equal(info.implementation.version, "0.4.0-rc.2");
     assert.equal(Object.hasOwn(info, "headCid"), false);
     assert.ok(info.cursor.includes(":"));
     deviceId = info.deviceId;

@@ -29,6 +29,7 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 pub use crate::events::{EventBus, EventQuery, EventRingConfig, EventSubscription, PublishedEvent};
+pub use crate::gc::GcInterval;
 pub use crate::ipc::{
     canonicalize_state_dir, compute_state_hash, derive_endpoint, harden_state_dir, Endpoint,
     IpcListener, StateDirLock,
@@ -130,6 +131,12 @@ pub struct KernelConfig {
     pub max_storage_bytes: Option<u64>,
     /// Enable manual collection on the same-user local IPC endpoint.
     pub allow_manual_gc: bool,
+    /// Explicit staging window for uploads, probes and recovery; otherwise use the store defaults.
+    pub gc_staging_window: Option<ipab_store::gc::ProtectionWindow>,
+    /// Explicit old-HEAD protection window; otherwise use the store default.
+    pub gc_old_head_window: Option<ipab_store::gc::ProtectionWindow>,
+    /// Periodic automatic GC cadence; independent of manual GC permission.
+    pub gc_interval: GcInterval,
     /// Graceful session stop timeout before force kill (ABI default: 5s).
     pub stop_grace: Duration,
     #[cfg(feature = "fault-injection")]
@@ -187,6 +194,9 @@ impl KernelConfig {
             block_budget_bytes: 128 * 1024 * 1024,
             max_storage_bytes: None,
             allow_manual_gc: false,
+            gc_staging_window: None,
+            gc_old_head_window: None,
+            gc_interval: GcInterval::default(),
             stop_grace: Duration::from_secs(5),
             #[cfg(feature = "fault-injection")]
             trust_apply_fault_hook: None,
@@ -315,6 +325,8 @@ impl KernelDaemon {
         let mut store_cfg = StoreConfig::new(content_dir);
         store_cfg.block_budget = Some(BlockBudget::new(config.block_budget_bytes));
         store_cfg.max_storage_bytes = config.max_storage_bytes;
+        store_cfg.staging_window = config.gc_staging_window;
+        store_cfg.old_head_window = config.gc_old_head_window;
         if config.max_storage_bytes.is_some() {
             let gc = Arc::clone(&gc);
             store_cfg.storage_pressure = Some(Arc::new(move || gc.pressure()));

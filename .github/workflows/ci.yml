@@ -30,6 +30,15 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo build -p ipab-kernel
+      - name: Save the ordinary daemon build for CLI GC tests
+        shell: bash
+        run: |
+          suffix=""
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=".exe"; fi
+          binary="$PWD/target/debug/ipab-kernel-gc-test$suffix"
+          cp "target/debug/ipab-kernel$suffix" "$binary"
+          if [[ "$RUNNER_OS" == Windows ]]; then binary="$(cygpath -w "$binary")"; fi
+          printf 'IPAB_GC_TEST_BIN=%s\n' "$binary" >> "$GITHUB_ENV"
       - run: npm ci --omit=optional --no-audit --no-fund
       - run: npm run build
       - name: Run workspace tests and require seven non-empty native suites

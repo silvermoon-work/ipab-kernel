@@ -298,6 +298,10 @@ pub struct StoreConfig {
     pub staging_ttl: Duration,
     /// Old-HEAD grace retention lifetime after switch (defaults to 15 minutes).
     pub old_head_grace: Duration,
+    /// Explicit override of the staging window for probes, uploads and recovery.
+    pub staging_window: Option<gc::ProtectionWindow>,
+    /// Explicit override of the old-HEAD protection window.
+    pub old_head_window: Option<gc::ProtectionWindow>,
     /// Bounded GC sweep batch size (defaults to 64).
     pub sweep_batch_size: usize,
     /// Optional deterministic clock override (defaults to [`gc::SystemClock`]).
@@ -317,12 +321,31 @@ impl StoreConfig {
             storage_pressure: None,
             staging_ttl: DEFAULT_STAGING_TTL,
             old_head_grace: DEFAULT_OLD_HEAD_GRACE,
+            staging_window: None,
+            old_head_window: None,
             sweep_batch_size: DEFAULT_SWEEP_BATCH_SIZE,
             clock: None,
             event_publisher: None,
             #[cfg(feature = "fault-injection")]
             root_checkpoint: None,
         }
+    }
+
+    fn effective_staging_ttl(&self, source: StageSource) -> Duration {
+        if let Some(window) = self.staging_window {
+            window.duration()
+        } else if matches!(source, StageSource::Probe) {
+            self.staging_ttl
+        } else {
+            self.staging_ttl.max(DEFAULT_STAGING_TTL)
+        }
+    }
+
+    fn effective_old_head_grace(&self) -> Duration {
+        self.old_head_window.map_or_else(
+            || self.old_head_grace.max(DEFAULT_OLD_HEAD_GRACE),
+            gc::ProtectionWindow::duration,
+        )
     }
 
     #[cfg(feature = "fault-injection")]
@@ -527,6 +550,7 @@ enum OverlayNode {
     Remove,
 }
 
+#[derive(Clone, Copy)]
 enum StageSource {
     Probe,
     Upload(u64),
@@ -819,19 +843,8 @@ impl StoreInner {
         Ok(Some(bytes))
     }
 
-    fn stage_cids(&self, source: StageSource, items: &[(Cid, bool)]) -> Result<Time, StoreError> {
-        if self.fault() == FaultPoint::DiskFullOnMetadataWrite {
-            return Err(StoreError::storage_full(
-                "simulated disk full on staging write",
-            ));
-        }
-        let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction().map_err(map_sqlite_err)?;
-        let ttl = if matches!(source, StageSource::Probe) {
-            self.config.staging_ttl
-        } else {
-            self.config.staging_ttl.max(DEFAULT_STAGING_TTL)
-        };
+    fn staging_deadlines(&self, source: StageSource) -> Result<(i64, u64, i64), StoreError> {
+        let ttl = self.config.effective_staging_ttl(source);
         let ttl_ms = i64::try_from(ttl.as_millis())
             .map_err(|_| StoreError::storage_failure("staging deadline overflow"))?;
         let start = self.clock.now_utc_millis();
@@ -843,7 +856,11 @@ impl StoreInner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .protection_start(start)?;
-        let utc_deadline = roots::checked_utc(start.saturating_add(ttl_ms))?;
+        let utc_deadline = roots::checked_utc(
+            start
+                .checked_add(ttl_ms)
+                .ok_or_else(|| StoreError::storage_failure("staging deadline overflow"))?,
+        )?;
         let receipt_time = if matches!(source, StageSource::Recovery) {
             start
         } else {
@@ -855,7 +872,18 @@ impl StoreInner {
             .checked_add(ttl_ms as u64)
             .filter(|&mono| mono <= i64::MAX as u64)
             .ok_or_else(|| StoreError::storage_failure("staging monotonic deadline overflow"))?;
+        Ok((utc_deadline, mono_deadline, receipt_time))
+    }
 
+    fn stage_cids(&self, source: StageSource, items: &[(Cid, bool)]) -> Result<Time, StoreError> {
+        if self.fault() == FaultPoint::DiskFullOnMetadataWrite {
+            return Err(StoreError::storage_full(
+                "simulated disk full on staging write",
+            ));
+        }
+        let mut conn = self.db.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction().map_err(map_sqlite_err)?;
+        let (utc_deadline, mono_deadline, receipt_time) = self.staging_deadlines(source)?;
         if !matches!(source, StageSource::Probe) {
             // A NULL id recovers every operation left active by the previous process.
             let id = if let StageSource::Upload(id) = source {
@@ -1663,12 +1691,8 @@ impl ContentStore {
         }
 
         let protected_until = if to_stage.is_empty() {
-            format_utc_millis(
-                self.inner
-                    .clock
-                    .now_utc_millis()
-                    .saturating_add(self.inner.config.staging_ttl.as_millis() as i64),
-            )
+            let (utc, _, _) = self.inner.staging_deadlines(StageSource::Probe)?;
+            format_utc_millis(utc)
         } else {
             self.inner.stage_cids(StageSource::Probe, &to_stage)?
         };

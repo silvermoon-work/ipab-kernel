@@ -13,6 +13,23 @@ pub const DEFAULT_STAGING_TTL: Duration = Duration::from_secs(3600);
 /// Default swapped-out old-HEAD grace period (15 minutes, ABI §4.5).
 pub const DEFAULT_OLD_HEAD_GRACE: Duration = Duration::from_secs(900);
 
+/// Upper bound for explicitly configured GC timings (30 days, in milliseconds).
+pub const MAX_GC_TIMING_MS: u64 = 2_592_000_000;
+
+/// Explicit protection window, including shorter-than-production values for isolation tests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ProtectionWindow(u64);
+
+impl ProtectionWindow {
+    pub fn from_millis(ms: u64) -> Option<Self> {
+        (1..=MAX_GC_TIMING_MS).contains(&ms).then_some(Self(ms))
+    }
+
+    pub fn duration(self) -> Duration {
+        Duration::from_millis(self.0)
+    }
+}
+
 /// Default bounded GC sweep batch size.
 pub const DEFAULT_SWEEP_BATCH_SIZE: usize = 64;
 
