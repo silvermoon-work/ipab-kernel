@@ -211,7 +211,7 @@ async fn physical_gc(manual: bool) {
         assert_eq!(deadline(&db, UPLOAD, &cid), Some(expiry));
         uploaded.push((cid, expiry));
     }
-    let [(u, _), (x, x_until), (s, _)] = uploaded.as_slice() else {
+    let [(u, u_upload_until), (x, x_until), (s, s_until)] = uploaded.as_slice() else {
         unreachable!()
     };
     let commit =
@@ -322,7 +322,29 @@ async fn physical_gc(manual: bool) {
             }
         }
         assert_eq!(deadline(&db, OLD, h), (phase != "C").then_some(old_until));
-        if phase == "B" {
+        if phase == "A" {
+            for (cid, staged_until, upload_until) in [
+                (u, u_until, *u_upload_until),
+                (x, *x_until, *x_until),
+                (s, *s_until, *s_until),
+            ] {
+                assert_eq!(
+                    deadline(&db, STAGED, cid),
+                    Some(staged_until),
+                    "{source} phase A: staged deadline for {cid}"
+                );
+                assert_eq!(
+                    deadline(&db, UPLOAD, cid),
+                    Some(upload_until),
+                    "{source} phase A: upload_staging deadline for {cid}"
+                );
+                assert!(
+                    utc_now() < staged_until.min(upload_until).min(old_until),
+                    "{source} phase A: protection expired before observing {cid}"
+                );
+            }
+            println!("{source} phase A: staged/upload_staging unchanged for U={u_until}/{u_upload_until}, X={x_until}/{x_until}, S={s_until}/{s_until}; old_heads={old_until}");
+        } else if phase == "B" {
             assert_eq!(deadline(&db, STAGED, x), None);
             assert_eq!(deadline(&db, UPLOAD, x), None);
         }

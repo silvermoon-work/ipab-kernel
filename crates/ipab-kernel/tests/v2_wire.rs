@@ -467,7 +467,7 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
             }
         }
         let before = snapshot(&blocks);
-        for (tick, expired) in [(900, false), (1800, true)] {
+        for (tick_ms, expired) in [(900_000, false), (1_800_000, true)] {
             if expired {
                 clock.advance(Duration::from_secs(3601));
             }
@@ -477,13 +477,14 @@ async fn gc_manual_and_timer_reclaim_only_unprotected_physical_versions() {
                 ipab_protocol::v2::success("gc.run", body.to_string().as_bytes()).unwrap();
                 Some(body)
             } else {
-                time.send_replace(Duration::from_secs(tick - 1));
+                time.send_replace(Duration::from_millis(tick_ms - 1));
                 assert!(
                     tokio::time::timeout(Duration::from_millis(100), rounds.recv())
                         .await
-                        .is_err()
+                        .is_err(),
+                    "unexpected GC round before the timer tick at {tick_ms} ms"
                 );
-                time.send_replace(Duration::from_secs(tick));
+                time.send_replace(Duration::from_millis(tick_ms));
                 None
             };
             let sources = if manual { "manual" } else { "timer" };
